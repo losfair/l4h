@@ -362,7 +362,7 @@ arch/l4h/
   kernel/   also the software page tables, TLB sync and VSpace mirror (tlb.c, vspace.c)
   kernel/skas/   uaccess, mm context and process/syscall glue
   os-sel4/  boot and dispatch through the versioned guest ABI provider
-  drivers/  virtio_l4h transport, hvc console, l4hctl, attestation, memory hotplug, RTC, RNG, SDK
+  drivers/  virtio_l4h transport, hvc console, l4hctl, attestation, memory hotplug, RTC, RNG, SDK, FKI (aarch64)
   include/  kernel, shared and UAPI headers
   x86/      x86_64 signal frames, TLS, syscall table, vDSO and register glue
   arm64/    native AArch64 ABI, atomics, context switching and module relocations
@@ -762,7 +762,14 @@ arguments, including pool addresses, device indices and lifecycle state.
   the common x86_64 image and is enabled only when the host supplies EPT roots. ABI 10
   defines this bootstrap contract; old guest binaries cannot boot it.
 - **Built-in drivers.** All shipped drivers are built into Linux, sharing
-  their text and rodata between guests.
+  their text and rodata between guests. On AArch64 (`CONFIG_L4H_FKI=y`),
+  this includes the built-in Foreign Kernel Interface (FKI v5) driver
+  (`arch/l4h/drivers/fki/`), which stays inactive by default (allocating no
+  devices, network interfaces, or memory in dom0 or ordinary guests) until
+  activated with `fki.enable=1` on the guest kernel command line. Its
+  `<linux/fki.h>` header and `fki_*` exports are carried into `/dev/l4hsdk`
+  so external foreign-kernel modules can compile against the SDK and load
+  directly without shipping a separate `fki.ko`.
 - **Build SDK.** `tools/build-sdk.sh` creates an EROFS image of Kbuild,
   headers, `.config`, `Module.symvers` and the l4h ABI/provider headers.
   It contains no loadable drivers. The SDK's `Makefile` selects `ARCH=l4h`
