@@ -3,7 +3,7 @@
 #[allow(dead_code)]
 #[path = "../host/l4h-host/src/errno.rs"]
 mod errno;
-use errno::{EBUSY, EINVAL, EIO, ENOENT, ENOMEM, Errno};
+use errno::{EBUSY, EINVAL, EIO, ENOENT, ENOMEM, ENOSPC, Errno};
 use l4h_abi as abi;
 
 const MAX_GUESTS: usize = 2;
@@ -72,7 +72,8 @@ mod guest {
 
 struct Vmmgr { guests: [Option<Guest>; MAX_GUESTS], kernel: Option<Kernel>, alloc: (), wins: Wins, info: (), started: usize, fail_start: bool,
     /// vmmgr's free slots.
-    slots: usize }
+    slots: usize,
+    asids: usize }
 impl Vmmgr {
     fn with_guest<R>(&mut self, id: usize, f: impl FnOnce(&mut Self, &mut Guest) -> R) -> Option<R> {
         let mut g = self.guests[id].take()?;
@@ -81,7 +82,11 @@ impl Vmmgr {
         Some(r)
     }
     fn guest(&self, id: usize) -> Option<&Guest> { self.guests.get(id)?.as_ref() }
-    fn can_afford(&self, _: usize, _: usize, slots: usize) -> bool { slots <= self.slots }
+    fn check_afford(&self, _: usize, asids: usize, slots: usize) -> Result<(), Errno> {
+        if self.asids < asids { return Err(ENOSPC); }
+        if slots > self.slots { return Err(ENOMEM); }
+        Ok(())
+    }
     /// As the production one, nothing here is refused: what the VMM takes
     /// was reserved.
     fn spawn_vmm(&mut self, g: &mut Guest) -> Result<(), Errno> {
@@ -97,7 +102,7 @@ fn guest(root_pending: bool, host: usize) -> Guest {
     Guest { state: State::Created, vmm: None, root_pending, reserved: 0, host, boots: 0, hvm: None }
 }
 fn vmmgr(g: Guest) -> Vmmgr {
-    Vmmgr { guests: [None, Some(g)], kernel: Some(Kernel { end: 0 }), alloc: (), wins: Wins { a: () }, info: (), started: 0, fail_start: false, slots: usize::MAX }
+    Vmmgr { guests: [None, Some(g)], kernel: Some(Kernel { end: 0 }), alloc: (), wins: Wins { a: () }, info: (), started: 0, fail_start: false, slots: usize::MAX, asids: usize::MAX }
 }
 fn start() -> abi::CtlReq {
     abi::CtlReq { op: abi::CTL_VM_START, args: [1, 0, 0, 0, 0, 0], ..unsafe { core::mem::zeroed() } }
@@ -176,4 +181,28 @@ fn an_hvm_guest_starts_with_its_kernel() {
     assert_eq!(g.hvm, Some(Some(((0x300_0000, 0x80_0000), (0x400_0000, 6), 0))));
     assert_eq!((g.boots, h.started), (1, 1));
     assert_eq!(execute(&mut h, 0, &req), Err(EBUSY));
+}
+
+#[test]
+fn start_refused_for_asids_returns_enospc() {
+    // PV guest: plenty of memory and slots, 0 ASIDs -> ENOSPC, retry succeeds.
+    let mut h = vmmgr(guest(false, BOOT + VMM + MAPS));
+    h.asids = 0;
+    assert_eq!(execute(&mut h, 0, &start()), Err(ENOSPC));
+    assert_eq!((h.guests[1].as_ref().unwrap().boots, h.started), (0, 0));
+    h.asids = 1;
+    assert_eq!(execute(&mut h, 0, &start()), Ok(()));
+    assert_eq!((h.guests[1].as_ref().unwrap().boots, h.started), (1, 1));
+
+    // HVM guest: plenty of memory and slots, 0 ASIDs -> ENOSPC, retry succeeds.
+    let mut g = guest(false, VMM + MAPS);
+    g.hvm = Some(None);
+    let mut h = vmmgr(g);
+    let req = abi::CtlReq { args: [1, 0x400_0000, 6, 0x300_0000, 0x800_0000, 0], ..start() };
+    h.asids = 0;
+    assert_eq!(execute(&mut h, 0, &req), Err(ENOSPC));
+    assert_eq!((h.guests[1].as_ref().unwrap().boots, h.started), (0, 0));
+    h.asids = 1;
+    assert_eq!(execute(&mut h, 0, &req), Ok(()));
+    assert_eq!((h.guests[1].as_ref().unwrap().boots, h.started), (1, 1));
 }

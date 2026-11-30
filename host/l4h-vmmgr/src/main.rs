@@ -127,44 +127,59 @@ impl HostInfo {
 
 const ASIDS_PER_POOL: usize = 1 << sel4::sys::seL4_ASIDPoolIndexBits;
 
-/// The ASID pools root gave us: fresh ones of our own, which root never
-/// assigns from (l4h_host::vmmgr::vmmgr_asid_pools); none can be made.
-pub struct AsidPools {
-    pools: ArrayVec<(cap::AsidPool, usize), { proto::MAX_ASID_POOLS }>,
-    /// ASIDs assigned to live VSpaces of these pools.
-    pub in_use: usize,
+/// Error assigning an ASID from [`AsidPools`].
+pub type AsidError = proto::AsidError<sel4::Error>;
+
+pub fn asid_errno(e: AsidError) -> Errno {
+    match e {
+        AsidError::Exhausted => ctl::ENOSPC,
+        AsidError::Other(_) => ctl::EIO,
+    }
 }
 
+pub fn asid_to_create_error(e: AsidError) -> component::CreateError {
+    match e {
+        AsidError::Exhausted => component::CreateError::AsidExhausted,
+        AsidError::Other(err) => component::CreateError::Sel4(err),
+    }
+}
+
+/// The ASID pools root gave us: fresh ones of our own, which root never
+/// assigns from (l4h_host::vmmgr::vmmgr_asid_pools); none can be made.
+pub struct AsidPools(proto::AsidPoolSet<cap::AsidPool, { proto::MAX_ASID_POOLS }>);
+
 impl AsidPools {
-    fn capacity(&self) -> usize {
-        self.pools.len() * ASIDS_PER_POOL
+    pub fn new(pools: ArrayVec<(cap::AsidPool, usize), { proto::MAX_ASID_POOLS }>) -> Self {
+        Self(proto::AsidPoolSet::new(pools, ASIDS_PER_POOL))
+    }
+
+    pub fn in_use(&self) -> usize {
+        self.0.in_use
+    }
+
+    pub fn set_in_use(&mut self, n: usize) {
+        self.0.in_use = n;
     }
 
     pub fn available(&self) -> usize {
-        self.capacity().saturating_sub(self.in_use)
+        self.0.available()
     }
 
-    pub fn assign(&mut self, _alloc: &mut Alloc, vspace: cap::VSpace) {
-        assert!(self.in_use < self.capacity(), "out of ASIDs");
-        self.in_use += 1;
-        for (pool, used) in self.pools.iter_mut() {
-            if *used < ASIDS_PER_POOL {
-                if pool.asid_pool_assign(vspace).is_ok() {
-                    *used += 1;
-                    return;
-                }
-                *used = ASIDS_PER_POOL;
-            }
-        }
-        // ASIDs of deleted VSpaces are freed by the kernel, so "full" pools
-        // may have room again.
-        for (pool, used) in self.pools.iter_mut() {
-            if pool.asid_pool_assign(vspace).is_ok() {
-                *used = ASIDS_PER_POOL / 2;
-                return;
-            }
-        }
-        panic!("out of ASIDs");
+    /// Assign an ASID to `vspace`, returning `AsidError::Exhausted` if every
+    /// pool is full or `AsidError::Other(e)` for other kernel errors.
+    pub fn try_assign(&mut self, vspace: cap::VSpace) -> Result<(), AsidError> {
+        self.0.try_assign(|pool| match pool.asid_pool_assign(vspace) {
+            Ok(()) => proto::PoolAssign::Ok,
+            Err(sel4::Error::DeleteFirst) => proto::PoolAssign::Full,
+            Err(e) => proto::PoolAssign::Err(e),
+        })
+    }
+
+    /// Run `f` tracking assigned ASIDs, restoring `in_use` on `Err`.
+    pub fn transaction<T, E>(&mut self, f: impl FnOnce(&mut Self) -> Result<T, E>) -> Result<(T, usize), E> {
+        let before = self.0.in_use;
+        let res = f(self);
+        self.0.settle(before, res)
     }
 }
 
@@ -227,9 +242,9 @@ impl Vmmgr {
     pub fn with_guest<R>(&mut self, id: usize, f: impl FnOnce(&mut Vmmgr, &mut Guest) -> R) -> Option<R> {
         let mut g = self.guests.get_mut(id)?.take()?;
         self.alloc.slots.track(id);
-        let asids = self.asids.in_use;
+        let asids = self.asids.in_use();
         let r = f(self, &mut g);
-        g.asids += self.asids.in_use - asids;
+        g.asids += self.asids.in_use() - asids;
         self.alloc.slots.untrack();
         self.guests[id] = Some(g);
         Some(r)
@@ -247,78 +262,118 @@ impl Vmmgr {
             && slots.checked_add(RESERVE_SLOTS).is_some_and(|s| self.alloc.slots.available() >= s)
     }
 
-    pub fn create_guest(&mut self, cfg: &GuestConfig) -> Option<usize> {
+    /// Like `can_afford`, distinguishing ASID exhaustion (`ENOSPC`) from
+    /// memory or CNode slot exhaustion (`ENOMEM`).
+    pub fn check_afford(&self, bytes: usize, asids: usize, slots: usize) -> Result<(), Errno> {
+        if self.asids.available() < asids {
+            return Err(ctl::ENOSPC);
+        }
+        if !self.can_afford(bytes, asids, slots) {
+            return Err(ctl::ENOMEM);
+        }
+        Ok(())
+    }
+
+    pub fn create_guest(&mut self, cfg: &GuestConfig) -> Result<usize, Errno> {
         if cfg.hvm {
             return self.create_hvm(cfg);
         }
-        let kernel = self.kernel.as_ref()?;
+        let kernel = self.kernel.as_ref().ok_or(ctl::ENOSYS)?;
         // Its RAM and I/O pool, the arena and slots of its objects, the
         // block memd may need for its CNodes, and the SDK's mapping.
-        let plan = guest::plan(cfg, &self.info, kernel)?;
+        let plan = guest::plan(cfg, &self.info, kernel).ok_or(ctl::EINVAL)?;
         let sdk = self.sdk.as_ref().map_or(0, |k| k.bytes());
-        let bytes = cfg.ram.checked_add(cfg.io_pool)?.checked_add(sdk)?.checked_add(plan.estimate)?.checked_add(guest::BLOCK)?;
-        if !self.can_afford(bytes, cfg.vspaces + 4 + guest::HIGH_VSPACES + if self.info.vtx { abi::MAX_EPT_ROOTS } else { 0 }, plan.slots) {
-            return None;
-        }
-        let id = (0..MAX_GUESTS).find(|&i| self.guest(i).is_none())?;
-        self.alloc.slots.track(id);
-        let asids = self.asids.in_use;
-        let cores = sched::place(self, cfg.vcpus, self.info.stagger());
-        let g = match guest::create(id, cfg, &mut self.alloc, &mut self.asids, &self.info, kernel, &cores) {
-            Ok(mut g) => {
-                let mapped = provider::map(&mut g, &mut self.alloc, &mut self.wins.a)
-                    && self.sdk.as_ref().is_none_or(|k| k.map(&mut g, &mut self.alloc));
-                if mapped { Ok(g) } else { Err(Some(g)) }
+        let bytes = cfg.ram.checked_add(cfg.io_pool)
+            .and_then(|b| b.checked_add(sdk))
+            .and_then(|b| b.checked_add(plan.estimate))
+            .and_then(|b| b.checked_add(guest::BLOCK))
+            .ok_or(ctl::ENOMEM)?;
+        let needed_asids = cfg.vspaces + 4 + guest::HIGH_VSPACES + if self.info.vtx { abi::MAX_EPT_ROOTS } else { 0 };
+        if let Err(e) = self.check_afford(bytes, needed_asids, plan.slots) {
+            if e == ctl::ENOSPC {
+                info!("l4h-vmmgr: cannot create guest '{}': out of ASIDs (need {}, available {})", cfg.name, needed_asids, self.asids.available());
             }
-            Err(partial) => Err(partial),
-        };
+            return Err(e);
+        }
+        let id = (0..MAX_GUESTS).find(|&i| self.guest(i).is_none()).ok_or(ctl::ENOSPC)?;
+        self.alloc.slots.track(id);
+        let cores = sched::place(self, cfg.vcpus, self.info.stagger());
+        let g = self.asids.transaction(|asids| {
+            match guest::create(id, cfg, &mut self.alloc, asids, &self.info, kernel, &cores) {
+                Ok(mut g) => {
+                    let mapped = provider::map(&mut g, &mut self.alloc, &mut self.wins.a)
+                        && self.sdk.as_ref().is_none_or(|k| k.map(&mut g, &mut self.alloc));
+                    if mapped { Ok(g) } else { Err((Some(g), ctl::ENOMEM)) }
+                }
+                Err(e) => Err(e),
+            }
+        });
         self.alloc.slots.untrack();
         match g {
-            Ok(mut g) => {
-                g.asids = self.asids.in_use - asids;
+            Ok((mut g, used_asids)) => {
+                g.asids = used_asids;
                 self.guests[id] = Some(g);
-                Some(id)
+                Ok(id)
             }
-            Err(partial) => {
-                // Give back whatever was built.
-                self.asids.in_use = asids;
+            Err((partial, errno)) => {
+                // Give back whatever was built (`transaction` restored `asids.in_use`).
                 match partial {
                     Some(g) => g.destroy(&mut self.alloc),
                     None => self.alloc.slots.free_owned(id),
                 }
-                info!("l4h-vmmgr: cannot create guest '{}': out of memory", cfg.name);
-                None
+                let reason = match errno {
+                    ctl::ENOSPC => "out of ASIDs",
+                    ctl::ENOMEM => "out of memory",
+                    ctl::EINVAL => "invalid configuration",
+                    ctl::ENODEV => "unsupported on this host",
+                    _ => "creation failed",
+                };
+                info!("l4h-vmmgr: cannot create guest '{}': {} (errno {})", cfg.name, reason, errno);
+                Err(errno)
             }
         }
     }
 
     /// Create an HVM guest (hvm.rs), as create_guest.
-    fn create_hvm(&mut self, cfg: &GuestConfig) -> Option<usize> {
-        let plan = hvm::plan(cfg)?;
-        let bytes = cfg.ram.checked_add(cfg.io_pool)?.checked_add(plan.estimate)?.checked_add(guest::BLOCK)?;
-        if !self.can_afford(bytes, 2, plan.slots) {
-            return None;
+    fn create_hvm(&mut self, cfg: &GuestConfig) -> Result<usize, Errno> {
+        let plan = hvm::plan(cfg).ok_or(ctl::EINVAL)?;
+        let bytes = cfg.ram.checked_add(cfg.io_pool)
+            .and_then(|b| b.checked_add(plan.estimate))
+            .and_then(|b| b.checked_add(guest::BLOCK))
+            .ok_or(ctl::ENOMEM)?;
+        if let Err(e) = self.check_afford(bytes, 2, plan.slots) {
+            if e == ctl::ENOSPC {
+                info!("l4h-vmmgr: cannot create HVM guest '{}': out of ASIDs", cfg.name);
+            }
+            return Err(e);
         }
-        let id = (0..MAX_GUESTS).find(|&i| self.guest(i).is_none())?;
+        let id = (0..MAX_GUESTS).find(|&i| self.guest(i).is_none()).ok_or(ctl::ENOSPC)?;
         self.alloc.slots.track(id);
-        let asids = self.asids.in_use;
         let cores = sched::place(self, cfg.vcpus, self.info.stagger());
-        let g = hvm::create(id, cfg, &mut self.alloc, &mut self.asids, &self.info, &cores);
+        let g = self.asids.transaction(|asids| {
+            hvm::create(id, cfg, &mut self.alloc, asids, &self.info, &cores)
+        });
         self.alloc.slots.untrack();
         match g {
-            Ok(mut g) => {
-                g.asids = self.asids.in_use - asids;
+            Ok((mut g, used_asids)) => {
+                g.asids = used_asids;
                 self.guests[id] = Some(g);
-                Some(id)
+                Ok(id)
             }
-            Err(partial) => {
-                self.asids.in_use = asids;
+            Err((partial, errno)) => {
                 match partial {
                     Some(g) => g.destroy(&mut self.alloc),
                     None => self.alloc.slots.free_owned(id),
                 }
-                info!("l4h-vmmgr: cannot create HVM guest '{}': out of memory", cfg.name);
-                None
+                let reason = match errno {
+                    ctl::ENOSPC => "out of ASIDs",
+                    ctl::ENOMEM => "out of memory",
+                    ctl::EINVAL => "invalid configuration",
+                    ctl::ENODEV => "unsupported on this host",
+                    _ => "creation failed",
+                };
+                info!("l4h-vmmgr: cannot create HVM guest '{}': {} (errno {})", cfg.name, reason, errno);
+                Err(errno)
             }
         }
     }
@@ -472,7 +527,12 @@ impl Vmmgr {
         };
         let v = match spawned {
             Ok(v) => v,
-            Err(e) => {
+            Err(component::CreateError::AsidExhausted) => {
+                l4h_rt::log!("l4h-vmmgr: create guest {} VMM: out of ASIDs", g.id);
+                g.stop();
+                return Err(ctl::ENOSPC);
+            }
+            Err(component::CreateError::Sel4(e)) => {
                 l4h_rt::log!("l4h-vmmgr: create guest {} VMM scheduling: {:?}", g.id, e);
                 g.stop();
                 return Err(ctl::EIO);
@@ -576,7 +636,7 @@ impl Vmmgr {
     pub fn destroy_guest(&mut self, id: usize) -> Result<(), Errno> {
         let g = self.guests.get_mut(id).and_then(|g| g.take()).ok_or(ctl::ENOENT)?;
         let name = g.name.clone();
-        self.asids.in_use -= g.asids;
+        self.asids.set_in_use(self.asids.in_use() - g.asids);
         // Everything of ours first, then root drains the disks and takes
         // back the I/O pool (Guest::destroy).
         g.destroy(&mut self.alloc);
@@ -650,7 +710,7 @@ fn main(info: &'static Info) -> ! {
     for i in 0..cfg.asid_pools as usize {
         pools.must_push((sel4::Cap::from_bits(proto::SLOT_ASID_POOL + i as u64), cfg.asids_used[i] as usize));
     }
-    let asids = AsidPools { in_use: pools.iter().map(|&(_, n)| n).sum(), pools };
+    let asids = AsidPools::new(pools);
     let info = HostInfo {
         cores: cfg.cores as usize,
         topology: topology::Topology::from_raw(cfg.topo_cpus as usize, cfg.topo_physical, cfg.topo_order),
@@ -718,7 +778,7 @@ pub fn boot_dom0(h: &mut Vmmgr) {
         dom0: true,
         hvm: false,
     };
-    let Some(id) = h.create_guest(&cfg) else {
+    let Ok(id) = h.create_guest(&cfg) else {
         l4h_rt::log!("l4h-vmmgr: cannot create dom0; the serial monitor's restart-dom0 tries again");
         return;
     };

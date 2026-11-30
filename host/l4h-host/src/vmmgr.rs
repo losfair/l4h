@@ -286,6 +286,98 @@ pub struct VmmgrConfig {
 }
 const _: () = assert!(crate::CONFIG_OFFSET + core::mem::size_of::<VmmgrConfig>() <= crate::INFO_SIZE);
 
+/// Outcome of assigning an ASID from a single pool.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PoolAssign<E> {
+    Ok,
+    /// Pool has no free ASID slots (`seL4_DeleteFirst`).
+    Full,
+    /// Another kernel error; the pool's fullness is unchanged.
+    Err(E),
+}
+
+/// Failure of [`AsidPoolSet::try_assign`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AsidError<E> {
+    /// Every pool is full.
+    Exhausted,
+    /// A kernel invocation failed for another reason.
+    Other(E),
+}
+
+/// Accounting and pool selection over a fixed set of ASID pools.
+pub struct AsidPoolSet<P, const MAX: usize> {
+    pools: crate::fixed::ArrayVec<(P, usize), MAX>,
+    per_pool: usize,
+    /// ASIDs assigned to live VSpaces of these pools.
+    pub in_use: usize,
+}
+
+impl<P: Copy, const MAX: usize> AsidPoolSet<P, MAX> {
+    pub fn new(pools: crate::fixed::ArrayVec<(P, usize), MAX>, per_pool: usize) -> Self {
+        let in_use = pools.iter().map(|&(_, n)| n).sum();
+        Self { pools, per_pool, in_use }
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.pools.len() * self.per_pool
+    }
+
+    pub fn available(&self) -> usize {
+        self.capacity().saturating_sub(self.in_use)
+    }
+
+    /// Assign an ASID via `assign(pool)`, trying pools with remaining
+    /// estimated capacity first and then retrying "full" pools (whose deleted
+    /// VSpaces may have freed ASIDs in the kernel).  Non-full kernel errors
+    /// are propagated without marking the pool full or changing `in_use`.
+    pub fn try_assign<E>(&mut self, mut assign: impl FnMut(P) -> PoolAssign<E>) -> Result<(), AsidError<E>> {
+        if self.in_use >= self.capacity() {
+            return Err(AsidError::Exhausted);
+        }
+        for (pool, used) in self.pools.iter_mut() {
+            if *used < self.per_pool {
+                match assign(*pool) {
+                    PoolAssign::Ok => {
+                        *used += 1;
+                        self.in_use += 1;
+                        return Ok(());
+                    }
+                    PoolAssign::Full => *used = self.per_pool,
+                    PoolAssign::Err(e) => return Err(AsidError::Other(e)),
+                }
+            }
+        }
+        // ASIDs of deleted VSpaces are freed by the kernel, so "full" pools
+        // may have room again.
+        for (pool, used) in self.pools.iter_mut() {
+            match assign(*pool) {
+                PoolAssign::Ok => {
+                    *used = (self.per_pool / 2).max(1);
+                    self.in_use += 1;
+                    return Ok(());
+                }
+                PoolAssign::Full => {}
+                PoolAssign::Err(e) => return Err(AsidError::Other(e)),
+            }
+        }
+        Err(AsidError::Exhausted)
+    }
+
+    /// Commit or roll back ASID accounting recorded at `before`: `Ok(v)`
+    /// returns `(v, assigned)`; `Err(e)` restores `self.in_use = before`
+    /// (the caller destroys any partial VSpaces).
+    pub fn settle<T, E>(&mut self, before: usize, res: Result<T, E>) -> Result<(T, usize), E> {
+        match res {
+            Ok(v) => Ok((v, self.in_use - before)),
+            Err(e) => {
+                self.in_use = before;
+                Err(e)
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -333,5 +425,130 @@ mod tests {
         // The filter's checks trust the MAC lock.
         assert!(!nic_flags_ok(NIC_IP_FILTER | NIC_NO_MAC_LOCK));
         assert!(!nic_flags_ok(1 << 3));
+    }
+
+    #[test]
+    fn asid_pool_exhaustion_returns_exhausted_without_bumping_in_use() {
+        let mut pools = crate::fixed::ArrayVec::<(usize, usize), 4>::new();
+        pools.must_push((0, 0));
+        pools.must_push((1, 0));
+        let mut set = AsidPoolSet::new(pools, 4);
+        let mut live = [0usize; 2];
+
+        for _ in 0..8 {
+            set.try_assign::<u32>(|p| {
+                if live[p] < 4 {
+                    live[p] += 1;
+                    PoolAssign::Ok
+                } else {
+                    PoolAssign::Full
+                }
+            })
+            .unwrap();
+        }
+        assert_eq!(set.in_use, 8);
+        assert_eq!(set.available(), 0);
+        // Exhaustion returns Exhausted and leaves in_use unchanged.
+        assert_eq!(
+            set.try_assign::<u32>(|_| PoolAssign::Full),
+            Err(AsidError::Exhausted)
+        );
+        assert_eq!(set.in_use, 8);
+    }
+
+    #[test]
+    fn asid_pool_other_error_preserves_pool_used_and_in_use() {
+        let mut pools = crate::fixed::ArrayVec::<(usize, usize), 4>::new();
+        pools.must_push((0, 0));
+        pools.must_push((1, 0));
+        let mut set = AsidPoolSet::new(pools, 4);
+
+        assert_eq!(
+            set.try_assign::<u32>(|_| PoolAssign::Err(7)),
+            Err(AsidError::Other(7))
+        );
+        assert_eq!(set.in_use, 0);
+        // Pool 0 was NOT marked full by the non-Full error, so the next assign
+        // still targets pool 0 first.
+        let mut picked = None;
+        set.try_assign::<u32>(|p| {
+            picked = Some(p);
+            PoolAssign::Ok
+        })
+        .unwrap();
+        assert_eq!(picked, Some(0));
+        assert_eq!(set.in_use, 1);
+    }
+
+    #[test]
+    fn asid_pool_settle_commits_or_rolls_back_in_use() {
+        let mut pools = crate::fixed::ArrayVec::<(usize, usize), 4>::new();
+        pools.must_push((0, 0));
+        pools.must_push((1, 0));
+        let mut set = AsidPoolSet::new(pools, 4);
+        let mut kernel_live = [0usize; 2];
+
+        // Commit 5 ASIDs across pools 0 and 1.
+        let before = set.in_use;
+        for _ in 0..5 {
+            set.try_assign::<u32>(|p| {
+                if kernel_live[p] < 4 {
+                    kernel_live[p] += 1;
+                    PoolAssign::Ok
+                } else {
+                    PoolAssign::Full
+                }
+            })
+            .unwrap();
+        }
+        assert_eq!(set.settle::<(), AsidError<u32>>(before, Ok(())), Ok(((), 5)));
+        assert_eq!(set.in_use, 5);
+        assert_eq!(set.available(), 3);
+
+        // Allocate 3 more, hit exhaustion on the 4th, and settle(Err) rolls
+        // back in_use to 5; once the caller destroys the partial VSpaces,
+        // those 3 ASIDs are reused cleanly.
+        let before = set.in_use;
+        let mut partial_pools = crate::fixed::ArrayVec::<usize, 8>::new();
+        let mut res = Ok(());
+        for _ in 0..4 {
+            match set.try_assign::<u32>(|p| {
+                if kernel_live[p] < 4 {
+                    kernel_live[p] += 1;
+                    partial_pools.must_push(p);
+                    PoolAssign::Ok
+                } else {
+                    PoolAssign::Full
+                }
+            }) {
+                Ok(()) => {}
+                Err(e) => {
+                    res = Err(e);
+                    break;
+                }
+            }
+        }
+        assert_eq!(set.settle(before, res), Err(AsidError::Exhausted));
+        assert_eq!(set.in_use, 5);
+        assert_eq!(set.available(), 3);
+        for &p in &partial_pools {
+            kernel_live[p] -= 1;
+        }
+
+        let before = set.in_use;
+        for _ in 0..3 {
+            set.try_assign::<u32>(|p| {
+                if kernel_live[p] < 4 {
+                    kernel_live[p] += 1;
+                    PoolAssign::Ok
+                } else {
+                    PoolAssign::Full
+                }
+            })
+            .unwrap();
+        }
+        assert_eq!(set.settle::<(), AsidError<u32>>(before, Ok(())), Ok(((), 3)));
+        assert_eq!(set.in_use, 8);
+        assert_eq!(kernel_live, [4, 4]);
     }
 }

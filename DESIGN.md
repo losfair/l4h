@@ -502,8 +502,11 @@ hooks (§10.2), the Android features of §5.8 and x86's
   ASID's TLB entries, so a page is never freed while another vCPU can still
   reach it.
 - **VSpace pool.** x86_64 seL4 has only 4096 ASIDs (8 pools of 512), so
-  each guest gets a fixed pool of pre-assigned VSpace roots (64; dom0's
-  `dom0_vspaces` config takes up to 256, and never fewer than its vCPUs),
+  each guest gets a fixed pool of pre-assigned VSpace roots (default 64;
+  dom0's `dom0_vspaces` config takes up to 512 and raises values below its
+  vCPU count to `vcpus`; `CTL_VM_CREATE` `args[2]` for PV guests accepts `0`
+  for `max(64, vcpus)` or an explicit `64..=512` at least `vcpus`, refuses
+  non-zero on HVM with `-EINVAL`, and returns `-ENOSPC` on ASID exhaustion),
   recycled least recently activated first. A running task pins its VSpace and reuses
   it between user stops. An mm that loses its VSpace simply refaults.
   `arch_exit_mmap()` releases its VSpace and page-table objects when the

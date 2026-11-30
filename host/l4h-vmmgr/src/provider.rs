@@ -12,6 +12,15 @@ use crate::window::Window;
 
 pub static IMAGE: &[u8] = include_bytes!(env!("L4H_GUEST_PROVIDER"));
 
+/// Whether the embedded guest provider was built with per-thread AArch64 PAC
+/// key support (`L4H_PROVIDER_ARM_PAC`, offset 24 of `struct l4h_provider`).
+pub fn has_arm_pac() -> bool {
+    IMAGE
+        .get(24..32)
+        .and_then(|b| b.try_into().ok())
+        .is_some_and(|b| u64::from_le_bytes(b) & abi::PROVIDER_ARM_PAC != 0)
+}
+
 /// False, with nothing mapped, if the guest's arena cannot grow to hold
 /// the frames and page tables: reserved first, as mapping panics.
 #[must_use]

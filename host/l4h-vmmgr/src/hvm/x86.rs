@@ -156,20 +156,22 @@ pub fn create(
     asids: &mut AsidPools,
     host_info: &HostInfo,
     cores: &[(usize, usize)],
-) -> Result<Guest, Option<Guest>> {
-    let Some(Plan { blocks, radix, estimate, .. }) = plan(cfg) else { return Err(None) };
+) -> Result<Guest, (Option<Guest>, Errno)> {
+    let Some(Plan { blocks, radix, estimate, .. }) = plan(cfg) else { return Err((None, ctl::EINVAL)) };
     if !available(host_info) || alloc.free_bytes() < estimate + (blocks + 1) * BLOCK {
-        return Err(None);
+        return Err((None, ctl::ENOMEM));
     }
-    let arena = alloc.arena(estimate).ok_or(None)?;
+    let arena = alloc.arena(estimate).ok_or((None, ctl::ENOMEM))?;
     let mut g = Guest::blank(id, cfg.name, arena, cap::CNode::from_bits(0), cap::VSpace::from_bits(0), 0, 0,
         hv::IO_POOL_GPA as usize, false, 0, 0);
     let ram = blocks * BLOCK;
     let low_ram = hv::low_ram(ram as u64) as usize;
 
     // ---- The EPT root, its PDPT and a directory for each GiB of RAM.
-    let Some(ept_slot) = g.arena.try_object(alloc, EPT_PML4_BP) else { return Err(Some(g)) };
-    asids.assign(alloc, self_cap::<cap_type::VSpace>(ept_slot));
+    let Some(ept_slot) = g.arena.try_object(alloc, EPT_PML4_BP) else { return Err((Some(g), ctl::ENOMEM)) };
+    if let Err(e) = asids.try_assign(self_cap::<cap_type::VSpace>(ept_slot)) {
+        return Err((Some(g), crate::asid_errno(e)));
+    }
     let ept = self_cap::<cap_type::EPTPML4>(ept_slot);
 
     // ---- CNodes: l4h-hvm's, its mapping CNodes, and the blocks' frames.
@@ -177,16 +179,16 @@ pub fn create(
     let cnodes = [host::CNODE_BITS, pool_radix, host::CNODE_BITS, radix, radix]
         .map(|bits| try_cnode(&mut g.arena, alloc, bits));
     let [Some(cspace), Some(keep_pool), Some(keep_small), Some(keep_ept), Some(keep_hvm)] = cnodes else {
-        return Err(Some(g));
+        return Err((Some(g), ctl::ENOMEM));
     };
     let mut h = Hvm {
         low_ram, high_ram: ram - low_ram, ept, block_cn: cap::CNode::from_bits(0), block_radix: radix,
         keep_ept, keep_hvm, cspace, keep_pool, pool_radix, keep_small, vcpu_objs: ArrayVec::new(), boot: None, attest: None,
     };
-    let Some(pdpt) = g.arena.try_object(alloc, EPT_PDPT_BP) else { return Err(Some(g)) };
+    let Some(pdpt) = g.arena.try_object(alloc, EPT_PDPT_BP) else { return Err((Some(g), ctl::ENOMEM)) };
     self_cap::<cap_type::EPTPDPT>(pdpt).eptpdpt_map(ept, 0, VmAttributes::EPT_DEFAULT).expect("EPT PDPT");
     for gib in h.ram_gibs() {
-        let Some(pd) = g.arena.try_object(alloc, EPT_PD_BP) else { return Err(Some(g)) };
+        let Some(pd) = g.arena.try_object(alloc, EPT_PD_BP) else { return Err((Some(g), ctl::ENOMEM)) };
         self_cap::<cap_type::EPTPageDirectory>(pd).ept_page_directory_map(ept, gib * GIB, VmAttributes::EPT_DEFAULT)
             .expect("EPT page directory");
     }
@@ -200,7 +202,7 @@ pub fn create(
             alloc.slots.free(s);
         }
         g.hvm = Some(h);
-        return Err(Some(g));
+        return Err((Some(g), ctl::ENOMEM));
     }
     h.block_cn = self_cap::<cap_type::CNode>(slots[0]);
     g.nr_blocks = blocks;
@@ -211,7 +213,7 @@ pub fn create(
         Ok(new) => new,
         Err(_) => {
             g.hvm = Some(h);
-            return Err(Some(g));
+            return Err((Some(g), ctl::ENOMEM));
         }
     };
     g.instance = new.instance;
@@ -247,7 +249,7 @@ pub fn create(
 
     // ---- The console: its page (input and power requests) and ring.
     if add_device(&mut g, alloc, DevKind::Console).is_none() {
-        return Err(Some(g));
+        return Err((Some(g), ctl::ENOMEM));
     }
     for i in 0..host::CONSOLE_RING_PAGES {
         let f = g.arena.object_cap::<cap_type::Granule>(alloc, FRAME_BP);
@@ -489,7 +491,7 @@ pub fn spawn(
     asids: &mut AsidPools,
     host_info: &HostInfo,
     limits: crate::sched::budget::Plan,
-) -> sel4::Result<Component> {
+) -> Result<Component, component::CreateError> {
     let comp = CONFIG.with(|cfg| {
         *cfg = core::mem::MaybeUninit::zeroed();
         let cfg = unsafe { cfg.assume_init_mut() };
@@ -512,7 +514,7 @@ pub fn spawn(
             cnode: Some(g.hvm.as_ref().unwrap().cspace),
             cnode_bits: None,
         };
-        component::try_create(&args, alloc, &mut g.arena, win, &mut |alloc, vspace| asids.assign(alloc, vspace),
+        component::try_create(&args, alloc, &mut g.arena, win, &mut |_alloc, vspace| asids.try_assign(vspace).map_err(crate::asid_to_create_error),
             &host_info.spawn_context(core))
     })?;
     // The I/O thread may only assign priorities up to the vCPU priority.

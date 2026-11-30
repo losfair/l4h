@@ -137,7 +137,7 @@ fn dom0(no_tpm: bool) {
     let sealed_cmd = cmd("sealed");
     let fresh_cmd = cmd("fresh");
     let spec = |mode| VmSpec { name: "flags", mem: 128 << 20, vcpus: 2, initrd: &initrd,
-        cmdline: mode, disks: vec![], volumes: vec![], nics: vec![], io_pool: 0, gpu: Some((64, 64)), usbs: vec![], kernel: None };
+        cmdline: mode, disks: vec![], volumes: vec![], nics: vec![], io_pool: 0, vspaces: 0, gpu: Some((64, 64)), usbs: vec![], kernel: None };
     // A clean instance seals console-in at once: input is then refused
     // (-EPERM, without taint), while its console output and display stay
     // readable (diagnostic output, not gated by a flag).

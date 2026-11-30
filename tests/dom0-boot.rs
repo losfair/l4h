@@ -97,10 +97,10 @@ pub struct Vmmgr {
 }
 
 impl Vmmgr {
-    fn create_guest(&mut self, cfg: &GuestConfig) -> Option<usize> {
+    fn create_guest(&mut self, cfg: &GuestConfig) -> Result<usize, Errno> {
         self.created = Some((cfg.vcpus, cfg.vspaces));
         self.guest = Some(Guest { devices: vec![(); self.builtins], booted: false, instance: 1, reserved: 0 });
-        Some(0)
+        Ok(0)
     }
     fn can_afford(&self, bytes: usize, asids: usize, slots: usize) -> bool {
         assert_eq!((bytes, asids, slots), (BOOT_BYTES, 0, BOOT_SLOTS));
@@ -402,7 +402,7 @@ fn a_busy_controller_is_waited_for_then_a_placeholder_taken() {
 
 #[test]
 fn dom0_vspaces_default_config_and_at_least_one_per_vcpu() {
-    for (vcpus, config, vspaces) in [(1, 0, guest::DEFAULT_VSPACES), (2, 200, 200), (8, 4, 8), (64, 0, 64)] {
+    for (vcpus, config, vspaces) in [(1, 0, guest::DEFAULT_VSPACES), (2, 200, 200), (2, 512, 512), (8, 4, 8), (64, 0, 64)] {
         let mut h = fixture(2, 0, 0, 0);
         let mut cfg: Box<VmmgrConfig> = Box::new(unsafe { core::ptr::read(h.cfg) });
         cfg.dom0_vcpus = vcpus as u64;
