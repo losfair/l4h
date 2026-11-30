@@ -5564,7 +5564,8 @@ injects these failures in a host built with `L4H_TEST_INJECT=1`;
   UEFI firmware need not fill in the BIOS data area seL4 otherwise reads.
   Initramfs images for other guests come through the dom0 API. QEMU can also
   use plain `-kernel` multiboot for development.
-- **FL4 UEFI.** Firmware starts `l4h-fl4.efi` directly. Its native loader
+- **FL4 UEFI.** Firmware starts `l4h-fl4.efi` (x86_64) or `l4h-fl4-aarch64.efi`
+  (aarch64) directly. Its native loader
   embeds FL4, the root task, the guest kernel and SDK, and uses the same
   on-disk paths and A/B selector as the seL4 releases. It resolves filesystem
   UUIDs by the FAT volume serial and labels through EFI. A front loader can
@@ -5576,7 +5577,9 @@ injects these failures in a host built with `L4H_TEST_INJECT=1`;
   `<name>\0absent`; §10.2), present or not; the bytes past the prefix are
   what it passes to the kernel, from the same buffer. In a trust domain it
   also measures the same two events into RTMR[2], including with no
-  vTPM.
+  vTPM. On aarch64, `l4h-fl4-efi` hands the kernel, root task and boot
+  modules to FL4 through the pinned `fl4-bootinfo` protocol, and `l4h-root`
+  maps the boot modules from `SEL4_BOOTINFO_HEADER_X86_BOOT_MODULES`.
 - **BIOS.** BIOS → GRUB (i386-pc) → multiboot2, for clouds whose VMs boot
   only with SeaBIOS, such as DigitalOcean. BIOS GRUB's core image is read
   into conventional memory and must stay within a few hundred KiB, so it
@@ -5632,29 +5635,30 @@ injects these failures in a host built with `L4H_TEST_INJECT=1`;
   controller, NIC or xHCI controller when it finds it (`blkd::carve_bars`)
   and drives it only if that succeeds, logging the rest; of two devices
   claiming one range, the first found takes it.
-- **Releases.** CI (`.github/workflows/release.yml`) builds, for x86_64, and
-  attaches to the GitHub release of each pushed `v*` tag, with
+- **Releases.** CI (`.github/workflows/release.yml`) builds, for x86_64 and
+  aarch64, and attaches to the GitHub release of each pushed `v*` tag, with
   `SHA256SUMS`:
-  - all four applications, in release mode, with the components packed
-    without debug information;
+  - all five UEFI applications (`l4h-generic.efi`, `l4h-xapic-nopcid.efi`,
+    `l4h-skim-xapic-nopcid.efi`, `l4h-fl4.efi`, and `l4h-fl4-aarch64.efi`),
+    in release mode, with the components packed without debug information;
   - `l4h-bios-x86_64.tar.xz`: l4h's BIOS files, with each variant's kernel as
     `kernel-VARIANT.elf` (FL4's is `kernel-fl4.elf`), the seL4 variants'
     `l4h-root.elf` and FL4's `l4h-root-fl4.elf`, for the installer;
-  - `l4h-dom0-x86_64.tar.xz` (`tools/build-dom0.sh`): the dom0 userspace
-    package, a static `l4hctl`, an example `l4h.conf` and the installer
-    (`install.py` and its static initramfs), for a dom0 of any distribution;
-    the kernel is in the UEFI application;
-  - `l4h-debug-x86_64.tar.xz`: the unstripped build (root, components, each
-    variant's kernel, its multikernel slot kernels `kernel-VARIANT-sK.elf`,
-    the shim and the guest kernel `vmlinux`), for `addr2line` on fault
-    addresses;
-  - `l4h-debug-fl4-x86_64.tar.xz`: the FL4 build unstripped (kernel,
-    root, host components, NIC drivers and guest `vmlinux`), with the
-    source commit in `fl4-revision`;
+  - `l4h-dom0-x86_64.tar.xz` and `l4h-dom0-aarch64.tar.xz` (`tools/build-dom0.sh`):
+    the dom0 userspace packages, each with a static `l4hctl`, an example
+    `l4h.conf`, and `install/initrd` + `install/kernel.release` (plus the
+    x86_64 `install/install.py` installer in `l4h-dom0-x86_64.tar.xz`), for a
+    dom0 of any distribution; the kernel is in the UEFI application;
+  - `l4h-debug-x86_64.tar.xz`: the unstripped x86_64 seL4 build (root,
+    components, each variant's kernel, its multikernel slot kernels
+    `kernel-VARIANT-sK.elf`, the shim and the guest kernel `vmlinux`), for
+    `addr2line` on fault addresses;
+  - `l4h-debug-fl4-x86_64.tar.xz` and `l4h-debug-fl4-aarch64.tar.xz`: the FL4
+    builds unstripped (kernel, root, host components, NIC drivers and guest
+    `vmlinux`, plus `l4h-hvm.elf` on aarch64), with the source commit in
+    `fl4-revision`;
   - `l4h-attest.py`, the attestation verifier (§10.2);
   - `l4h-manual.pdf`, the user manual.
-
-  No aarch64 binaries are published.
 - **Version.** Host builds use `L4H_VERSION` when set, otherwise `git
   describe --tags --match 'v*' --always --dirty`, or `unknown` without Git
   metadata; release builds set it to the tag. `l4hctl version` appends the

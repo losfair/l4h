@@ -31,7 +31,7 @@ need_arm_runtime=0
 [[ $want == *" x86_64-host "* ]] && { need_host_rust=1; need_sel4_venv=1; need_x86_runtime=1; }
 [[ $want == *" x86_64-fl4 "* ]] && { need_host_rust=1; need_fl4_rust=1; need_sel4_venv=1; need_x86_runtime=1; }
 [[ $want == *" aarch64 "* ]] && {
-    need_arm_linux=1; need_host_rust=1; need_sel4_venv=1; need_arm_runtime=1
+    need_arm_linux=1; need_host_rust=1; need_fl4_rust=1; need_sel4_venv=1; need_arm_runtime=1
 }
 [[ $want == *" aarch64-run "* ]] && { need_arm_runtime=1; }
 

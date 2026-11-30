@@ -37,6 +37,14 @@ esp=$(mktemp -d)
 trap 'rm -rf "$esp"' EXIT
 mkdir -p "$esp/EFI/BOOT"
 cp "$efi" "$esp/EFI/BOOT/BOOTAA64.EFI"
+if [ -n "${L4H_DOM0_INITRD:-}" ]; then
+    mkdir -p "$esp/l4h/dom0"
+    cp "$L4H_DOM0_INITRD" "$esp/l4h/dom0/initrd"
+fi
+if [ -n "${L4H_CONFIG:-}" ]; then
+    mkdir -p "$esp/l4h"
+    cp "$L4H_CONFIG" "$esp/l4h/l4h.conf"
+fi
 qemu-system-aarch64 -accel "${L4H_QEMU_ACCEL:-tcg}" \
     -machine "virt,acpi=${L4H_QEMU_ACPI:-off},gic-version=${L4H_QEMU_GIC_VERSION:-3},virtualization=${L4H_QEMU_VIRTUALIZATION:-on},highmem-ecam=off,highmem-mmio=off" \
     -cpu "${L4H_QEMU_CPU:-max}" -smp "${L4H_SMP:-2}" -m "${L4H_MEM_MB:-2048}" \

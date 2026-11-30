@@ -25,6 +25,9 @@ for sub in kernel/seL4 third_party/rust-sel4 third_party/sddf third_party/kemu; 
 done
 ln -s "$root/.venv" "$rebuild/.venv"
 mkdir -p "$rebuild/build/tmp"
+if [ -d "$root/build/busybox-aarch64" ]; then
+    ln -s "$root/build/busybox-aarch64" "$rebuild/build/busybox-aarch64"
+fi
 # FL4 too, from the tree build-release.sh prepared, as prepare-fl4.sh
 # leaves one (branch l4h at the pinned revision, vendor/seL4, its stamp):
 # prepare-fl4.sh then takes it as is.

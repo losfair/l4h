@@ -15,8 +15,13 @@ edition = "2021"
 license = "GPL-2.0-only"
 
 [dependencies]
-fl4-efi = { path = "fl4/crates/fl4-efi" }
 uefi = { version = "0.41.0", features = ["alloc", "global_allocator"] }
+
+[target.'cfg(target_arch = "x86_64")'.dependencies]
+fl4-efi = { path = "fl4/crates/fl4-efi" }
+
+[target.'cfg(target_arch = "aarch64")'.dependencies]
+fl4-bootinfo = { path = "fl4/crates/fl4-bootinfo" }
 
 [profile.release]
 panic = "abort"
