@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Downloaded sources shared by setup and the independent rebuild check.
-LINUX_VERSION=6.18.65
-LINUX_SHA256=c92606f956f09dc50b5a0e2af9e86763fce27ada1647de97f8d1ac8cfc95801d
+LINUX_VERSION=6.18.66
+LINUX_SHA256=ec20b4abccab56c0656ae93aa869d650b3436edb6a88cf557b66fb44911811a9
 RUSTUP_VERSION=1.29.1
 RUSTUP_SHA256=dda7234360b7f578ca8b0ddcb80145646fa61a67c1720a5abc7051b35c9fcb71
 # Cargo's trim-paths fix for dependencies outside the workspace (2026-10-24).
