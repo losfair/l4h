@@ -1,7 +1,23 @@
 Refresh kemu patch context for Linux 6.18.y (exec.c gained futex.h;
 6.18.65 dup_mm() takes the mmap lock of oldmm around the memcpy and
-mm_init()).
+mm_init(); 6.18.66 inserts obj-y += liveupdate/ in kernel/Makefile
+between livepatch/ and dma/).
 Guard the guest PC/SP accessors in proc stat when CONFIG_KEMU is off.
+Drop the 6.18.65 dup_mm hunk and the 6.18.66 kernel/Makefile hunk if
+kemu upstream rebases.
+
+--- a/0001-kemu-build.patch
++++ b/0001-kemu-build.patch
+@@ -41,7 +41,7 @@
+-@@ -54,6 +54,7 @@ obj-y += rcu/
+- obj-y += livepatch/
++@@ -55,6 +55,7 @@ obj-y += livepatch/
++ obj-y += liveupdate/
+  obj-y += dma/
+  obj-y += entry/
+ +obj-$(CONFIG_KEMU) += kemu/
+  obj-y += unwind/
+  obj-$(CONFIG_MODULES) += module/
 
 --- a/0007-kemu-fork-exit-exec.patch
 +++ b/0007-kemu-fork-exit-exec.patch
