@@ -378,7 +378,8 @@ pub fn is_modern_virtio(d: &pci::Device) -> bool {
 /// the 16-bit port space, as its users take it.
 pub fn is_legacy_virtio(d: &pci::Device) -> bool {
     let b = d.bars[0];
-    cfg!(target_arch = "x86_64") && d.virtio_caps.is_empty() && b.is_io && b.size >= 0x20
+    cfg!(target_arch = "x86_64") && d.vendor == VIRTIO_VENDOR
+        && d.virtio_caps.is_empty() && b.is_io && b.size >= 0x20
         && b.addr.checked_add(b.size).is_some_and(|end| end <= 0x1_0000)
 }
 
@@ -1199,21 +1200,14 @@ pub fn reset(disk: &mut Controller, pci: &Pci, alloc: &mut Alloc, devmem: &mut D
             true
         };
         if sas {
-            // MPI 2.5 HostDiagnostic reset, before granting the driver DMA.
-            const STATE: u32 = 0xf000_0000;
-            const READY: u32 = 0x1000_0000;
-            if r32(0) == u32::MAX { return false; }
-            if r32(0) & (STATE | 0x0800_0000) == READY { return true; }
-            for key in [0, 0xf, 4, 0xb, 2, 7, 0xd] { w32(0x04, key); }
-            if !wait(1000, &|| r32(0x08) & 0x80 != 0) { return false; }
-            w32(0x08, r32(0x08) | 4);
-            if !wait(30_000, &|| r32(0x08) & 4 == 0) { return false; }
-            let diag = r32(0x08);
-            // Host boot mode would need the previous kernel's HCB memory.
-            if diag & 0x100 != 0 { return false; }
-            w32(0x08, diag & !2);
-            w32(0x04, 0);
-            wait(20_000, &|| r32(0) & (STATE | 0x0800_0000) == READY)
+            match reset_sas3008(&mmio, ticks_per_ms) {
+                Ok(()) => true,
+                Err(stage) => {
+                    log!("l4h-root: SAS3008 {}: doorbell {:#010x}, diagnostic {:#010x}",
+                        stage, r32(0), r32(8));
+                    false
+                }
+            }
         } else if ahci {
             if r32(0) == u32::MAX { return false; }
             // AHCI 1.3.1 BIOS/OS handoff, then HBA reset. HR clearing
@@ -1247,6 +1241,98 @@ pub fn reset(disk: &mut Controller, pci: &Pci, alloc: &mut Alloc, devmem: &mut D
         disk.failed = true;
     }
     ok
+}
+
+/// Move the IOC to READY with PCI bus mastering still disabled.
+fn reset_sas3008(mmio: &Mmio, ticks_per_ms: u64) -> Result<(), &'static str> {
+    const DOORBELL: usize = 0;
+    const WRITE_SEQUENCE: usize = 4;
+    const HOST_DIAGNOSTIC: usize = 8;
+    const STATE: u32 = 0xf000_0000;
+    const DOORBELL_USED: u32 = 0x0800_0000;
+    const READY: u32 = 0x1000_0000;
+    const WRITE_ENABLE: u32 = 0x80;
+    const RESET_ADAPTER: u32 = 4;
+    const HOLD_RESET: u32 = 2;
+    const HOST_BOOT: u32 = 0x100;
+
+    let delay = |ms: u64| {
+        let deadline = host::ticks::now() + ms * ticks_per_ms;
+        while host::ticks::now() < deadline {
+            core::hint::spin_loop();
+        }
+    };
+    let doorbell = || mmio.r32(DOORBELL);
+    let ready = || doorbell() & (STATE | DOORBELL_USED) == READY;
+    let diagnostic = || mmio.r32(HOST_DIAGNOSTIC);
+    let state = doorbell();
+    if state == u32::MAX {
+        return Err("registers unavailable");
+    }
+    if state & STATE == 0 {
+        // Firmware may still be bringing the controller out of reset.
+        for _ in 0..100 {
+            if ready() {
+                return Ok(());
+            }
+            if doorbell() & STATE != 0 {
+                break;
+            }
+            delay(100);
+        }
+        if doorbell() & STATE == 0 {
+            return Err("firmware did not exit reset");
+        }
+    }
+    if ready() {
+        return Ok(());
+    }
+
+    // Like mpt3sas, retry the full unlock sequence when firmware misses it.
+    let mut diag = 0;
+    for _ in 0..20 {
+        for key in [0, 0xf, 4, 0xb, 2, 7, 0xd] {
+            mmio.w32(WRITE_SEQUENCE, key);
+        }
+        delay(100);
+        diag = diagnostic();
+        if diag == u32::MAX {
+            return Err("diagnostic register unavailable during unlock");
+        }
+        if diag & WRITE_ENABLE != 0 {
+            break;
+        }
+    }
+    if diag & WRITE_ENABLE == 0 {
+        return Err("diagnostic unlock timed out");
+    }
+    mmio.w32(HOST_DIAGNOSTIC, diag | RESET_ADAPTER);
+    delay(50);
+    let deadline = host::ticks::now() + 30_000 * ticks_per_ms;
+    loop {
+        diag = diagnostic();
+        if diag != u32::MAX && diag & RESET_ADAPTER == 0 {
+            break;
+        }
+        if host::ticks::now() >= deadline {
+            return Err("adapter reset timed out");
+        }
+        delay(256);
+    }
+    if diag & HOST_BOOT != 0 {
+        // Host boot would need the previous kernel's HCB DMA memory.
+        mmio.w32(WRITE_SEQUENCE, 0);
+        return Err("host boot mode requires preserved HCB memory");
+    }
+    mmio.w32(HOST_DIAGNOSTIC, diag & !HOLD_RESET);
+    mmio.w32(WRITE_SEQUENCE, 0);
+    for _ in 0..200 {
+        if ready() {
+            return Ok(());
+        }
+        delay(100);
+    }
+    if ready() { Ok(()) } else { Err("firmware did not enter READY") }
 }
 
 /// The virtio-pci structures of a device, at the addresses its BARs are

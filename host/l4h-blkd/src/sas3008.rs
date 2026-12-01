@@ -127,6 +127,7 @@ struct Ioc {
     reg: Mmio,
     requests: usize,
     request_bytes: usize,
+    seg_max: usize,
     post: usize,
     post_depth: usize,
     post_index: usize,
@@ -156,6 +157,13 @@ fn sge(mem: &Mmio, offset: usize, pa: u64, size: u32, flags: u8) {
     mem.w32(offset + 12, (flags as u32) << 24);
 }
 
+fn config_sge(msg: &Mmio, pa: u64, size: u32) {
+    // CONFIG takes an MPI SGE even when SCSI_IO uses IEEE SGEs.
+    // A single 64-bit, IOC-to-host simple element ends the buffer and list.
+    msg.w32(0x1c, (0xd3 << 24) | size);
+    msg.w64(0x20, pa);
+}
+
 impl Ioc {
     fn new(cfg: &BlkdConfig) -> Result<Self, Failure> {
         let reg = Mmio(cfg.bar0.va as usize);
@@ -170,6 +178,14 @@ impl Ioc {
         let version = field(0);
         let request_bytes = field(0x24) as usize * 4;
         let reply_bytes = facts[0x36] as usize * 4;
+        // MPI 2.5 counts the chain capacity in IEEE SGEs. A zero field
+        // uses the original 128-byte limit. This driver emits one chain.
+        let chain_segments = match field(0x26) {
+            0 => 128 / SGE,
+            n => n as usize,
+        };
+        let inline_segments = request_bytes.saturating_sub(SGL) / SGE;
+        let seg_max = chain_segments.max(inline_segments).min(MAX_PIECES);
         let credits = (field(0x18) as usize).min(1024);
         let free_depth = credits + 64;
         let post_depth = (credits + free_depth + 1).next_multiple_of(16);
@@ -231,6 +247,7 @@ impl Ioc {
             reg,
             requests,
             request_bytes,
+            seg_max,
             post,
             post_depth,
             post_index: 0,
@@ -375,32 +392,32 @@ impl Ioc {
         Ok(())
     }
 
-    fn device_page(&mut self, previous: u16) -> Result<Option<u16>, Failure> {
+    fn device_page_header(&self) -> Mmio {
         let msg = self.frame(1);
         msg.w8(6, 0x12); // SAS device extended page type
         msg.w32(0x14, 0x0f00_0009); // Version 9, page 0, extended type
-        msg.w32(0x18, previous as u32); // Get next device handle
-        sge(&msg, 0x1c, u64::MAX, 0, 0x40);
-        let header = self.admin(&msg, CONFIG, 3000)?;
-        if header.status == CONFIG_INVALID_PAGE {
-            return Ok(None);
-        }
-        if header.status != 0 || !(9..=1024).contains(&header.page_words) {
-            return Err("bad SAS device page header");
-        }
+        config_sge(&msg, u64::MAX, 0);
+        msg
+    }
+
+    fn device_page_read(&self, previous: u16, header: Reply) -> Mmio {
         let msg = self.frame(1);
         msg.w8(0, 1); // Read current
         msg.w16(4, header.page_words);
         msg.w8(6, 0x12);
         msg.w32(0x14, header.header);
         msg.w32(0x18, previous as u32);
-        sge(
-            &msg,
-            0x1c,
-            self.scratch.1,
-            header.page_words as u32 * 4,
-            0x40,
-        );
+        config_sge(&msg, self.scratch.1, header.page_words as u32 * 4);
+        msg
+    }
+
+    fn device_page(&mut self, previous: u16) -> Result<Option<u16>, Failure> {
+        let msg = self.device_page_header();
+        let header = self.admin(&msg, CONFIG, 3000)?;
+        if header.status != 0 || !(9..=1024).contains(&header.page_words) {
+            return Err("bad SAS device page header");
+        }
+        let msg = self.device_page_read(previous, header);
         let reply = self.admin(&msg, CONFIG, 3000)?;
         if reply.status == CONFIG_INVALID_PAGE {
             return Ok(None);
@@ -512,7 +529,7 @@ impl Ioc {
             read_only,
             flush: true,
             address: handle as u64,
-            seg_max: MAX_PIECES,
+            seg_max: self.seg_max,
         }))
     }
 
@@ -620,6 +637,9 @@ impl Driver for Sas3008 {
         let disk = &self.units[unit];
         let (cdb, cdb_len, direction) = match op {
             blk::OP_READ | blk::OP_WRITE => {
+                if data.len() > disk.info.seg_max {
+                    return Err(blk::STATUS_IOERR);
+                }
                 let block = disk.info.block_size as u64;
                 let bytes: u64 = data.iter().map(|s| s.len as u64).sum();
                 let mut cdb = [0; 16];
@@ -702,6 +722,7 @@ mod tests {
                 reg: Mmio(self.regs.as_mut_ptr() as usize),
                 requests: self.requests.as_mut_ptr() as usize,
                 request_bytes: 128,
+                seg_max: 8,
                 post: self.post.as_mut_ptr() as usize,
                 post_depth: 2,
                 post_index: 0,
@@ -717,6 +738,39 @@ mod tests {
                 invalidated: false,
             }
         }
+    }
+
+    #[test]
+    fn sas_device_page_uses_mpi_scatter_gather_and_addresses_only_the_read() {
+        let mut f = Fixture::new();
+        let mut ioc = f.ioc();
+        ioc.scratch.1 = 0x1234_5678_8765_4321;
+        let msg = ioc.device_page_header();
+        assert_eq!(msg.r8(0), 0);
+        assert_eq!(msg.r8(6), 0x12);
+        assert_eq!(msg.r32(0x14), 0x0f00_0009);
+        assert_eq!(msg.r32(0x18), 0);
+        assert_eq!(msg.r32(0x1c), 0xd300_0000);
+        assert_eq!(msg.r64(0x20), u64::MAX);
+
+        let header = Reply {
+            smid: 1,
+            status: 0,
+            scsi: 0,
+            scsi_state: 0,
+            bytes: 0,
+            function: Some(CONFIG),
+            header: 0x0f00_0008,
+            page_words: 14,
+        };
+        let msg = ioc.device_page_read(u16::MAX, header);
+        assert_eq!(msg.r8(0), 1);
+        assert_eq!(msg.r16(4), 14);
+        assert_eq!(msg.r8(6), 0x12);
+        assert_eq!(msg.r32(0x14), header.header);
+        assert_eq!(msg.r32(0x18), u16::MAX as u32);
+        assert_eq!(msg.r32(0x1c), 0xd300_0038);
+        assert_eq!(msg.r64(0x20), ioc.scratch.1);
     }
 
     #[test]
