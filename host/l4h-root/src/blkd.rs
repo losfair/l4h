@@ -190,6 +190,8 @@ impl Controller {
             blk::BLKD_NVME
         } else if is_ahci(&pci) {
             blk::BLKD_AHCI
+        } else if is_sas3008(&pci) {
+            blk::BLKD_SAS3008
         } else if is_virtio_scsi(&pci) {
             blk::BLKD_VIRTIO_SCSI
         } else {
@@ -319,7 +321,13 @@ impl Controller {
     /// MSI-X table.
     fn used_bars(&self) -> u8 {
         let d = &self.pci;
-        let regs = if self.kind == blk::BLKD_NVME { 1 } else if self.kind == blk::BLKD_AHCI { 1 << 5 } else if self.legacy_io().is_some() { 0 } else { virtio_bar_mask(d) };
+        let regs = match self.kind {
+            blk::BLKD_NVME => 1,
+            blk::BLKD_AHCI => 1 << 5,
+            blk::BLKD_SAS3008 => 1 << 1,
+            _ if self.legacy_io().is_some() => 0,
+            _ => virtio_bar_mask(d),
+        };
         regs | if self.kind == blk::BLKD_AHCI { 0 } else { d.msix.map_or(0, |m| 1 << m.table_bar) }
     }
 
@@ -341,6 +349,7 @@ impl Controller {
         match self.kind {
             blk::BLKD_NVME => "nvme",
             blk::BLKD_AHCI => "ahci",
+            blk::BLKD_SAS3008 => "sas3008",
             blk::BLKD_VIRTIO_SCSI => "virtio-scsi",
             _ => "virtio-blk",
         }
@@ -394,18 +403,27 @@ pub fn is_ahci(d: &pci::Device) -> bool {
         && !d.bars[5].is_io && d.bars[5].size >= 0x180
 }
 
+fn is_sas3008(d: &pci::Device) -> bool {
+    (d.vendor, d.device) == (0x1000, 0x0097)
+        && (d.class, d.subclass) == (0x01, 0x07)
+        && !d.bars[1].is_io && d.bars[1].size >= 0x1000
+        && pci::has_msix_support() && d.msix.is_some()
+}
+
 /// Disks l4h can pass through: also, the BARs `start` maps can be.
 pub fn is_disk(d: &pci::Device) -> bool {
     let bars = if is_nvme(d) {
         1
     } else if is_ahci(d) {
         1 << 5
+    } else if is_sas3008(d) {
+        1 << 1
     } else if is_legacy_virtio(d) {
         0
     } else {
         virtio_bar_mask(d)
     };
-    (is_virtio_blk(d) || is_virtio_scsi(d) || is_nvme(d) || is_ahci(d))
+    (is_virtio_blk(d) || is_virtio_scsi(d) || is_nvme(d) || is_ahci(d) || is_sas3008(d))
         && mappable(d, bars | if is_ahci(d) { 0 } else { d.msix.map_or(0, |m| 1 << m.table_bar) })
 }
 
@@ -559,7 +577,11 @@ pub fn start(
     let mut cfg: blk::BlkdConfig = unsafe { core::mem::zeroed() };
     cfg.kind = disk.kind;
     cfg.legacy_io = legacy_io.unwrap_or(0) as u32;
-    let register_bar = if disk.kind == blk::BLKD_AHCI { 5 } else { 0 };
+    let register_bar = match disk.kind {
+        blk::BLKD_AHCI => 5,
+        blk::BLKD_SAS3008 => 1,
+        _ => 0,
+    };
     cfg.bar0 = blk::PciRegion { va: bar_va(register_bar) as u64, len: d.bars[register_bar as usize].size };
     cfg.pci_bdf = bdf(d);
     if let Some(vector) = vector {
@@ -1149,7 +1171,10 @@ pub fn reset(disk: &mut Controller, pci: &Pci, alloc: &mut Alloc, devmem: &mut D
     }
     let nvme = disk.kind == blk::BLKD_NVME;
     let ahci = disk.kind == blk::BLKD_AHCI;
-    let (bar, off) = if nvme {
+    let sas = disk.kind == blk::BLKD_SAS3008;
+    let (bar, off) = if sas {
+        (1, 0)
+    } else if nvme {
         (0, 0)
     } else if ahci {
         (5, 0)
@@ -1173,7 +1198,23 @@ pub fn reset(disk: &mut Controller, pci: &Pci, alloc: &mut Alloc, devmem: &mut D
             }
             true
         };
-        if ahci {
+        if sas {
+            // MPI 2.5 HostDiagnostic reset, before granting the driver DMA.
+            const STATE: u32 = 0xf000_0000;
+            const READY: u32 = 0x1000_0000;
+            if r32(0) == u32::MAX { return false; }
+            if r32(0) & (STATE | 0x0800_0000) == READY { return true; }
+            for key in [0, 0xf, 4, 0xb, 2, 7, 0xd] { w32(0x04, key); }
+            if !wait(1000, &|| r32(0x08) & 0x80 != 0) { return false; }
+            w32(0x08, r32(0x08) | 4);
+            if !wait(30_000, &|| r32(0x08) & 4 == 0) { return false; }
+            let diag = r32(0x08);
+            // Host boot mode would need the previous kernel's HCB memory.
+            if diag & 0x100 != 0 { return false; }
+            w32(0x08, diag & !2);
+            w32(0x04, 0);
+            wait(20_000, &|| r32(0) & (STATE | 0x0800_0000) == READY)
+        } else if ahci {
             if r32(0) == u32::MAX { return false; }
             // AHCI 1.3.1 BIOS/OS handoff, then HBA reset. HR clearing
             // means every port's command/FIS engines have stopped.
