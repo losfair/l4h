@@ -45,7 +45,10 @@ def function(source, signature):
     start = source.index(signature)
     return source[start:source.index('\n}', start) + len('\n}')]
 pci = (root / 'host/l4h-root/src/pci.rs').read_text()
-(out / 'pci-identity.inc').write_text('impl Pci {\n' + method(pci, '    pub fn identity(') + '\n}\n')
+root_blkd = (root / 'host/l4h-root/src/blkd.rs').read_text()
+virtio_vendor = next(line for line in root_blkd.splitlines() if line.startswith('const VIRTIO_VENDOR:'))
+(out / 'pci-identity.inc').write_text('impl Pci {\n' + method(pci, '    pub fn identity(') + '\n}\n'
+    + virtio_vendor + '\n' + function(root_blkd, 'pub fn is_legacy_virtio('))
 nicd = (root / 'host/l4h-root/src/nicd.rs').read_text()
 (out / 'nicd-cfg.inc').write_text('\n'.join(function(nicd, f) for f in ['fn cap_holding(', 'fn cap_len(', 'fn cap_write_bits(']))
 amdvi = (root / 'host/l4h-root/src/amdvi.rs').read_text()
@@ -271,6 +274,10 @@ rustc +stable --edition=2024 --test -L dependency="$out" \
     --extern l4h_host="$out/libl4h_host.rlib" --extern actual_virtio="$out/libl4h_virtio.rlib" \
     "$root/tests/ahci.rs" -o "$out/ahci-tests"
 "$out/ahci-tests"
+rustc +stable --edition=2024 --test -L dependency="$out" \
+    --extern l4h_host="$out/libl4h_host.rlib" --extern l4h_virtio="$out/libl4h_virtio.rlib" \
+    "$root/tests/sas3008.rs" -o "$out/sas3008-tests"
+"$out/sas3008-tests"
 L4H_BLKD_TEST_SRC="$out/blkd-main.inc" rustc +stable --edition=2024 --test -L dependency="$out" \
     --extern l4h_host="$out/libl4h_host.rlib" \
     "$root/tests/blk-ipc.rs" -o "$out/blk-ipc-tests"

@@ -14,6 +14,7 @@
 
 mod ahci;
 mod nvme;
+mod sas3008;
 mod scsi;
 mod virtio;
 
@@ -101,6 +102,7 @@ pub trait Driver {
 enum Drv {
     Ahci(ahci::Ahci),
     Nvme(nvme::Nvme),
+    Sas3008(sas3008::Sas3008),
     Scsi(scsi::VirtioScsi),
     Virtio(virtio::VirtioBlk),
 }
@@ -112,6 +114,7 @@ impl Deref for Drv {
         match self {
             Drv::Ahci(d) => d,
             Drv::Nvme(d) => d,
+            Drv::Sas3008(d) => d,
             Drv::Scsi(d) => d,
             Drv::Virtio(d) => d,
         }
@@ -123,6 +126,7 @@ impl DerefMut for Drv {
         match self {
             Drv::Ahci(d) => d,
             Drv::Nvme(d) => d,
+            Drv::Sas3008(d) => d,
             Drv::Scsi(d) => d,
             Drv::Virtio(d) => d,
         }
@@ -727,6 +731,7 @@ fn main(info: &'static Info) -> ! {
     let drv = match cfg.kind {
         blk::BLKD_AHCI => Drv::Ahci(ahci::Ahci::new(id, cfg, info.header().tsc_hz)),
         blk::BLKD_NVME => Drv::Nvme(nvme::Nvme::new(id, cfg)),
+        blk::BLKD_SAS3008 => Drv::Sas3008(sas3008::Sas3008::new(id, cfg)),
         blk::BLKD_VIRTIO_SCSI => Drv::Scsi(scsi::VirtioScsi::new(id, cfg)),
         _ => Drv::Virtio(virtio::VirtioBlk::new(id, cfg)),
     };

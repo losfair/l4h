@@ -114,7 +114,7 @@ pub mod mailbox {
 }
 
 mod production {
-    use crate::{ahci, l4h_virtio, nvme, scsi, virtio};
+    use crate::{ahci, l4h_virtio, nvme, sas3008, scsi, virtio};
     include!(env!("L4H_BLKD_TEST_SRC"));
 
     pub fn run(info: &'static crate::Info) -> ! {
@@ -140,6 +140,7 @@ mod ahci {
     }
 }
 mod nvme { pub type Nvme = crate::MockDriver; }
+mod sas3008 { pub type Sas3008 = crate::MockDriver; }
 mod scsi { pub type VirtioScsi = crate::MockDriver; }
 mod virtio { pub type VirtioBlk = crate::MockDriver; }
 mod l4h_virtio {

@@ -1,4 +1,4 @@
-//! Intel 82599 SFP+ and X550 10GbE driver (Linux `ixgbe`):
+//! Intel 82599 SFP+, X540 and X550 10GbE driver (Linux `ixgbe`):
 //! one RX and one TX queue with advanced descriptors, frames
 //! copied between the switch and DMA buffers owned by this driver, as for
 //! virtio-net.
@@ -27,8 +27,8 @@ pub const MANIFEST: crate::sdk::Manifest = crate::sdk::Manifest {
     bars: 1 << 0,
     msix_min: 2,
     dma_bits: 22,
-    // 82599 single-port SFP+, X550T, X550T1.
-    ..crate::sdk::Manifest::empty().with_name("ixgbe").with_matches(&[crate::sdk::PciMatch::id(0x8086, 0x1557), crate::sdk::PciMatch::id(0x8086, 0x1563), crate::sdk::PciMatch::id(0x8086, 0x15d1)])
+    // 82599 single-port SFP+, X540T, X550T, X550T1.
+    ..crate::sdk::Manifest::empty().with_name("ixgbe").with_matches(&[crate::sdk::PciMatch::id(0x8086, 0x1557), crate::sdk::PciMatch::id(0x8086, 0x1528), crate::sdk::PciMatch::id(0x8086, 0x1563), crate::sdk::PciMatch::id(0x8086, 0x15d1)])
 };
 
 const HDR: usize = net::HDR_SIZE;
@@ -638,6 +638,7 @@ impl Ixgbe {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mac {
     I82599,
+    X540,
     X550,
 }
 
@@ -645,13 +646,14 @@ impl Mac {
     fn from_device_id(id: u16) -> Self {
         match id {
             0x1557 => Self::I82599,
+            0x1528 => Self::X540,
             0x1563 | 0x15d1 => Self::X550,
             _ => unreachable!("ixgbe manifest matched an unsupported device"),
         }
     }
 
     fn name(self) -> &'static str {
-        match self { Self::I82599 => "82599", Self::X550 => "X550" }
+        match self { Self::I82599 => "82599", Self::X540 => "X540", Self::X550 => "X550" }
     }
 
     fn reset(self, regs: &Mmio, wait_us: &impl Fn(u64), poll: &impl Fn(usize, u32, u32, u64) -> bool, n: usize) {
@@ -674,8 +676,8 @@ impl Mac {
         }
         regs.w32(EIMC, 0x7fff_ffff);
         regs.r32(EICR);
-        // 82599 has 512 KiB of RX packet memory. X550 has 384 KiB.
-        regs.w32(RXPBSIZE0, match self { Self::I82599 => 512 << 10, Self::X550 => 384 << 10 });
+        // 82599 has 512 KiB of RX packet memory. X540/X550 have 384 KiB.
+        regs.w32(RXPBSIZE0, match self { Self::I82599 => 512 << 10, Self::X540 | Self::X550 => 384 << 10 });
         if let Some((autoc, autoc2)) = saved_link {
             // The SFP+/DAC link was configured by firmware or Linux. A MAC
             // reset must not replace that mode with the EEPROM defaults.
@@ -742,7 +744,7 @@ impl Mac {
     }
 
     fn swsm_release(self, regs: &Mmio) {
-        if self == Self::X550 { regs.w32(SWFW_SYNC, regs.r32(SWFW_SYNC) & !SWFW_REGSMP); }
+        if self != Self::I82599 { regs.w32(SWFW_SYNC, regs.r32(SWFW_SYNC) & !SWFW_REGSMP); }
         let mask = SWSM_SMBI | if self == Self::I82599 { SWSM_SWESMBI } else { 0 };
         regs.w32(SWSM, regs.r32(SWSM) & !mask);
     }

@@ -843,6 +843,7 @@ fn run(args: &[String]) -> Result<i32> {
                     // Target and LUN.
                     2 => format!("virtio-scsi {}:{}", addr & 0xff, addr >> 8),
                     3 => format!("ahci port {addr}"),
+                    4 => format!("sas3008 handle {addr:#06x}"),
                     _ => "virtio-blk".to_string(),
                 };
                 let failed = if r.vals[2] != 0 { ", failed (quarantined)" } else { "" };
