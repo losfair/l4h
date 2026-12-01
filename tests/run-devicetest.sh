@@ -271,6 +271,10 @@ rustc +stable --edition=2024 --test -L dependency="$out" \
     --extern l4h_host="$out/libl4h_host.rlib" --extern actual_virtio="$out/libl4h_virtio.rlib" \
     "$root/tests/ahci.rs" -o "$out/ahci-tests"
 "$out/ahci-tests"
+rustc +stable --edition=2024 --test -L dependency="$out" \
+    --extern l4h_host="$out/libl4h_host.rlib" --extern l4h_virtio="$out/libl4h_virtio.rlib" \
+    "$root/tests/sas3008.rs" -o "$out/sas3008-tests"
+"$out/sas3008-tests"
 L4H_BLKD_TEST_SRC="$out/blkd-main.inc" rustc +stable --edition=2024 --test -L dependency="$out" \
     --extern l4h_host="$out/libl4h_host.rlib" \
     "$root/tests/blk-ipc.rs" -o "$out/blk-ipc-tests"

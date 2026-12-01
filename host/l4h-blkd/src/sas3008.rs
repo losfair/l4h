@@ -671,3 +671,106 @@ impl Driver for Sas3008 {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Fixture {
+        regs: [u64; 32],
+        requests: [u64; 32],
+        chain: [u64; MAX_PIECES * 2],
+        replies: [u64; 8],
+        free: [u32; 2],
+        post: [u64; 2],
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            Self {
+                regs: [0; 32],
+                requests: [0; 32],
+                chain: [0; MAX_PIECES * 2],
+                replies: [0; 8],
+                free: [0; 2],
+                post: [u64::MAX; 2],
+            }
+        }
+
+        fn ioc(&mut self) -> Ioc {
+            Ioc {
+                reg: Mmio(self.regs.as_mut_ptr() as usize),
+                requests: self.requests.as_mut_ptr() as usize,
+                request_bytes: 128,
+                post: self.post.as_mut_ptr() as usize,
+                post_depth: 2,
+                post_index: 0,
+                free: Mmio(self.free.as_mut_ptr() as usize),
+                free_depth: 2,
+                free_index: 1,
+                replies: (self.replies.as_mut_ptr() as usize, 0x10000),
+                reply_bytes: 64,
+                sense: 0x20000,
+                chains: (self.chain.as_mut_ptr() as usize, 0x30000),
+                scratch: (0, 0),
+                topology_live: true,
+                invalidated: false,
+            }
+        }
+    }
+
+    #[test]
+    fn multi_segment_read_uses_the_slot_chain_with_the_original_dma_ranges() {
+        let mut f = Fixture::new();
+        let ioc = f.ioc();
+        let data = [
+            Seg {
+                pa: 0x1000,
+                len: 512,
+            },
+            Seg {
+                pa: 0x8000,
+                len: 1024,
+            },
+            Seg {
+                pa: 0x1_0000_0000,
+                len: 2048,
+            },
+        ];
+        assert_eq!(ioc.scsi(1, 7, &[0x88; 16], 2 << 24, &data), 3584);
+        assert_eq!(ioc.reg.r64(REQUEST_POST), (7u64 << 48) | (1 << 16));
+        let request = Mmio(ioc.requests + ioc.request_bytes);
+        assert_eq!(request.r8(2) as usize * SGE, SGL);
+        assert_eq!(request.r64(SGL), 0x30000);
+        assert_eq!(request.r32(SGL + 8), 48);
+        let chain = Mmio(ioc.chains.0);
+        for (i, part) in data.iter().enumerate() {
+            assert_eq!(chain.r64(i * SGE), part.pa);
+            assert_eq!(chain.r32(i * SGE + 8), part.len);
+        }
+        assert_eq!(chain.r8(2 * SGE + 15), 0x40);
+    }
+
+    #[test]
+    fn a_topology_event_prevents_submissions_to_old_handles() {
+        let mut f = Fixture::new();
+        f.post[0] = (0x10000 << 32) | 1;
+        let ioc = f.ioc();
+        let msg = Mmio(ioc.replies.0);
+        msg.w8(3, EVENT_NOTIFICATION);
+        msg.w16(0x14, TOPOLOGY_CHANGE);
+        let mut driver = Sas3008 {
+            ioc: Some(ioc),
+            units: ArrayVec::new(),
+            active: [None; SLOTS],
+            id: 0,
+        };
+        driver.reap(&mut |_, _| panic!("event is not an I/O completion"));
+        assert_eq!(
+            driver.start(1, 0, blk::OP_FLUSH, 0, &[]),
+            Err(blk::STATUS_IOERR)
+        );
+        assert_eq!(f.regs[REQUEST_POST / 8], 0);
+        assert_eq!(f.free[0], 0x10000);
+    }
+}
