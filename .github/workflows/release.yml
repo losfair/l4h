@@ -34,7 +34,7 @@ defaults:
 
 env:
   # Must match tools/source-pins.sh (cache key of the Linux tarball).
-  LINUX_VERSION: 6.18.65
+  LINUX_VERSION: 6.18.66
   L4H_LINUX_CC: ccache gcc
   L4H_LINUX_CC_AARCH64: ccache aarch64-linux-gnu-gcc
   CCACHE_DIR: ${{ github.workspace }}/.ccache
