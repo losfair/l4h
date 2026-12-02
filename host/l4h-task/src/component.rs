@@ -346,6 +346,20 @@ pub struct SpawnContext {
     pub serial_lanes: u64,
 }
 
+/// Failure of [`try_create`]: distinguishes ASID pool exhaustion from kernel
+/// invocation errors so callers can report `ENOSPC` vs `EIO`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CreateError {
+    AsidExhausted,
+    Sel4(sel4::Error),
+}
+
+impl From<sel4::Error> for CreateError {
+    fn from(e: sel4::Error) -> Self {
+        CreateError::Sel4(e)
+    }
+}
+
 /// Create a component, without starting it.  Objects come from `arena`.
 pub fn create(
     args: &SpawnArgs,
@@ -355,19 +369,23 @@ pub fn create(
     assign_asid: &mut dyn FnMut(&mut Alloc, cap::VSpace),
     context: &SpawnContext,
 ) -> Component {
-    try_create(args, alloc, arena, win, assign_asid, context).expect("component scheduling")
+    try_create(args, alloc, arena, win, &mut |alloc, vspace| {
+        assign_asid(alloc, vspace);
+        Ok(())
+    }, context)
+    .expect("component scheduling")
 }
 
-/// As create, but let a VMM's parent isolate a scheduling failure to
+/// As create, but let a VMM's parent isolate a scheduling or ASID failure to
 /// that guest. Its unstarted objects remain owned by the guest's arena.
 pub fn try_create(
     args: &SpawnArgs,
     alloc: &mut Alloc,
     arena: &mut Arena,
     win: &mut Window,
-    assign_asid: &mut dyn FnMut(&mut Alloc, cap::VSpace),
+    assign_asid: &mut dyn FnMut(&mut Alloc, cap::VSpace) -> Result<(), CreateError>,
     context: &SpawnContext,
-) -> sel4::Result<Component> {
+) -> Result<Component, CreateError> {
     let local_cnode = alloc.slots.cnode();
     let elf = Elf::parse(args.elf).expect("component ELF");
     let mut ctx = ObjCtx::arena(alloc, arena);
@@ -397,7 +415,7 @@ pub fn try_create(
         )
     });
     drop(ctx);
-    assign_asid(alloc, vspace);
+    assign_asid(alloc, vspace)?;
 
     let c = Component { local_cnode, id: args.id, kind: args.kind, tcb, cnode, vspace, ntfn, service_ep, sc, cnode_bits };
 

@@ -1,17 +1,20 @@
-# Build what l4h ships for x86_64 and keep it as workflow artifacts:
-# - the UEFI applications, one per seL4 variant plus FL4, each with its
-#   matching guest kernel and build SDK (tools/build-efi.sh);
-# - l4h-bios-x86_64.tar.xz, the same for BIOS machines (tools/mkbios.sh);
-# - l4h-debug-x86_64.tar.xz, the same build unstripped, for decoding fault
-#   addresses and computing launch digests;
-# - l4h-debug-fl4-x86_64.tar.xz, the FL4 stack unstripped and its source pin;
-# - l4h-dom0-x86_64.tar.xz, the dom0 userspace tools (tools/build-dom0.sh);
+# Build what l4h ships for x86_64 and aarch64 and keep it as workflow artifacts:
+# - the UEFI applications, one per x86_64 seL4 variant plus x86_64 and aarch64
+#   FL4, each with its matching guest kernel and build SDK
+#   (tools/build-efi.sh, L4H_ARCH=aarch64 tools/build-fl4-efi.sh);
+# - l4h-bios-x86_64.tar.xz, the same for x86_64 BIOS machines (tools/mkbios.sh);
+# - l4h-debug-x86_64.tar.xz, the x86_64 seL4 build unstripped, for decoding
+#   fault addresses and computing launch digests;
+# - l4h-debug-fl4-x86_64.tar.xz and l4h-debug-fl4-aarch64.tar.xz, the FL4
+#   stacks unstripped and their source pin;
+# - l4h-dom0-x86_64.tar.xz and l4h-dom0-aarch64.tar.xz, the dom0 userspace
+#   tools (tools/build-dom0.sh);
 # - l4h-attest.py, the verifier of attestation reports;
 # - l4h-manual.pdf, the user manual, showing the tag it was built for.
 # Tests run separately in test.yml; building and publishing never wait
 # for test results.
 # A pushed v* tag also publishes them, with their checksums, as a GitHub
-# release.  aarch64 has no shipped artifacts yet (DESIGN.md §11).
+# release (DESIGN.md §11).
 name: release
 
 on:
@@ -33,6 +36,7 @@ env:
   # Must match tools/source-pins.sh (cache key of the Linux tarball).
   LINUX_VERSION: 6.18.65
   L4H_LINUX_CC: ccache gcc
+  L4H_LINUX_CC_AARCH64: ccache aarch64-linux-gnu-gcc
   CCACHE_DIR: ${{ github.workspace }}/.ccache
   CCACHE_MAXSIZE: 2G
   CARGO_TERM_COLOR: always
@@ -74,7 +78,7 @@ jobs:
             ccache-release-
             ccache-x86_64-
       - name: Set up
-        run: tools/ci-setup.sh x86_64
+        run: tools/ci-setup.sh x86_64 aarch64
       - name: Install manual build tools
         run: |
           apt-get install -y -q --no-install-recommends \
@@ -110,8 +114,10 @@ jobs:
               build/efi/l4h-generic.efi build/efi/l4h-xapic-nopcid.efi \
               build/efi/l4h-skim-xapic-nopcid.efi \
               build/efi/l4h-fl4.efi build/efi/l4h-debug-fl4-x86_64.tar.xz \
+              build/efi/l4h-fl4-aarch64.efi build/efi/l4h-debug-fl4-aarch64.tar.xz \
               build/efi/l4h-bios-x86_64.tar.xz \
-              build/efi/l4h-dom0-x86_64.tar.xz build/efi/l4h-debug-x86_64.tar.xz \
+              build/efi/l4h-dom0-x86_64.tar.xz build/efi/l4h-dom0-aarch64.tar.xz \
+              build/efi/l4h-debug-x86_64.tar.xz \
               build/efi/l4h-attest.py build/efi/l4h-manual.pdf build/efi/SHA256SUMS
       - name: Upload logs
         if: failure()

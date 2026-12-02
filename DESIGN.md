@@ -362,7 +362,7 @@ arch/l4h/
   kernel/   also the software page tables, TLB sync and VSpace mirror (tlb.c, vspace.c)
   kernel/skas/   uaccess, mm context and process/syscall glue
   os-sel4/  boot and dispatch through the versioned guest ABI provider
-  drivers/  virtio_l4h transport, hvc console, l4hctl, attestation, memory hotplug, RTC, RNG, SDK
+  drivers/  virtio_l4h transport, hvc console, l4hctl, attestation, memory hotplug, RTC, RNG, SDK, FKI (aarch64)
   include/  kernel, shared and UAPI headers
   x86/      x86_64 signal frames, TLS, syscall table, vDSO and register glue
   arm64/    native AArch64 ABI, atomics, context switching and module relocations
@@ -502,8 +502,11 @@ hooks (§10.2), the Android features of §5.8 and x86's
   ASID's TLB entries, so a page is never freed while another vCPU can still
   reach it.
 - **VSpace pool.** x86_64 seL4 has only 4096 ASIDs (8 pools of 512), so
-  each guest gets a fixed pool of pre-assigned VSpace roots (64; dom0's
-  `dom0_vspaces` config takes up to 256, and never fewer than its vCPUs),
+  each guest gets a fixed pool of pre-assigned VSpace roots (default 64;
+  dom0's `dom0_vspaces` config takes up to 512 and raises values below its
+  vCPU count to `vcpus`; `CTL_VM_CREATE` `args[2]` for PV guests accepts `0`
+  for `max(64, vcpus)` or an explicit `64..=512` at least `vcpus`, refuses
+  non-zero on HVM with `-EINVAL`, and returns `-ENOSPC` on ASID exhaustion),
   recycled least recently activated first. A running task pins its VSpace and reuses
   it between user stops. An mm that loses its VSpace simply refaults.
   `arch_exit_mmap()` releases its VSpace and page-table objects when the
@@ -759,7 +762,14 @@ arguments, including pool addresses, device indices and lifecycle state.
   the common x86_64 image and is enabled only when the host supplies EPT roots. ABI 10
   defines this bootstrap contract; old guest binaries cannot boot it.
 - **Built-in drivers.** All shipped drivers are built into Linux, sharing
-  their text and rodata between guests.
+  their text and rodata between guests. On AArch64 (`CONFIG_L4H_FKI=y`),
+  this includes the built-in Foreign Kernel Interface (FKI v5) driver
+  (`arch/l4h/drivers/fki/`), which stays inactive by default (allocating no
+  devices, network interfaces, or memory in dom0 or ordinary guests) until
+  activated with `fki.enable=1` on the guest kernel command line. Its
+  `<linux/fki.h>` header and `fki_*` exports are carried into `/dev/l4hsdk`
+  so external foreign-kernel modules can compile against the SDK and load
+  directly without shipping a separate `fki.ko`.
 - **Build SDK.** `tools/build-sdk.sh` creates an EROFS image of Kbuild,
   headers, `.config`, `Module.symvers` and the l4h ABI/provider headers.
   It contains no loadable drivers. The SDK's `Makefile` selects `ARCH=l4h`
@@ -5561,7 +5571,8 @@ injects these failures in a host built with `L4H_TEST_INJECT=1`;
   UEFI firmware need not fill in the BIOS data area seL4 otherwise reads.
   Initramfs images for other guests come through the dom0 API. QEMU can also
   use plain `-kernel` multiboot for development.
-- **FL4 UEFI.** Firmware starts `l4h-fl4.efi` directly. Its native loader
+- **FL4 UEFI.** Firmware starts `l4h-fl4.efi` (x86_64) or `l4h-fl4-aarch64.efi`
+  (aarch64) directly. Its native loader
   embeds FL4, the root task, the guest kernel and SDK, and uses the same
   on-disk paths and A/B selector as the seL4 releases. It resolves filesystem
   UUIDs by the FAT volume serial and labels through EFI. A front loader can
@@ -5573,7 +5584,9 @@ injects these failures in a host built with `L4H_TEST_INJECT=1`;
   `<name>\0absent`; §10.2), present or not; the bytes past the prefix are
   what it passes to the kernel, from the same buffer. In a trust domain it
   also measures the same two events into RTMR[2], including with no
-  vTPM.
+  vTPM. On aarch64, `l4h-fl4-efi` hands the kernel, root task and boot
+  modules to FL4 through the pinned `fl4-bootinfo` protocol, and `l4h-root`
+  maps the boot modules from `SEL4_BOOTINFO_HEADER_X86_BOOT_MODULES`.
 - **BIOS.** BIOS → GRUB (i386-pc) → multiboot2, for clouds whose VMs boot
   only with SeaBIOS, such as DigitalOcean. BIOS GRUB's core image is read
   into conventional memory and must stay within a few hundred KiB, so it
@@ -5629,29 +5642,30 @@ injects these failures in a host built with `L4H_TEST_INJECT=1`;
   controller, NIC or xHCI controller when it finds it (`blkd::carve_bars`)
   and drives it only if that succeeds, logging the rest; of two devices
   claiming one range, the first found takes it.
-- **Releases.** CI (`.github/workflows/release.yml`) builds, for x86_64, and
-  attaches to the GitHub release of each pushed `v*` tag, with
+- **Releases.** CI (`.github/workflows/release.yml`) builds, for x86_64 and
+  aarch64, and attaches to the GitHub release of each pushed `v*` tag, with
   `SHA256SUMS`:
-  - all four applications, in release mode, with the components packed
-    without debug information;
+  - all five UEFI applications (`l4h-generic.efi`, `l4h-xapic-nopcid.efi`,
+    `l4h-skim-xapic-nopcid.efi`, `l4h-fl4.efi`, and `l4h-fl4-aarch64.efi`),
+    in release mode, with the components packed without debug information;
   - `l4h-bios-x86_64.tar.xz`: l4h's BIOS files, with each variant's kernel as
     `kernel-VARIANT.elf` (FL4's is `kernel-fl4.elf`), the seL4 variants'
     `l4h-root.elf` and FL4's `l4h-root-fl4.elf`, for the installer;
-  - `l4h-dom0-x86_64.tar.xz` (`tools/build-dom0.sh`): the dom0 userspace
-    package, a static `l4hctl`, an example `l4h.conf` and the installer
-    (`install.py` and its static initramfs), for a dom0 of any distribution;
-    the kernel is in the UEFI application;
-  - `l4h-debug-x86_64.tar.xz`: the unstripped build (root, components, each
-    variant's kernel, its multikernel slot kernels `kernel-VARIANT-sK.elf`,
-    the shim and the guest kernel `vmlinux`), for `addr2line` on fault
-    addresses;
-  - `l4h-debug-fl4-x86_64.tar.xz`: the FL4 build unstripped (kernel,
-    root, host components, NIC drivers and guest `vmlinux`), with the
-    source commit in `fl4-revision`;
+  - `l4h-dom0-x86_64.tar.xz` and `l4h-dom0-aarch64.tar.xz` (`tools/build-dom0.sh`):
+    the dom0 userspace packages, each with a static `l4hctl`, an example
+    `l4h.conf`, and `install/initrd` + `install/kernel.release` (plus the
+    x86_64 `install/install.py` installer in `l4h-dom0-x86_64.tar.xz`), for a
+    dom0 of any distribution; the kernel is in the UEFI application;
+  - `l4h-debug-x86_64.tar.xz`: the unstripped x86_64 seL4 build (root,
+    components, each variant's kernel, its multikernel slot kernels
+    `kernel-VARIANT-sK.elf`, the shim and the guest kernel `vmlinux`), for
+    `addr2line` on fault addresses;
+  - `l4h-debug-fl4-x86_64.tar.xz` and `l4h-debug-fl4-aarch64.tar.xz`: the FL4
+    builds unstripped (kernel, root, host components, NIC drivers and guest
+    `vmlinux`, plus `l4h-hvm.elf` on aarch64), with the source commit in
+    `fl4-revision`;
   - `l4h-attest.py`, the attestation verifier (§10.2);
   - `l4h-manual.pdf`, the user manual.
-
-  No aarch64 binaries are published.
 - **Version.** Host builds use `L4H_VERSION` when set, otherwise `git
   describe --tags --match 'v*' --always --dirty`, or `unknown` without Git
   metadata; release builds set it to the tag. `l4hctl version` appends the

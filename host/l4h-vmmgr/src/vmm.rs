@@ -119,7 +119,7 @@ pub fn spawn(
     asids: &mut AsidPools,
     host_info: &HostInfo,
     limits: crate::sched::budget::Plan,
-) -> sel4::Result<Component> {
+) -> Result<Component, component::CreateError> {
     let backends = core::mem::take(&mut g.backends);
     let comp = CONFIG.with(|cfg| {
         *cfg = core::mem::MaybeUninit::zeroed();
@@ -140,7 +140,7 @@ fn create(
     asids: &mut AsidPools,
     host_info: &HostInfo,
     limits: crate::sched::budget::Plan,
-) -> sel4::Result<Component> {
+) -> Result<Component, component::CreateError> {
     cfg.guest_id = g.id as u32;
     cfg.nr_vcpus = g.vcpus.len() as u32;
     cfg.io_pool_gpa = g.pool.gpa as u64;
@@ -210,7 +210,7 @@ fn create(
         cnode_bits: None,
     };
     component::try_create(
-        &args, alloc, &mut g.arena, win, &mut |alloc, vspace| asids.assign(alloc, vspace),
+        &args, alloc, &mut g.arena, win, &mut |_alloc, vspace| asids.try_assign(vspace).map_err(crate::asid_to_create_error),
         &host_info.spawn_context(core),
     )
 }

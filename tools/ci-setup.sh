@@ -14,6 +14,10 @@ for path in "$root" "$root/kernel/seL4" "$root/third_party/"{rust-sel4,sddf,kemu
     git config --global --add safe.directory "$path"
 done
 source "$root/tools/source-pins.sh"
+if [ -z "$RUSTUP_SHA256" ]; then
+    echo "tools/ci-setup.sh: unsupported build host $L4H_HOST_TRIPLE" >&2
+    exit 1
+fi
 want=" ${*:-x86_64} "
 
 need_x86_linux=0
@@ -31,14 +35,17 @@ need_arm_runtime=0
 [[ $want == *" x86_64-host "* ]] && { need_host_rust=1; need_sel4_venv=1; need_x86_runtime=1; }
 [[ $want == *" x86_64-fl4 "* ]] && { need_host_rust=1; need_fl4_rust=1; need_sel4_venv=1; need_x86_runtime=1; }
 [[ $want == *" aarch64 "* ]] && {
-    need_arm_linux=1; need_host_rust=1; need_sel4_venv=1; need_arm_runtime=1
+    need_arm_linux=1; need_host_rust=1; need_fl4_rust=1; need_sel4_venv=1; need_arm_runtime=1
 }
 [[ $want == *" aarch64-run "* ]] && { need_arm_runtime=1; }
 
 pkgs=(git ca-certificates curl xz-utils bzip2 wget sudo procps kmod
     build-essential gcc g++ make python3
     libelf-dev cpio rsync busybox-static e2fsprogs erofs-utils
-    gcc-aarch64-linux-gnu libc6-dev-arm64-cross)
+    gcc-aarch64-linux-gnu)
+# An x86_64 host cross-compiles AArch64 code against the cross libc; an
+# AArch64 host uses its native libc6-dev from build-essential.
+[ "$L4H_HOST_TRIPLE" = aarch64-unknown-linux-gnu ] || pkgs+=(libc6-dev-arm64-cross)
 if [ "$need_x86_runtime" = 1 ]; then
     pkgs+=(qemu-system-x86 qemu-utils gdb ovmf grub-efi-amd64-bin grub-pc-bin mtools fdisk
         swtpm swtpm-tools python3-cryptography acpica-tools)
@@ -70,7 +77,7 @@ if [ "$need_host_rust" = 1 ] || [ "$need_x86_linux" = 1 ] || [ "$need_fl4_rust" 
         # rustup-init acts on its file name.
         init=$(mktemp -d)/rustup-init
         curl -sSfL -o "$init" \
-            "https://static.rust-lang.org/rustup/archive/$RUSTUP_VERSION/x86_64-unknown-linux-gnu/rustup-init"
+            "https://static.rust-lang.org/rustup/archive/$RUSTUP_VERSION/$L4H_HOST_TRIPLE/rustup-init"
         echo "$RUSTUP_SHA256  $init" | sha256sum -c --quiet
         chmod +x "$init"
         "$init" -y --profile minimal --default-toolchain stable
@@ -107,9 +114,12 @@ if [ "$need_host_rust" = 1 ] || [ "$need_x86_linux" = 1 ] || [ "$need_fl4_rust" 
 fi
 
 if [ "$need_arm_runtime" = 1 ]; then
-    # Extract the foreign BusyBox without replacing the build host's binary.
-    dpkg --add-architecture arm64
-    apt-get update -q
+    # Extract the guest's BusyBox without replacing the build host's binary
+    # (on an arm64 host, apt already knows the architecture).
+    if [ "$(dpkg --print-architecture)" != arm64 ]; then
+        dpkg --add-architecture arm64
+        apt-get update -q
+    fi
     if [ "$need_arm_linux" = 1 ]; then
         # SDK helpers run natively on the guest.
         apt-get install -y -q --no-install-recommends libssl-dev:arm64

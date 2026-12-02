@@ -5,7 +5,12 @@
 
 extern crate alloc;
 use alloc::{vec, vec::Vec};
-use fl4_efi::Firmware;
+#[cfg(target_arch = "aarch64")]
+mod aarch64;
+#[cfg(target_arch = "aarch64")]
+use aarch64::{Firmware, with_firmware};
+#[cfg(target_arch = "x86_64")]
+use fl4_efi::{Firmware, with_firmware};
 use uefi::{
     Status, boot,
     proto::tcg::{
@@ -136,7 +141,7 @@ fn main() -> Status {
     let system = uefi::table::system_table_raw().unwrap().as_ptr().cast();
     // The entry macro has installed the firmware's image handle and system table.
     Status(unsafe {
-        fl4_efi::with_firmware(image, system, |fw| match boot_l4h(fw) {
+        with_firmware(image, system, |fw| match boot_l4h(fw) {
             Ok(()) => Status::SUCCESS.0,
             Err(reason) => {
                 fw.print(format_args!("l4h-efi: {reason}"));
@@ -158,6 +163,13 @@ fn panic(_: &core::panic::PanicInfo<'_>) -> ! {
         }
     }
     loop {
-        unsafe { core::arch::asm!("hlt") };
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            core::arch::asm!("hlt")
+        };
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            core::arch::asm!("wfi")
+        };
     }
 }

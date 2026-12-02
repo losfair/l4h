@@ -26,8 +26,8 @@ pub fn plan(_: &GuestConfig) -> Option<Plan> {
 }
 
 pub fn create(_: usize, _: &GuestConfig, _: &mut Alloc, _: &mut AsidPools, _: &HostInfo, _: &[(usize, usize)])
-    -> Result<Guest, Option<Guest>> {
-    Err(None)
+    -> Result<Guest, (Option<Guest>, Errno)> {
+    Err((None, ctl::ENODEV))
 }
 
 pub fn add_device(_: &mut Guest, _: &mut Alloc, _: DevKind) -> Option<usize> {
@@ -55,8 +55,8 @@ pub fn start_slots(_: &Guest) -> usize {
 }
 
 pub fn spawn(_: &mut Guest, _: &mut Alloc, _: &mut crate::window::Window, _: &mut AsidPools, _: &HostInfo,
-    _: crate::sched::budget::Plan) -> sel4::Result<crate::component::Component> {
-    Err(sel4::Error::IllegalOperation)
+    _: crate::sched::budget::Plan) -> Result<crate::component::Component, crate::component::CreateError> {
+    Err(crate::component::CreateError::Sel4(sel4::Error::IllegalOperation))
 }
 
 pub fn signal(_: &Guest, _: &mut Alloc) {}

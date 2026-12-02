@@ -354,10 +354,12 @@ pub struct CtlSync {
 }
 
 /// -> vals: cores, free bytes, total bytes, nr disks, nr vms, nr NICs;
-/// data[0..8]: physical cores (u64, little-endian; 0 on older hosts).
+/// data[0..8]: physical cores (u64, little-endian; 0 on older hosts);
+/// data[8..16]: host capability flags (u64, little-endian, HOST_CAP_*; 0 on older hosts).
 pub const CTL_HOST_INFO: u32 = 1;
-/// args: ram, vcpus, -, -, I/O pool, flags (VM_CREATE_*) -> vals[0] = vm,
-/// vals[1] = lowest GPA for the initrd (0 for an HVM guest).
+/// args: ram, vcpus, vspaces (0 = default 64, else 64..=512; 0 for HVM), -, I/O pool,
+/// flags (VM_CREATE_*) -> vals[0] = vm, vals[1] = lowest GPA for the initrd
+/// (0 for an HVM guest).
 pub const CTL_VM_CREATE: u32 = 2;
 pub const CTL_VM_LOAD: u32 = 3;
 /// args: vm, initrd gpa, initrd size; for an HVM guest also kernel gpa,
@@ -592,6 +594,43 @@ pub struct CtlVcpuStat {
 pub const VM_CREATED: u32 = 1;
 pub const VM_RUNNING: u32 = 2;
 pub const VM_STOPPED: u32 = 3;
+
+/// CTL_HOST_INFO data[8..16]: AArch64 host has full five-key Pointer
+/// Authentication for PV guests (via `l4h_tcb_set_pac`): address auth
+/// (`ID_AA64ISAR1_EL1.{APA,API}` or `ID_AA64ISAR2_EL1.APA3`) and generic
+/// auth `PACGA` (`ID_AA64ISAR1_EL1.{GPA,GPI}` or `ID_AA64ISAR2_EL1.GPA3`).
+/// FL4 enforces identical PAC fields across all online CPUs at SMP bringup
+/// (`ap_caps.rs`); HVM guests still mask PAC per `sysreg.rs`.
+pub const HOST_CAP_ARM64_PAUTH_FULL: u64 = 1 << 0;
+
+/// Whether AArch64 ID registers (`[ISAR0, ISAR1, ISAR2, PFR0, PFR1]`) report
+/// both address authentication and generic authentication (`PACGA`).
+pub const fn arm64_pauth_full(cpu_id: &[u64; 5]) -> bool {
+    let isar1 = cpu_id[1];
+    let isar2 = cpu_id[2];
+    let addr = ((isar1 >> 4) & 0xf) != 0 || ((isar1 >> 8) & 0xf) != 0 || ((isar2 >> 12) & 0xf) != 0;
+    let generic = ((isar1 >> 24) & 0xf) != 0 || ((isar1 >> 28) & 0xf) != 0 || ((isar2 >> 8) & 0xf) != 0;
+    addr && generic
+}
+
+/// `struct l4h_provider.features`: microkernel/provider was built with
+/// per-thread AArch64 PAC key support (`seL4_TCB_SetPACKeys`,
+/// `L4H_PROVIDER_ARM_PAC` in `include/l4h/guest.h`).
+pub const PROVIDER_ARM_PAC: u64 = 1 << 3;
+
+/// Host capability flags (`HOST_CAP_*`) derived from `cpu_id` and whether the
+/// host microkernel/provider was built with per-thread PAC support.
+pub const fn host_caps(cpu_id: &[u64; 5], provider_pac: bool) -> u64 {
+    if provider_pac && arm64_pauth_full(cpu_id) {
+        HOST_CAP_ARM64_PAUTH_FULL
+    } else {
+        0
+    }
+}
+
+/// CTL_VM_CREATE args[2]: PV guest VSpace pool size bounds.
+pub const VM_VSPACES_DEFAULT: usize = 64;
+pub const VM_VSPACES_MAX: usize = 512;
 
 /// CTL_VM_CREATE args[5]: an HVM guest (DESIGN.md §5.11), which runs an
 /// unmodified x86-64 kernel with virtio-pci devices; USB, GPU and memory
@@ -1082,5 +1121,30 @@ mod tests {
         assert_eq!(SLOT_HIGH_VSPACE, SLOT_GICV + 1);
         assert!(SLOT_HIGH_VSPACE < SLOT_DYN_BASE);
         assert_eq!(BOOT_HIGH_VSPACE & (BOOT_DOM0 | BOOT_TOPOLOGY), 0);
+    }
+
+    #[test]
+    fn arm64_pauth_full_detection() {
+        assert!(!arm64_pauth_full(&[0; 5]));
+        assert_eq!(host_caps(&[0; 5], false), 0);
+        assert_eq!(host_caps(&[0; 5], true), 0);
+        // Address auth alone (APA, API, APA3) is not sufficient.
+        assert!(!arm64_pauth_full(&[0, 1 << 4, 0, 0, 0]));
+        assert!(!arm64_pauth_full(&[0, 1 << 8, 0, 0, 0]));
+        assert!(!arm64_pauth_full(&[0, 0, 1 << 12, 0, 0]));
+        // Generic auth alone (GPA, GPI, GPA3) is not sufficient.
+        assert!(!arm64_pauth_full(&[0, 1 << 24, 0, 0, 0]));
+        assert!(!arm64_pauth_full(&[0, 1 << 28, 0, 0, 0]));
+        assert!(!arm64_pauth_full(&[0, 0, 1 << 8, 0, 0]));
+        // Any address auth + any generic auth sets HOST_CAP_ARM64_PAUTH_FULL
+        // only when the host provider also has PAC syscall support compiled in.
+        for addr in [(1 << 4, 0), (1 << 8, 0), (0, 1 << 12)] {
+            for generic in [(1 << 24, 0), (1 << 28, 0), (0, 1 << 8)] {
+                let id = [0, addr.0 | generic.0, addr.1 | generic.1, 0, 0];
+                assert!(arm64_pauth_full(&id));
+                assert_eq!(host_caps(&id, false), 0);
+                assert_eq!(host_caps(&id, true), HOST_CAP_ARM64_PAUTH_FULL);
+            }
+        }
     }
 }
