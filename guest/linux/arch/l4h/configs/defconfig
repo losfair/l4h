@@ -325,6 +325,11 @@ CONFIG_DEFAULT_SECURITY_DAC=y
 CONFIG_AUDIT=y
 CONFIG_PSI=y
 CONFIG_PSI_DEFAULT_DISABLED=y
+# MGLRU, off until a guest turns it on (/sys/kernel/mm/lru_gen/enabled): a
+# guest with no swap sets its min_ttl_ms so that the kernel OOM-kills rather
+# than thrash on page cache until the whole guest stalls.
+CONFIG_LRU_GEN=y
+# CONFIG_LRU_GEN_ENABLED is not set
 CONFIG_BOOT_CONFIG=y
 # ART's default garbage collector; and zram swap for lmkd.
 CONFIG_USERFAULTFD=y
