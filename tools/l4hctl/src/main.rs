@@ -797,6 +797,7 @@ fn run(args: &[String]) -> Result<i32> {
             println!("disks:  {}", info.disks);
             println!("vms:    {}", info.vms);
             println!("smt:    {}", smt_name(info.smt));
+            println!("max ports: {}", info.max_ports);
             if info.caps != 0 {
                 let mut names = Vec::new();
                 if info.caps & HOST_CAP_ARM64_PAUTH_FULL != 0 {

@@ -559,7 +559,9 @@ enum l4h_ctl_op {
 	/* -> vals: cores, free bytes, total bytes, nr disks, nr vms, nr NICs;
 	 * data[0..8]: physical cores (u64, little-endian; 0 on older hosts);
 	 * data[8..16]: host capability flags (u64, little-endian, L4H_HOST_CAP_*;
-	 * 0 on older hosts). */
+	 * 0 on older hosts); data[16..24]: the node's L4H_SMT_* policy;
+	 * data[24..32]: the most vNIC ports netd serves (0 on older hosts,
+	 * which serve 48). */
 	L4H_CTL_HOST_INFO = 1,
 	/* args: ram bytes (rounded up to 2 MiB), vcpus, vspaces (0 = default
 	 * L4H_VM_VSPACES_DEFAULT, else L4H_VM_VSPACES_DEFAULT..=L4H_VM_VSPACES_MAX;

@@ -355,7 +355,9 @@ pub struct CtlSync {
 
 /// -> vals: cores, free bytes, total bytes, nr disks, nr vms, nr NICs;
 /// data[0..8]: physical cores (u64, little-endian; 0 on older hosts);
-/// data[8..16]: host capability flags (u64, little-endian, HOST_CAP_*; 0 on older hosts).
+/// data[8..16]: host capability flags (u64, little-endian, HOST_CAP_*; 0 on older hosts);
+/// data[16..24]: the node's SMT policy (SMT_*); data[24..32]: the most vNIC
+/// ports netd serves (0 on older hosts, which serve 48).
 pub const CTL_HOST_INFO: u32 = 1;
 /// args: ram, vcpus, vspaces (0 = default 64, else 64..=512; 0 for HVM), -, I/O pool,
 /// flags (VM_CREATE_*) -> vals[0] = vm, vals[1] = lowest GPA for the initrd
