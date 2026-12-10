@@ -1855,7 +1855,13 @@ seL4 does no load balancing, so `l4h-vmmgr` runs a balancer every 100 ms.
   sibling. The node's policy is l4h.conf's `smt_policy` (reported by
   `CTL_HOST_INFO` and `l4hctl info`); a VM may ask for its own at creation
   (`CTL_VM_CREATE` `args[5]` `VM_CREATE_SMT`, `l4hctl create --smt`; its
-  effective policy is in `CtlVm::flags`). dom0 always shares.
+  effective policy is in `CtlVm::flags`). dom0 always shares. Whole-core
+  policies need the cores to be known (`Topology::verified`: root read
+  every CPU's core with CPUID, and the multikernel shim gave no core's
+  siblings to two partitions): on an unverified topology, where every CPU
+  would pass for a whole core, the node shares cores whatever
+  `smt_policy` says (vmmgr logs it) and a VM's lease fails with
+  `ENODEV`.
   - Service CPUs' cores (§7.8) run no guest under any policy.
   - `shared`, the default: every thread runs vCPUs, overcommitted, and a
     guest's vCPUs take the siblings of one physical core together before

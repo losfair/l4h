@@ -212,6 +212,9 @@ mod sched {
     impl Smt {
         pub fn effective(node: Smt, own: Option<Smt>) -> Smt { own.unwrap_or(node) }
     }
+    pub fn smt_for(info: &super::HostInfo, own: Option<Smt>) -> Result<Smt, l4h_host::errno::Errno> {
+        Ok(Smt::effective(info.smt, own))
+    }
     pub fn place(_: &Vmmgr, vcpus: usize, _: usize, _: Smt) -> Option<Vec<(usize, usize)>> {
         Some((0..vcpus).map(|i| (i, i)).collect())
     }

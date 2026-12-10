@@ -654,8 +654,10 @@ pub const SMT_EXCLUSIVE: u64 = 2;
 /// Whole cores leased to the VM, two vCPUs each on the siblings (density).
 pub const SMT_EXCLUSIVE_PAIRED: u64 = 3;
 /// CTL_VM_CREATE args[5]: the VM's own SMT policy, SMT_* + 1 at this
-/// shift (0: the node's); SMT_NO_SHARING is refused (EINVAL), and a lease
-/// that finds too few free whole cores fails with ENOSPC.
+/// shift (0: the node's); SMT_NO_SHARING is refused (EINVAL), a lease on a
+/// host whose CPU topology is unverified fails with ENODEV (and the node
+/// shares cores whatever its smt_policy), and one that finds too few free
+/// whole cores fails with ENOSPC.
 pub const VM_CREATE_SMT_SHIFT: u32 = 1;
 pub const VM_CREATE_SMT: u64 = 7 << VM_CREATE_SMT_SHIFT;
 /// CtlVm::flags.

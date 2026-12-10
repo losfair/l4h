@@ -74,3 +74,9 @@ fn round_robin_over_the_selection() {
     let none = ServiceCpus::new(0, |_| 0);
     assert_eq!((none.count(), none.mask(), none.assign()), (0, 0, None));
 }
+
+#[test]
+fn the_broadcast_apic_id_is_never_a_service_cpu() {
+    // 0xff in an 8-bit MSI destination reaches every CPU.
+    assert!(service::MAX_MSI_APIC < 0xff);
+}

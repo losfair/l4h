@@ -293,6 +293,10 @@ pub struct VmmgrConfig {
     pub topo_cpus: u64,
     pub topo_physical: [u8; MAX_CORES],
     pub topo_order: [u8; MAX_CORES],
+    /// Nonzero if every CPU's physical core was read from the CPU and no
+    /// other partition holds a sibling of ours (Topology::verified):
+    /// else vmmgr refuses whole-core SMT policies.
+    pub topo_verified: u64,
     pub watchdog_secs: u64,
     /// trustd runs: its flags are at FLAGS_VA, SLOT_FLAGS_EP acts on them.
     pub trust: u64,

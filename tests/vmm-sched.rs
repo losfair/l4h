@@ -1347,3 +1347,28 @@ fn busy_cpus_are_read_where_they_run_and_vmmgr_returns_home() {
     assert_eq!(h.guest(0).unwrap().vcpus[0].usage, 800);
     assert_limits(&h);
 }
+
+#[test]
+fn whole_core_policies_need_a_verified_topology() {
+    let info = |topology: topology::Topology| HostInfo { timeslice_us: 5000, tsc_hz: 1_000_000, cores: 4, topology,
+        smt: sched::Smt::Shared, usable: 0, reserved: 0, service_cpus: 0 };
+    let lease = Some(sched::Smt::Exclusive { paired: false });
+    // A flat topology (no CPUID topology, or a partition sharing cores):
+    // the node shares, whatever it asked, and a lease is refused.
+    for raw in [l4h_abi::SMT_NO_SHARING, l4h_abi::SMT_EXCLUSIVE, l4h_abi::SMT_EXCLUSIVE_PAIRED] {
+        let h = sched::host_policy(info(topology::Topology::flat(4)), raw, 0);
+        assert_eq!(h.smt, sched::Smt::Shared, "policy {raw}");
+        assert_eq!(h.usable, 0b1111);
+        assert_eq!(sched::smt_for(&h, lease), Err(l4h_host::errno::ENODEV));
+        assert_eq!(sched::smt_for(&h, None), Ok(sched::Smt::Shared));
+    }
+    // Known cores: as asked.
+    let h = sched::host_policy(info(topology::Topology::from_ids(&[0, 0, 1, 1])), l4h_abi::SMT_NO_SHARING, 0);
+    assert_eq!((h.smt, h.usable), (sched::Smt::NoSharing, 0b0101));
+    assert_eq!(sched::smt_for(&h, lease), Ok(lease.unwrap()));
+    // A verified topology passed through vmmgr's config keeps it.
+    let t = topology::Topology::from_ids(&[0, 0, 1, 1]);
+    let (cpus, physical, order) = t.raw();
+    let passed = topology::Topology::from_raw(cpus, physical, order);
+    assert!(!passed.verified() && passed.with_verified(true).verified());
+}
