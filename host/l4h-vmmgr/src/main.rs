@@ -77,6 +77,7 @@ const RESERVE_SLOTS: usize = 16384;
 pub struct HostInfo {
     pub cores: usize,
     pub topology: topology::Topology,
+    pub dom0_cpu0_core: Option<usize>,
     pub tsc_hz: u64,
     /// The kernel makes VCPU and EPT objects, on VT-x or AMD-V (VmmgrConfig::vtx).
     pub vtx: bool,
@@ -297,7 +298,7 @@ impl Vmmgr {
         }
         let id = (0..MAX_GUESTS).find(|&i| self.guest(i).is_none()).ok_or(ctl::ENOSPC)?;
         self.alloc.slots.track(id);
-        let cores = sched::place(self, cfg.vcpus, self.info.stagger());
+        let cores = sched::place(self, cfg.vcpus, self.info.stagger(), cfg.dom0);
         let g = self.asids.transaction(|asids| {
             match guest::create(id, cfg, &mut self.alloc, asids, &self.info, kernel, &cores) {
                 Ok(mut g) => {
@@ -349,7 +350,7 @@ impl Vmmgr {
         }
         let id = (0..MAX_GUESTS).find(|&i| self.guest(i).is_none()).ok_or(ctl::ENOSPC)?;
         self.alloc.slots.track(id);
-        let cores = sched::place(self, cfg.vcpus, self.info.stagger());
+        let cores = sched::place(self, cfg.vcpus, self.info.stagger(), false);
         let g = self.asids.transaction(|asids| {
             hvm::create(id, cfg, &mut self.alloc, asids, &self.info, &cores)
         });
@@ -711,9 +712,13 @@ fn main(info: &'static Info) -> ! {
         pools.must_push((sel4::Cap::from_bits(proto::SLOT_ASID_POOL + i as u64), cfg.asids_used[i] as usize));
     }
     let asids = AsidPools::new(pools);
+    let cores = cfg.cores as usize;
+    let topology = topology::Topology::from_raw(cfg.topo_cpus as usize, cfg.topo_physical, cfg.topo_order);
+    let dom0_cpu0_core = cfg.dom0_cpu0_core.checked_sub(1).map(|cpu| cpu as usize);
     let info = HostInfo {
-        cores: cfg.cores as usize,
-        topology: topology::Topology::from_raw(cfg.topo_cpus as usize, cfg.topo_physical, cfg.topo_order),
+        cores,
+        topology,
+        dom0_cpu0_core,
         tsc_hz: cfg.tsc_hz,
         vtx: cfg.vtx != 0,
         cpu_id: cfg.cpu_id,

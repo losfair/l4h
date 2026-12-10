@@ -501,6 +501,9 @@ Variable & Meaning & Default \\
 \texttt{dom0\_cmdline} & dom0's kernel command line & \texttt{L4H\_DOM0\_CMDLINE} \\
 \texttt{dom0\_mem\_mb} & dom0's RAM in MiB & 256 \\
 \texttt{dom0\_vcpus} & dom0's vCPUs & 1 \\
+\texttt{dom0\_cpu0\_core} & Reserve the selected host CPU's physical core for
+  dom0's first vCPU. The VMM and other vCPUs use the remaining cores.
+  Requires detected x86 CPU topology and a core free of host services. & unset \\
 \texttt{dom0\_io\_pool\_mb} & dom0's I/O pool in MiB, a power of two up to 256 & 4 \\
 \texttt{dom0\_disks} & attach the first $n$ host disks to dom0 & 64 (all) \\
 \texttt{dom0\_disk0\_mb} & of host disk 0, dom0 gets only the first $n$ MiB, as

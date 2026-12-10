@@ -284,6 +284,8 @@ pub struct VmmgrConfig {
     pub has_gicv_frames: u64,
     /// dom0's process VSpaces; 0: vmmgr's default.
     pub dom0_vspaces: u64,
+    /// The reserved CPU for dom0 vCPU 0, plus one. Zero leaves placement unchanged.
+    pub dom0_cpu0_core: u64,
 }
 const _: () = assert!(crate::CONFIG_OFFSET + core::mem::size_of::<VmmgrConfig>() <= crate::INFO_SIZE);
 

@@ -197,7 +197,7 @@ fn create(
         core::slice::from_raw_parts(cfg as *const host::VmmConfig as *const u8, core::mem::size_of::<host::VmmConfig>())
     };
 
-    let core = g.vcpus[0].core;
+    let core = g.vmm_limits.expect("VMM limits").0;
     let args = SpawnArgs {
         id: g.id as u32,
         kind: host::KIND_VMM,

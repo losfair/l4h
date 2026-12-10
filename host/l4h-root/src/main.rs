@@ -109,6 +109,7 @@ static mut DISKS: ArrayVec<Disk, MAX_DISKS> = ArrayVec::new();
 pub struct HostInfo {
     pub cores: usize,
     pub topology: topology::Topology,
+    pub topology_known: bool,
     pub tsc_hz: u64,
     log_frames: u64,
     serial_frames: u64,
@@ -511,7 +512,7 @@ fn main(bootinfo: &sel4::BootInfoPtr) -> sel4::Result<Never> {
     layout::guard_stack(bootinfo);
     layout::check_image(bootinfo);
     let cores = bootinfo.inner().numNodes as usize;
-    let topology = topology::discover(
+    let (topology, topology_known) = topology::discover(
         cores, bootinfo.inner().nodeID as usize, slot::SC.cap(), slot::VSPACE.cap(),
         bootinfo.sched_control().range().start,
     );
@@ -597,6 +598,7 @@ fn main(bootinfo: &sel4::BootInfoPtr) -> sel4::Result<Never> {
     let info = HostInfo {
         cores,
         topology,
+        topology_known,
         tsc_hz,
         log_frames: {
             let first = (&raw const LOG) as usize;

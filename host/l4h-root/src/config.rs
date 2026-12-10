@@ -98,6 +98,8 @@ pub const UPLINK2_AUTO: u32 = u32::MAX;
 pub struct Config {
     pub dom0_mem_mb: usize,
     pub dom0_vcpus: usize,
+    /// L4H CPU whose physical core is reserved for dom0's first vCPU.
+    pub dom0_cpu0_core: Option<usize>,
     /// dom0's I/O pool (a power of two, 1-256 MiB); 0, the default: room
     /// for full receive rings on its vNICs (host::iopool::for_nics), at
     /// least 4 MiB.
@@ -183,6 +185,7 @@ impl Config {
         let mut c = Config {
             dom0_mem_mb: parse_usize(option_env!("L4H_DOM0_MEM_MB"), 256),
             dom0_vcpus: parse_usize(option_env!("L4H_DOM0_VCPUS"), 1),
+            dom0_cpu0_core: None,
             dom0_io_pool_mb: parse_usize(option_env!("L4H_DOM0_IO_POOL_MB"), 0),
             dom0_vspaces: parse_usize(option_env!("L4H_DOM0_VSPACES"), 0),
             dom0_disks: parse_usize(option_env!("L4H_DOM0_DISKS"), 64),
@@ -243,6 +246,7 @@ impl Config {
         match key {
             "dom0_mem_mb" => num(&mut self.dom0_mem_mb),
             "dom0_vcpus" => num(&mut self.dom0_vcpus),
+            "dom0_cpu0_core" => try_parse_usize(value).map(|n| self.dom0_cpu0_core = Some(n)).is_some(),
             "dom0_io_pool_mb" => num(&mut self.dom0_io_pool_mb),
             "dom0_vspaces" => num(&mut self.dom0_vspaces),
             "dom0_disks" => num(&mut self.dom0_disks),

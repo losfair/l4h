@@ -59,7 +59,7 @@ pub enum Action {
 /// carries. Spread over physical cores before SMT siblings, preferring the
 /// least loaded ones; `stagger` rotates ties so that guests of equal size
 /// do not all start on the same cores.
-pub fn place(topology: &Topology, load: &[usize; MAX_CPUS], stagger: usize, out: &mut [(usize, usize)]) {
+pub fn place(topology: &Topology, load: &[usize; MAX_CPUS], stagger: usize, reserved: Option<usize>, out: &mut [(usize, usize)]) {
     let cpus = topology.physical().len();
     let mut cpu_load = *load;
     let mut threads = [0usize; MAX_CPUS];
@@ -68,7 +68,8 @@ pub fn place(topology: &Topology, load: &[usize; MAX_CPUS], stagger: usize, out:
         threads[topology.core(c)] += 1;
         core_load[topology.core(c)] += load[c];
     }
-    let cores = topology.physical_cores();
+    let eligible = |p| topology.core(p) == p && Some(p) != reserved;
+    let cores = (0..cpus).filter(|&p| eligible(p)).count();
     if cores == 0 {
         return;
     }
@@ -79,7 +80,7 @@ pub fn place(topology: &Topology, load: &[usize; MAX_CPUS], stagger: usize, out:
     for slot in out.iter_mut() {
         let mut best = None;
         // Physical cores in CPU order: `i` is the core's index among them.
-        for (i, p) in (0..cpus).filter(|&c| topology.core(c) == c).enumerate() {
+        for (i, p) in (0..cpus).filter(|&p| eligible(p)).enumerate() {
             let w = threads[p];
             let tier = if depth[p] < w { depth[p] } else { 1000 + depth[p] };
             let key = (tier, core_load[p] * 100 / w, core_load[p], (i + cores - stagger % cores) % cores);
@@ -107,7 +108,9 @@ pub fn place(topology: &Topology, load: &[usize; MAX_CPUS], stagger: usize, out:
 /// so equal loads do not trade vCPUs every cooldown.  `vmm_load` is what
 /// VMMs used of each CPU over the period (their vCPUs' samples do not
 /// say): it is load there, and a busy unit that stays (vmm_busy).
-pub fn choose(topology: &Topology, sample: &[Sample], elapsed_us: u64, vmm_load: &[u64; MAX_CPUS]) -> Option<Action> {
+pub fn choose(topology: &Topology, sample: &[Sample], elapsed_us: u64, vmm_load: &[u64; MAX_CPUS],
+    reserved: Option<usize>) -> Option<Action>
+{
     if elapsed_us == 0 {
         return None;
     }
@@ -198,8 +201,8 @@ pub fn choose(topology: &Topology, sample: &[Sample], elapsed_us: u64, vmm_load:
             let new: i64 = (0..cpus).filter(|&c| on_either(topology, c, ps, pd)).map(|c| b[c] * b[c]).sum();
             (old - new, lightly)
         };
-        for ps in (0..cpus).filter(|&p| topology.core(p) == p && g_busy[p] > 0 && movable[p]) {
-            for pd in (0..cpus).filter(|&p| topology.core(p) == p && p != ps) {
+        for ps in (0..cpus).filter(|&p| topology.core(p) == p && Some(p) != reserved && g_busy[p] > 0 && movable[p]) {
+            for pd in (0..cpus).filter(|&p| topology.core(p) == p && Some(p) != reserved && p != ps) {
                 if size[pd] > 0 && !movable[pd] {
                     continue;
                 }
@@ -234,6 +237,7 @@ pub fn choose(topology: &Topology, sample: &[Sample], elapsed_us: u64, vmm_load:
     for s in sample.iter().filter(|s| s.movable && is_busy(s)) {
         let src = s.cpu;
         let ps = topology.core(src);
+        if Some(ps) == reserved { continue; }
         for dst in (0..cpus).filter(|&c| c != src && topology.core(c) == ps) {
             let logical_gain = busy[src] - busy[dst] - 1;
             if logical_gain < 0 || (logical_gain == 0 && !(busy[src] >= 2 && light(dst))) {

@@ -195,7 +195,7 @@ fn apply(t: &Topology, s: &mut [Sample], a: Action) -> Vec<(usize, usize)> {
 }
 
 fn step(t: &Topology, s: &[Sample]) -> Option<(usize, usize)> {
-    let a = choose(t, s, PERIOD, &NO_VMM)?;
+    let a = choose(t, s, PERIOD, &NO_VMM, None)?;
     let mut copy: Vec<_> = s.iter().map(|x| Sample { ..*x }).collect();
     let moved = apply(t, &mut copy, a);
     assert_eq!(moved.len(), 1, "{a:?}");
@@ -225,21 +225,21 @@ fn busy_smt_siblings_use_an_idle_physical_core() {
 fn one_busy_vcpu_per_physical_core_stays_put() {
     let t = Topology::from_ids(&[0, 0, 1, 1]);
     let s = [vcpu(0, 0, 0, PERIOD), vcpu(1, 0, 2, PERIOD)];
-    assert_eq!(choose(&t, &s, PERIOD, &NO_VMM), None);
+    assert_eq!(choose(&t, &s, PERIOD, &NO_VMM, None), None);
 }
 
 #[test]
 fn all_threads_busy_and_balanced_stay_put() {
     let t = Topology::from_ids(&[0, 0, 1, 1]);
     let s: Vec<_> = (0..4).map(|cpu| vcpu(cpu, 0, cpu, PERIOD)).collect();
-    assert_eq!(choose(&t, &s, PERIOD, &NO_VMM), None);
+    assert_eq!(choose(&t, &s, PERIOD, &NO_VMM, None), None);
 }
 
 #[test]
 fn balance_within_a_physical_core_when_no_spare_core() {
     let t = Topology::from_ids(&[0, 0, 1, 1]);
     let s = [vcpu(0, 0, 0, PERIOD / 2), vcpu(1, 0, 0, PERIOD / 2), vcpu(2, 0, 2, PERIOD), vcpu(3, 0, 3, PERIOD)];
-    assert!(matches!(choose(&t, &s, PERIOD, &NO_VMM), Some(Action::IntraCore { src: 0, dst: 1, .. })));
+    assert!(matches!(choose(&t, &s, PERIOD, &NO_VMM, None), Some(Action::IntraCore { src: 0, dst: 1, .. })));
 }
 
 #[test]
@@ -254,9 +254,9 @@ fn cooldown_vcpus_are_counted_but_not_moved() {
     let t = Topology::from_ids(&[0, 0, 1, 1]);
     let mut s = [vcpu(0, 0, 0, PERIOD), vcpu(1, 0, 1, PERIOD)];
     s[0].movable = false;
-    assert_eq!(choose(&t, &s, PERIOD, &NO_VMM), Some(Action::VcoreSwap { guest: 1, ps: 0, pd: 2 }));
+    assert_eq!(choose(&t, &s, PERIOD, &NO_VMM, None), Some(Action::VcoreSwap { guest: 1, ps: 0, pd: 2 }));
     s[1].movable = false;
-    assert_eq!(choose(&t, &s, PERIOD, &NO_VMM), None);
+    assert_eq!(choose(&t, &s, PERIOD, &NO_VMM, None), None);
 }
 
 #[test]
@@ -266,7 +266,7 @@ fn equivalent_destinations_prefer_moving_a_vcore_to_swapping_it() {
     // would gain as much as taking the empty core 2.
     let mut s = vcores(&t, vec![vcpu(0, 0, 0, PERIOD), vcpu(1, 0, 1, PERIOD), vcpu(0, 1, 2, 0)]);
     s[1].movable = false;
-    assert_eq!(choose(&t, &s, PERIOD, &NO_VMM), Some(Action::VcoreSwap { guest: 0, ps: 0, pd: 4 }));
+    assert_eq!(choose(&t, &s, PERIOD, &NO_VMM, None), Some(Action::VcoreSwap { guest: 0, ps: 0, pd: 4 }));
     assert_eq!(step(&t, &s), Some((0, 4)));
 }
 
@@ -277,7 +277,7 @@ fn lightly_loaded_targets_and_flat_topology_keep_working() {
     assert_eq!(step(&t, &s), Some((0, 1)));
     let mut full = s;
     full[2].used = PERIOD;
-    assert_eq!(choose(&t, &full, PERIOD, &NO_VMM), None);
+    assert_eq!(choose(&t, &full, PERIOD, &NO_VMM, None), None);
 }
 
 #[test]
@@ -286,10 +286,10 @@ fn starved_busy_vcpus_count_and_low_caps_do_not_trigger_migration() {
     let s: Vec<_> = (0..10).map(|g| vcpu(g, 0, 0, PERIOD / 10)).collect();
     assert_eq!(step(&t, &s), Some((0, 1)));
     let capped = [vcpu(0, 0, 0, PERIOD / 10), vcpu(1, 0, 0, PERIOD / 10)];
-    assert_eq!(choose(&t, &capped, PERIOD, &NO_VMM), None);
-    assert_eq!(choose(&t, &s, 0, &NO_VMM), None);
-    assert_eq!(choose(&Topology::flat(1), &[vcpu(0, 0, 0, PERIOD)], PERIOD, &NO_VMM), None);
-    assert_eq!(choose(&t, &[], PERIOD, &NO_VMM), None);
+    assert_eq!(choose(&t, &capped, PERIOD, &NO_VMM, None), None);
+    assert_eq!(choose(&t, &s, 0, &NO_VMM, None), None);
+    assert_eq!(choose(&Topology::flat(1), &[vcpu(0, 0, 0, PERIOD)], PERIOD, &NO_VMM, None), None);
+    assert_eq!(choose(&t, &[], PERIOD, &NO_VMM, None), None);
 }
 
 /// Two PV guests spinning on one CPU, which seL4 divided 84:16 (measured,
@@ -305,13 +305,13 @@ fn a_vcpu_starved_below_half_its_share_is_busy_by_what_it_waited() {
         s[1].wanted = wanted;
         vcores(&t, s.into())
     };
-    assert_eq!(choose(&t, &split(PERIOD * 16 / 100), PERIOD, &NO_VMM), None);
+    assert_eq!(choose(&t, &split(PERIOD * 16 / 100), PERIOD, &NO_VMM, None), None);
     let s = split(PERIOD);
-    assert!(matches!(choose(&t, &s, PERIOD, &NO_VMM), Some(Action::VcoreSwap { ps: 0, pd: 2, .. })));
+    assert!(matches!(choose(&t, &s, PERIOD, &NO_VMM, None), Some(Action::VcoreSwap { ps: 0, pd: 2, .. })));
     // More than the period, or less than the use (a guest's idle counters
     // are its own to write): the period, and the use.
-    assert!(choose(&t, &split(u64::MAX), PERIOD, &NO_VMM).is_some());
-    assert_eq!(choose(&t, &split(0), PERIOD, &NO_VMM), None);
+    assert!(choose(&t, &split(u64::MAX), PERIOD, &NO_VMM, None).is_some());
+    assert_eq!(choose(&t, &split(0), PERIOD, &NO_VMM, None), None);
 }
 
 /// A wait on a CPU with time to spare is not demand: a vCPU that used 10%
@@ -321,11 +321,11 @@ fn a_wait_on_a_cpu_with_time_to_spare_does_not_make_a_vcpu_busy() {
     let t = Topology::from_ids(&[0, 0, 1, 1]);
     let mut s = vcores(&t, vec![vcpu(0, 0, 1, PERIOD * 40 / 100), vcpu(1, 0, 1, PERIOD * 10 / 100)]);
     s[1].wanted = PERIOD;
-    assert_eq!(choose(&t, &s, PERIOD, &NO_VMM), None);
+    assert_eq!(choose(&t, &s, PERIOD, &NO_VMM, None), None);
     // The same vCPU beside one that used the rest of the CPU waited for it.
     s[0].used = PERIOD * 88 / 100;
     s[0].wanted = s[0].used;
-    assert!(matches!(choose(&t, &s, PERIOD, &NO_VMM), Some(Action::VcoreSwap { ps: 0, pd: 2, .. })));
+    assert!(matches!(choose(&t, &s, PERIOD, &NO_VMM, None), Some(Action::VcoreSwap { ps: 0, pd: 2, .. })));
 }
 
 #[test]
@@ -349,7 +349,7 @@ fn a_busy_vcore_trades_places_with_the_guests_idle_one_as_a_whole() {
         vcpu(0, 2, 2, 0), vcpu(0, 3, 3, 0), vcpu(2, 0, 4, PERIOD), vcpu(2, 1, 5, PERIOD)];
     let mut s = vcores(&t, s);
     s[2].movable = false;
-    assert_eq!(choose(&t, &s, PERIOD, &NO_VMM), Some(Action::VcoreSwap { guest: 0, ps: 0, pd: 2 }));
+    assert_eq!(choose(&t, &s, PERIOD, &NO_VMM, None), Some(Action::VcoreSwap { guest: 0, ps: 0, pd: 2 }));
     let moved = apply(&t, &mut s, Action::VcoreSwap { guest: 0, ps: 0, pd: 2 });
     // All four vCPUs move; the busy ones each alone on a CPU of core 2,
     // the idle ones beside guest 1's vCPU, which keeps its CPU.
@@ -366,12 +366,12 @@ fn a_split_or_cooling_vcore_does_not_move() {
     let t = Topology::from_ids(&[0, 0, 1, 1]);
     let mut s = vcores(&t, vec![vcpu(0, 0, 0, PERIOD), vcpu(0, 1, 1, PERIOD), vcpu(1, 0, 0, PERIOD)]);
     s[2].movable = false;
-    assert_eq!(choose(&t, &s, PERIOD, &NO_VMM), Some(Action::VcoreSwap { guest: 0, ps: 0, pd: 2 }));
+    assert_eq!(choose(&t, &s, PERIOD, &NO_VMM, None), Some(Action::VcoreSwap { guest: 0, ps: 0, pd: 2 }));
     s[1].movable = false;
-    assert!(!matches!(choose(&t, &s, PERIOD, &NO_VMM), Some(Action::VcoreSwap { .. })));
+    assert!(!matches!(choose(&t, &s, PERIOD, &NO_VMM, None), Some(Action::VcoreSwap { .. })));
     s[1].movable = true;
     s[1].vcore = 7;
-    assert!(!matches!(choose(&t, &s, PERIOD, &NO_VMM), Some(Action::VcoreSwap { .. })));
+    assert!(!matches!(choose(&t, &s, PERIOD, &NO_VMM, None), Some(Action::VcoreSwap { .. })));
 }
 
 #[test]
@@ -381,24 +381,24 @@ fn hybrid_cores_do_not_take_a_wider_vcore() {
     let mut s = vcores(&t, vec![vcpu(0, 0, 0, PERIOD), vcpu(0, 1, 1, PERIOD), vcpu(1, 0, 0, PERIOD), vcpu(1, 1, 1, PERIOD)]);
     s[2].movable = false;
     s[3].movable = false;
-    assert_eq!(choose(&t, &s, PERIOD, &NO_VMM), None);
+    assert_eq!(choose(&t, &s, PERIOD, &NO_VMM, None), None);
     // One vCPU wide, it fits.
     s.remove(1);
-    assert!(matches!(choose(&t, &s, PERIOD, &NO_VMM), Some(Action::VcoreSwap { guest: 0, ps: 0, pd: 2 | 3 })));
+    assert!(matches!(choose(&t, &s, PERIOD, &NO_VMM, None), Some(Action::VcoreSwap { guest: 0, ps: 0, pd: 2 | 3 })));
     // A narrow core's vCore may not trade places with a wide one either.
     let mut s = vcores(&t, vec![vcpu(0, 0, 0, PERIOD), vcpu(0, 1, 1, 0), vcpu(0, 2, 2, 0), vcpu(1, 0, 0, PERIOD),
         vcpu(1, 1, 1, PERIOD), vcpu(2, 0, 3, PERIOD)]);
     for v in &mut s[3..] {
         v.movable = false;
     }
-    assert!(!matches!(choose(&t, &s, PERIOD, &NO_VMM), Some(Action::VcoreSwap { guest: 0, pd: 2, .. })));
+    assert!(!matches!(choose(&t, &s, PERIOD, &NO_VMM, None), Some(Action::VcoreSwap { guest: 0, pd: 2, .. })));
 }
 
 #[test]
 fn siblings_balance_within_a_core_without_leaving_it() {
     let t = Topology::from_ids(&[0, 0, 1, 1]);
     let s = vcores(&t, vec![vcpu(0, 0, 0, PERIOD / 2), vcpu(0, 1, 0, PERIOD / 2), vcpu(0, 2, 2, PERIOD), vcpu(0, 3, 3, PERIOD)]);
-    assert!(matches!(choose(&t, &s, PERIOD, &NO_VMM), Some(Action::IntraCore { guest: 0, src: 0, dst: 1, .. })));
+    assert!(matches!(choose(&t, &s, PERIOD, &NO_VMM, None), Some(Action::IntraCore { guest: 0, src: 0, dst: 1, .. })));
 }
 
 #[test]
@@ -409,7 +409,7 @@ fn equal_vcores_do_not_ping_pong() {
     let mut load = [0usize; topology::MAX_CPUS];
     for g in 0..2 {
         let mut out = [(0, 0); 4];
-        policy::place(&t, &load, g, &mut out);
+        policy::place(&t, &load, g, None, &mut out);
         for (v, &(cpu, vcore)) in out.iter().enumerate() {
             load[cpu] += 1;
             s.push(Sample { guest: g, vcpu: v, vcore, cpu, used: 0, wanted: 0, movable: true });
@@ -424,7 +424,7 @@ fn equal_vcores_do_not_ping_pong() {
         for v in &mut s {
             v.used = if v.vcpu < 2 { PERIOD / active[v.cpu] } else { 0 };
         }
-        let Some(a) = choose(&t, &s, PERIOD, &NO_VMM) else { break };
+        let Some(a) = choose(&t, &s, PERIOD, &NO_VMM, None) else { break };
         apply(&t, &mut s, a);
         assert_vcores_whole(&t, &s);
         moves += 1;
@@ -445,7 +445,7 @@ fn placement_spreads_and_numbers_vcores_by_physical_core() {
     load[0] = 3;
     for stagger in 0..4 {
         let mut out = [(0, 0); 4];
-        policy::place(&t, &load, stagger, &mut out);
+        policy::place(&t, &load, stagger, None, &mut out);
         assert_eq!(out, [(2, 0), (1, 1), (3, 0), (0, 1)]);
     }
     // Guests of equal size on an idle host start on different cores.
@@ -454,7 +454,7 @@ fn placement_spreads_and_numbers_vcores_by_physical_core() {
     let mut first = Vec::new();
     for g in 0..4 {
         let mut out = [(0, 0); 1];
-        policy::place(&t, &load, g, &mut out);
+        policy::place(&t, &load, g, None, &mut out);
         load[out[0].0] += 1;
         first.push(t.core(out[0].0));
     }
@@ -462,13 +462,33 @@ fn placement_spreads_and_numbers_vcores_by_physical_core() {
     assert_eq!(first, [0, 2, 4, 6]);
     // More vCPUs than threads: every CPU of the guest's cores, then again.
     let mut out = [(0, 0); 10];
-    policy::place(&t, &[0; topology::MAX_CPUS], 0, &mut out);
+    policy::place(&t, &[0; topology::MAX_CPUS], 0, None, &mut out);
     let mut per_cpu = [0; 8];
     for &(cpu, vcore) in &out {
         per_cpu[cpu] += 1;
         assert_eq!(vcore, out.iter().position(|o| t.core(o.0) == t.core(cpu)).map(|i| out[i].1).unwrap());
     }
     assert!(per_cpu.iter().all(|&n| (1..=2).contains(&n)));
+}
+
+#[test]
+fn reserved_physical_core_is_absent_from_initial_worker_placement() {
+    let t = Topology::from_ids(&[0, 0, 1, 1, 2, 2]);
+    let mut out = [(0, 0); 8];
+    policy::place(&t, &[0; topology::MAX_CPUS], 2, Some(2), &mut out);
+    let mut cpus = out.map(|(cpu, _)| cpu);
+    cpus.sort_unstable();
+    assert_eq!(cpus, [0, 0, 1, 1, 4, 4, 5, 5]);
+}
+
+#[test]
+fn reserved_physical_core_is_not_a_balancer_destination() {
+    let t = Topology::from_ids(&[0, 0, 1, 1, 2, 2]);
+    let s = vcores(&t, vec![vcpu(0, 0, 0, PERIOD), vcpu(0, 1, 1, PERIOD), vcpu(1, 0, 0, PERIOD)]);
+    let Some(Action::VcoreSwap { ps, pd, .. }) = choose(&t, &s, PERIOD, &NO_VMM, Some(2)) else {
+        panic!("expected to rebalance the crowded non-reserved core");
+    };
+    assert_eq!((ps, pd), (0, 4));
 }
 
 #[test]
@@ -501,7 +521,7 @@ fn repeated_steps_converge_on_smt_and_flat_hosts() {
                 for v in &mut s {
                     v.used = PERIOD / counts[v.cpu];
                 }
-                let Some(a) = choose(&t, &s, PERIOD, &NO_VMM) else { break };
+                let Some(a) = choose(&t, &s, PERIOD, &NO_VMM, None) else { break };
                 assert!(step < 199, "balancer did not settle: {ids:?}, {count}");
                 apply(&t, &mut s, a);
             }
@@ -647,17 +667,17 @@ fn a_vcpu_crowded_by_a_busy_monitor_moves_to_a_free_cpu() {
     let t = Topology::flat(2);
     for (monitor, used) in [(60, 30), (76, 24), (90, 10)] {
         let s = vcores(&t, vec![vcpu(0, 0, 0, PERIOD * used / 100)]);
-        assert_eq!(choose(&t, &s, PERIOD, &NO_VMM), None, "alone, {used}% is not busy");
+        assert_eq!(choose(&t, &s, PERIOD, &NO_VMM, None), None, "alone, {used}% is not busy");
         let mut vmm = NO_VMM;
         vmm[0] = PERIOD * monitor / 100;
-        assert_eq!(choose(&t, &s, PERIOD, &vmm), Some(Action::VcoreSwap { guest: 0, ps: 0, pd: 1 }),
+        assert_eq!(choose(&t, &s, PERIOD, &vmm, None), Some(Action::VcoreSwap { guest: 0, ps: 0, pd: 1 }),
             "{used}% beside a monitor at {monitor}%");
     }
     // Below VMM_BUSY_PCT the monitor is not a busy thread.
     let s = vcores(&t, vec![vcpu(0, 0, 0, PERIOD * 3 / 10)]);
     let mut vmm = NO_VMM;
     vmm[0] = PERIOD / 5;
-    assert_eq!(choose(&t, &s, PERIOD, &vmm), None);
+    assert_eq!(choose(&t, &s, PERIOD, &vmm, None), None);
 }
 
 /// ... and no busy vCPU is brought to a CPU a busy monitor uses.
@@ -665,12 +685,12 @@ fn a_vcpu_crowded_by_a_busy_monitor_moves_to_a_free_cpu() {
 fn busy_vcpus_are_not_brought_to_a_busy_monitors_cpu() {
     let t = Topology::flat(2);
     let s = vcores(&t, vec![vcpu(0, 0, 0, PERIOD / 2), vcpu(1, 0, 0, PERIOD / 2)]);
-    assert!(choose(&t, &s, PERIOD, &NO_VMM).is_some(), "an empty CPU takes one");
+    assert!(choose(&t, &s, PERIOD, &NO_VMM, None).is_some(), "an empty CPU takes one");
     let mut vmm = NO_VMM;
     vmm[1] = PERIOD * 9 / 10;
-    assert_eq!(choose(&t, &s, PERIOD, &vmm), None);
+    assert_eq!(choose(&t, &s, PERIOD, &vmm, None), None);
     vmm[1] = PERIOD / 5;
-    assert!(choose(&t, &s, PERIOD, &vmm).is_some(), "a monitor below VMM_BUSY_PCT leaves room");
+    assert!(choose(&t, &s, PERIOD, &vmm, None).is_some(), "a monitor below VMM_BUSY_PCT leaves room");
 }
 
 /// Beside an HVM vCPU a core is crowded above three quarters (VMMs and PV
