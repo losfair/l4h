@@ -1110,6 +1110,9 @@ pub const VM_CREATE_SMT_SHIFT: u32 = 1;
 pub const VM_CREATE_SMT: u64 = 7 << VM_CREATE_SMT_SHIFT;
 pub const VM_FLAG_SMT_SHIFT: u32 = 1;
 pub const VM_FLAG_SMT: u32 = 3 << VM_FLAG_SMT_SHIFT;
+/// netd's port limit on hosts that do not report it (CTL_HOST_INFO
+/// data[24..32]).
+pub const MAX_PORTS_LEGACY: u64 = 48;
 
 /// The names of the SMT policies, as l4h.conf's `smt_policy` and
 /// `create --smt` take them.
@@ -1135,6 +1138,9 @@ pub struct HostInfo {
     pub caps: u64,
     /// The host's SMT policy (`SMT_*`).
     pub smt: u64,
+    /// vNIC ports netd serves at most; [`MAX_PORTS_LEGACY`] on a host
+    /// that predates the field.
+    pub max_ports: u64,
     pub free: u64,
     pub total: u64,
     pub disks: u64,
@@ -2412,13 +2418,17 @@ fn vm_create_smt(smt: Option<u64>) -> Result<u64> {
 /// count above the logical cores is not believed: both give `cores`.
 /// data[8..16] carries `HOST_CAP_*` flags (0 on older hosts), data[16..24]
 /// the host's SMT policy (`SMT_*`; an older host's reads as shared, which
-/// it is).
+/// it is), data[24..32] netd's port limit (0 on older hosts: 48).
 fn parse_host_info(v: [u64; 6], data: &[u8]) -> HostInfo {
     let physical = u64::from_le_bytes(data[..8].try_into().unwrap());
     let physical_cores = if physical == 0 || physical > v[0] { v[0] } else { physical };
     let caps = u64::from_le_bytes(data[8..16].try_into().unwrap());
     let smt = u64::from_le_bytes(data[16..24].try_into().unwrap());
-    HostInfo { cores: v[0], physical_cores, caps, smt, free: v[1], total: v[2], disks: v[3], vms: v[4], nics: v[5] }
+    let max_ports = match u64::from_le_bytes(data[24..32].try_into().unwrap()) {
+        0 => MAX_PORTS_LEGACY,
+        n => n,
+    };
+    HostInfo { cores: v[0], physical_cores, caps, smt, max_ports, free: v[1], total: v[2], disks: v[3], vms: v[4], nics: v[5] }
 }
 
 #[cfg(test)]
@@ -2435,7 +2445,7 @@ mod host_info_tests {
     #[test]
     fn physical_cores_and_caps_from_data() {
         let i = info(4, 2, HOST_CAP_ARM64_PAUTH_FULL);
-        assert_eq!(i, HostInfo { cores: 4, physical_cores: 2, caps: HOST_CAP_ARM64_PAUTH_FULL, smt: SMT_SHARED, free: 1 << 30, total: 2 << 30, disks: 1, vms: 2, nics: 3 });
+        assert_eq!(i, HostInfo { cores: 4, physical_cores: 2, caps: HOST_CAP_ARM64_PAUTH_FULL, smt: SMT_SHARED, max_ports: MAX_PORTS_LEGACY, free: 1 << 30, total: 2 << 30, disks: 1, vms: 2, nics: 3 });
         assert_eq!(info(8, 8, 0).physical_cores, 8);
         assert_eq!(info(8, 8, 0).caps, 0);
     }

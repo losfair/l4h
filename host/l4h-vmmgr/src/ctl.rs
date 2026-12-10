@@ -162,6 +162,7 @@ fn execute(h: &mut Vmmgr, caller: usize, req: &abi::CtlReq, resp: &mut abi::CtlR
             resp.data[..8].copy_from_slice(&(h.info.topology.physical_cores() as u64).to_le_bytes());
             resp.data[8..16].copy_from_slice(&abi::host_caps(&h.info.cpu_id, crate::provider::has_arm_pac()).to_le_bytes());
             resp.data[16..24].copy_from_slice(&crate::sched::smt_abi(h.info.smt).to_le_bytes());
+            resp.data[24..32].copy_from_slice(&(l4h_host::net::MAX_PORTS as u64).to_le_bytes());
             Ok(())
         }
         abi::CTL_IOMMU_INFO | abi::CTL_DISK_INFO | abi::CTL_BLK_INFO | abi::CTL_SWITCH_CREATE | abi::CTL_SWITCH_ATTACH_UPLINK
