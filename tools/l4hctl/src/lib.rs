@@ -1100,6 +1100,28 @@ pub const VM_VSPACES_MAX: u64 = 512;
 pub const VM_CREATE_HVM: u64 = 1 << 0;
 /// CtlVm::flags: an HVM guest.
 pub const VM_FLAG_HVM: u32 = 1 << 0;
+/// SMT policies (DESIGN.md §7.2), the node's (CTL_HOST_INFO data[16..24])
+/// or a VM's (CTL_VM_CREATE args[5] VM_CREATE_SMT, CtlVm::flags).
+pub const SMT_SHARED: u64 = 0;
+pub const SMT_NO_SHARING: u64 = 1;
+pub const SMT_EXCLUSIVE: u64 = 2;
+pub const SMT_EXCLUSIVE_PAIRED: u64 = 3;
+pub const VM_CREATE_SMT_SHIFT: u32 = 1;
+pub const VM_CREATE_SMT: u64 = 7 << VM_CREATE_SMT_SHIFT;
+pub const VM_FLAG_SMT_SHIFT: u32 = 1;
+pub const VM_FLAG_SMT: u32 = 3 << VM_FLAG_SMT_SHIFT;
+
+/// The names of the SMT policies, as l4h.conf's `smt_policy` and
+/// `create --smt` take them.
+pub const SMT_NAMES: [&str; 4] = ["shared", "no-smt-sharing", "exclusive-core", "exclusive-core-paired"];
+
+pub fn smt_name(policy: u64) -> &'static str {
+    SMT_NAMES.get(policy as usize).copied().unwrap_or("unknown")
+}
+
+pub fn smt_policy(name: &str) -> Option<u64> {
+    SMT_NAMES.iter().position(|&n| n == name).map(|p| p as u64)
+}
 pub const POWER_OFF: u64 = 0;
 pub const POWER_REBOOT: u64 = 1;
 
@@ -1111,6 +1133,8 @@ pub struct HostInfo {
     pub physical_cores: u64,
     /// Host capability flags (`HOST_CAP_*`); 0 on a host that predates it.
     pub caps: u64,
+    /// The host's SMT policy (`SMT_*`).
+    pub smt: u64,
     pub free: u64,
     pub total: u64,
     pub disks: u64,
@@ -1179,6 +1203,13 @@ impl Ctl {
     /// Returns the VM id and the MAC of each NIC.  On failure the VM is
     /// destroyed again.
     pub fn create_vm(&self, o: &VmSpec) -> Result<(u64, Vec<u64>)> {
+        self.create_vm_smt(o, None)
+    }
+
+    /// [`Ctl::create_vm`] with the VM's own SMT policy (`SMT_*` but
+    /// `SMT_NO_SHARING`; None: the host's).  A lease of whole cores
+    /// (`SMT_EXCLUSIVE*`) that finds too few free fails with ENOSPC.
+    pub fn create_vm_smt(&self, o: &VmSpec, smt: Option<u64>) -> Result<(u64, Vec<u64>)> {
         let mut name = [0u8; CTL_NAME_MAX];
         let n = o.name.len().min(CTL_NAME_MAX - 1);
         name[..n].copy_from_slice(&o.name.as_bytes()[..n]);
@@ -1199,7 +1230,8 @@ impl Ctl {
             Some(k) => Some(hvm_layout(k, o.initrd.len() as u64, o.mem)?),
             None => None,
         };
-        let create_args = vm_create_args(o.mem, o.vcpus, o.vspaces, io_pool, hvm.is_some())?;
+        let mut create_args = vm_create_args(o.mem, o.vcpus, o.vspaces, io_pool, hvm.is_some())?;
+        create_args[5] |= vm_create_smt(smt)?;
         let resp = self.call(CTL_VM_CREATE, &create_args, &name, &[])?;
         let (vm, initrd_gpa) = (resp.vals[0], resp.vals[1]);
         let (kernel_gpa, initrd_gpa) = hvm.unwrap_or((0, initrd_gpa));
@@ -2366,14 +2398,27 @@ fn vm_create_args(mem: u64, vcpus: u64, vspaces: u64, io_pool: u64, hvm: bool) -
     Ok([mem, vcpus, vspaces, 0, io_pool, flags])
 }
 
+/// CTL_VM_CREATE args[5] bits for the VM's own SMT policy.
+fn vm_create_smt(smt: Option<u64>) -> Result<u64> {
+    match smt {
+        None => Ok(0),
+        Some(SMT_NO_SHARING) => err("no-smt-sharing is the host's policy (l4h.conf smt_policy); a VM leases whole cores with exclusive-core"),
+        Some(p) if p <= SMT_EXCLUSIVE_PAIRED => Ok((p + 1) << VM_CREATE_SMT_SHIFT),
+        Some(p) => err(format!("unknown SMT policy {p}")),
+    }
+}
+
 /// CTL_HOST_INFO's answer. An older host leaves data[0..8] zero, and a
 /// count above the logical cores is not believed: both give `cores`.
-/// data[8..16] carries `HOST_CAP_*` flags (0 on older hosts).
+/// data[8..16] carries `HOST_CAP_*` flags (0 on older hosts), data[16..24]
+/// the host's SMT policy (`SMT_*`; an older host's reads as shared, which
+/// it is).
 fn parse_host_info(v: [u64; 6], data: &[u8]) -> HostInfo {
     let physical = u64::from_le_bytes(data[..8].try_into().unwrap());
     let physical_cores = if physical == 0 || physical > v[0] { v[0] } else { physical };
     let caps = u64::from_le_bytes(data[8..16].try_into().unwrap());
-    HostInfo { cores: v[0], physical_cores, caps, free: v[1], total: v[2], disks: v[3], vms: v[4], nics: v[5] }
+    let smt = u64::from_le_bytes(data[16..24].try_into().unwrap());
+    HostInfo { cores: v[0], physical_cores, caps, smt, free: v[1], total: v[2], disks: v[3], vms: v[4], nics: v[5] }
 }
 
 #[cfg(test)]
@@ -2390,7 +2435,7 @@ mod host_info_tests {
     #[test]
     fn physical_cores_and_caps_from_data() {
         let i = info(4, 2, HOST_CAP_ARM64_PAUTH_FULL);
-        assert_eq!(i, HostInfo { cores: 4, physical_cores: 2, caps: HOST_CAP_ARM64_PAUTH_FULL, free: 1 << 30, total: 2 << 30, disks: 1, vms: 2, nics: 3 });
+        assert_eq!(i, HostInfo { cores: 4, physical_cores: 2, caps: HOST_CAP_ARM64_PAUTH_FULL, smt: SMT_SHARED, free: 1 << 30, total: 2 << 30, disks: 1, vms: 2, nics: 3 });
         assert_eq!(info(8, 8, 0).physical_cores, 8);
         assert_eq!(info(8, 8, 0).caps, 0);
     }
@@ -2413,6 +2458,20 @@ mod host_info_tests {
         assert!(vm_create_args(128 << 20, 4, 513, 0, false).is_err());
         assert!(vm_create_args(128 << 20, 128, 64, 0, false).is_err());
         assert!(vm_create_args(128 << 20, 4, 256, 0, true).is_err());
+    }
+
+    #[test]
+    fn smt_policies_by_name_and_in_create_flags() {
+        assert_eq!(SMT_NAMES.map(|n| smt_policy(n).unwrap()), [SMT_SHARED, SMT_NO_SHARING, SMT_EXCLUSIVE, SMT_EXCLUSIVE_PAIRED]);
+        assert_eq!(smt_name(SMT_EXCLUSIVE_PAIRED), "exclusive-core-paired");
+        assert_eq!(smt_policy("exclusive"), None);
+        assert_eq!(vm_create_smt(None).unwrap(), 0);
+        assert_eq!(vm_create_smt(Some(SMT_SHARED)).unwrap(), 1 << VM_CREATE_SMT_SHIFT);
+        assert_eq!(vm_create_smt(Some(SMT_EXCLUSIVE_PAIRED)).unwrap(), 4 << VM_CREATE_SMT_SHIFT);
+        assert_eq!(vm_create_smt(Some(SMT_EXCLUSIVE)).unwrap() & !VM_CREATE_SMT, 0);
+        assert!(vm_create_smt(Some(SMT_NO_SHARING)).is_err());
+        assert!(vm_create_smt(Some(4)).is_err());
+        assert_eq!(VM_CREATE_SMT & VM_CREATE_HVM, 0);
     }
 }
 

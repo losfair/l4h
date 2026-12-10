@@ -916,8 +916,23 @@ enum l4h_vm_state {
 #define L4H_VM_CREATE_HVM	(1u << 0)
 /* L4H_CTL_VM_START args[5] of an HVM guest: none are defined yet. */
 #define L4H_HVM_BOOT_FLAGS	0u
+/* SMT policies (DESIGN.md §7.2): how vCPUs share physical cores with
+ * other VMs'.  The node's is l4h.conf's smt_policy (L4H_CTL_HOST_INFO
+ * data[16..24]); a VM may ask for its own at L4H_CTL_VM_CREATE. */
+#define L4H_SMT_SHARED			0u	/* both siblings, a VM's pairs first */
+#define L4H_SMT_NO_SHARING		1u	/* first threads only (node only) */
+#define L4H_SMT_EXCLUSIVE		2u	/* leased whole cores, one vCPU each */
+#define L4H_SMT_EXCLUSIVE_PAIRED	3u	/* leased whole cores, two vCPUs each */
+/* L4H_CTL_VM_CREATE args[5]: the VM's own SMT policy, L4H_SMT_* + 1 at
+ * this shift (0: the node's); L4H_SMT_NO_SHARING is refused (-EINVAL), and
+ * a lease that finds too few free whole cores fails with -ENOSPC. */
+#define L4H_VM_CREATE_SMT_SHIFT	1
+#define L4H_VM_CREATE_SMT	(7u << L4H_VM_CREATE_SMT_SHIFT)
 /* struct l4h_ctl_vm flags. */
 #define L4H_VM_FLAG_HVM		(1u << 0)
+/* struct l4h_ctl_vm flags: the VM's effective L4H_SMT_* at this shift. */
+#define L4H_VM_FLAG_SMT_SHIFT	1
+#define L4H_VM_FLAG_SMT		(3u << L4H_VM_FLAG_SMT_SHIFT)
 
 struct l4h_ctl_vm {
 	l4h_u32 id;

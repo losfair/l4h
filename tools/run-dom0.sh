@@ -52,6 +52,7 @@ trap 'rm -f "$cfg"' EXIT
     [ -z "${L4H_PCIE_ACS:-}" ] || printf 'pcie_acs=%s\n' "$L4H_PCIE_ACS"
     [ -z "${L4H_NIC_AUTO:-}" ] || printf 'nic_auto=%s\n' "$L4H_NIC_AUTO"
     [ -z "${L4H_NIC_MAX_RESTARTS:-}" ] || printf 'nic_max_restarts=%s\n' "$L4H_NIC_MAX_RESTARTS"
+    [ -z "${L4H_SMT_POLICY:-}" ] || printf 'smt_policy=%s\n' "$L4H_SMT_POLICY"
     [ -z "${L4H_CONFIG:-}" ] || cat "$L4H_CONFIG"
 } >"$cfg"
 env -u L4H_DOM0_CMDLINE -u L4H_DOM0_MEM_MB -u L4H_DOM0_VCPUS -u L4H_DOM0_IO_POOL_MB \

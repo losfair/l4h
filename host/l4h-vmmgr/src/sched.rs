@@ -16,12 +16,110 @@ use crate::{HostInfo, Vmmgr};
 pub mod budget;
 #[path = "sched/policy.rs"]
 mod policy;
+pub use policy::Smt;
 use crate::topology;
+
+/// The policy of an abi::SMT_* value.
+pub fn smt_of(v: u64) -> Option<Smt> {
+    match v {
+        l4h_abi::SMT_SHARED => Some(Smt::Shared),
+        l4h_abi::SMT_NO_SHARING => Some(Smt::NoSharing),
+        l4h_abi::SMT_EXCLUSIVE => Some(Smt::Exclusive { paired: false }),
+        l4h_abi::SMT_EXCLUSIVE_PAIRED => Some(Smt::Exclusive { paired: true }),
+        _ => None,
+    }
+}
+
+/// The abi::SMT_* value of a policy.
+pub fn smt_abi(s: Smt) -> u64 {
+    match s {
+        Smt::Shared => l4h_abi::SMT_SHARED,
+        Smt::NoSharing => l4h_abi::SMT_NO_SHARING,
+        Smt::Exclusive { paired: false } => l4h_abi::SMT_EXCLUSIVE,
+        Smt::Exclusive { paired: true } => l4h_abi::SMT_EXCLUSIVE_PAIRED,
+    }
+}
+
+/// `info` with the node's SMT policy (VmmgrConfig::smt_policy, abi::SMT_*;
+/// root checked it) and what follows from it: the CPUs guests may use,
+/// and those whose cores are never leased, CPU 0's, where root, logd,
+/// vmmgr and the services run.
+pub fn host_policy(mut info: HostInfo, raw: u64) -> HostInfo {
+    info.smt = smt_of(raw).unwrap_or_else(|| {
+        l4h_rt::log!("l4h-vmmgr: unknown SMT policy {}; sharing cores", raw);
+        Smt::Shared
+    });
+    info.usable = policy::usable(&info.topology, info.smt);
+    info.reserved = policy::whole_cores(&info.topology, 1);
+    info
+}
 
 /// Balancer period.
 pub const BALANCE_MS: u64 = 100;
 /// A vCPU that moved stays put for this many periods.
 const COOLDOWN: u32 = 10;
+
+/// The CPU vmmgr runs on (root spawns it on CPU 0), and returns to after
+/// reading contexts elsewhere.
+const HOME: usize = 0;
+
+/// Read what the contexts of every running guest's vCPUs, and of every
+/// VMM that can run, consumed since they were last read, into
+/// Vcpu::consumed and Guest::vmm_consumed.
+///
+/// Reading a context whose thread runs on another CPU stalls that CPU
+/// (a synchronous IPI, under the kernel lock, and a VM exit for a vCPU in
+/// guest mode): on a large host, one or two per CPU and balancer period.
+/// Where a context likely runs (policy::batch_cpus), vmmgr instead moves
+/// its own context there, reads that CPU's contexts locally, and goes on
+/// to the next, then home; the moves interrupt each CPU once,
+/// asynchronously.  Fail-open: a CPU it cannot go to is read from afar,
+/// as is everything once it cannot get home.
+fn read_consumption(h: &mut Vmmgr) {
+    let contexts = h.guests.iter().flatten().flat_map(|g| {
+        let vmm = g.vmm_limits.filter(|_| active(g)).map(|(core, _)| (core, g.vmm_usage));
+        let vcpus = g.vcpus.iter().filter(move |_| g.state == State::Running).map(|v| (v.core, v.usage));
+        vmm.into_iter().chain(vcpus)
+    });
+    let visit = policy::batch_cpus(contexts, HOME) & cpu_mask(h.info.cores);
+    let own = crate::slot::SELF_SC.cap();
+    let go = |info: &HostInfo, cpu: usize| info.sched_control(cpu)
+        .sched_control_configure_flags(own, info.timeslice_us, info.timeslice_us, 0, 0, 0);
+    let mut done = 0u128;
+    let mut away = false;
+    for cpu in (0..h.info.cores).filter(|&c| visit & 1 << c != 0) {
+        if go(&h.info, cpu).is_err() { continue; }
+        away = true;
+        read_on(h, 1 << cpu);
+        done |= 1 << cpu;
+    }
+    if away {
+        if let Err(e) = go(&h.info, HOME) {
+            l4h_rt::log!("l4h-vmmgr: balancer: cannot return to CPU {}: {:?}", HOME, e);
+        }
+        // Its VSpace ran on those CPUs: unmaps need not interrupt them.
+        crate::vspace::flush_tlb_bitmap(crate::slot::VSPACE.cap());
+    }
+    read_on(h, !done);
+}
+
+/// Read the contexts on the CPUs in `cpus` (read_consumption).
+fn read_on(h: &mut Vmmgr, cpus: u128) {
+    let on = |cpu: usize| cpus & 1 << cpu != 0;
+    for g in h.guests.iter_mut().flatten() {
+        if active(g) && on(g.vmm_limits.expect("VMM limits").0) {
+            g.vmm_consumed = g.vmm.as_ref().map_or(0, |vmm| consumed(vmm.sc));
+        }
+        if g.state != State::Running { continue; }
+        for v in g.vcpus.iter_mut().filter(|v| on(v.core)) {
+            v.consumed = [consumed(v.sc_k), v.sc_u.map_or(0, consumed)];
+        }
+    }
+}
+
+fn cpu_mask(cores: usize) -> u128 {
+    if cores >= 128 { u128::MAX } else { (1u128 << cores) - 1 }
+}
 
 pub fn consumed(sc: sel4::cap::SchedContext) -> u64 {
     let r = sel4::with_ipc_buffer_mut(|ipc| ipc.inner_mut().seL4_SchedContext_Consumed(sc.bits()));
@@ -320,6 +418,16 @@ pub fn start(h: &mut Vmmgr, gid: usize) -> Result<(), Errno> {
 /// CPU 0. The CPU whose physical core is reserved for dom0 vCPU 0 cannot
 /// run a monitor, regardless of the guest's other vCPU placement.
 fn monitor_core(h: &Vmmgr, g: &Guest) -> usize {
+    let topo = &h.info.topology;
+    let dom0_res = dom0_reserved(&h.info);
+    // A leased guest's monitor stays on its own cores (an idle sibling of
+    // a latency lease is the one beside its vCPUs); any other's on CPUs
+    // its policy allows, none of another guest's lease or dom0's reserved core.
+    let allowed = if g.smt.exclusive() {
+        policy::whole_cores(topo, g.vcpus.iter().fold(0u128, |m, v| m | 1 << v.core)) & h.info.usable & !dom0_res
+    } else {
+        h.info.usable & !policy::whole_cores(topo, leased(h, Some(g.id))) & !dom0_res
+    };
     let mut load = [0usize; topology::MAX_CPUS];
     for o in h.guests.iter().flatten().filter(|o| o.state != State::Stopped && o.id != g.id) {
         // A vCPU runs guest code whenever it is not halted; a VMM or
@@ -331,8 +439,6 @@ fn monitor_core(h: &Vmmgr, g: &Guest) -> usize {
         if let Some((core, _)) = o.vmm_limits { load[core] += 1; }
     }
     let own = g.vcpus.iter().fold(0u128, |m, v| m | (1 << v.core));
-    let topo = &h.info.topology;
-    let reserved = reserved_physical(&h.info);
     // An SMT sibling of the guest's own vCPUs shares their core as a vCPU
     // would; core 0 has the system's services (logd, netd, vmmgr), and
     // vmm_guard counts a VMM there as contended (protect).
@@ -341,13 +447,13 @@ fn monitor_core(h: &Vmmgr, g: &Guest) -> usize {
             + 2 * g.vcpus.iter().filter(|v| v.core != c && topo.same_core(v.core, c)).count()
             + usize::from(c == 0)
     };
-    let cpus = (0..h.info.cores.min(topology::MAX_CPUS)).filter(|&c| Some(topo.core(c)) != reserved);
+    let cpus = (0..h.info.cores.min(topology::MAX_CPUS)).filter(|&c| allowed & (1 << c) != 0);
     cpus.clone()
         .filter(|&c| own & (1 << c) == 0)
         .min_by_key(|&c| weight(c))
         .unwrap_or_else(|| {
             let cpu = g.vcpus[0].core;
-            if Some(topo.core(cpu)) != reserved { cpu } else { cpus.min_by_key(|&c| weight(c)).expect("unreserved CPU") }
+            if dom0_res & (1 << cpu) == 0 { cpu } else { cpus.min_by_key(|&c| weight(c)).expect("unreserved CPU") }
         })
 }
 
@@ -370,29 +476,54 @@ pub fn prepare_vmm(h: &mut Vmmgr, g: &mut Guest) -> Option<budget::Plan> {
     Some(p)
 }
 
-fn reserved_physical(info: &HostInfo) -> Option<usize> {
-    info.dom0_cpu0_core.map(|cpu| info.topology.core(cpu))
+fn dom0_reserved(info: &HostInfo) -> u128 {
+    info.dom0_cpu0_core.map_or(0, |cpu| policy::whole_cores(&info.topology, 1u128 << cpu))
 }
 
-/// CPUs and vCores for a new guest's `n` vCPUs (policy::place). Every
-/// vCPU of the guests not stopped weighs one, each VMM two.
-pub fn place(h: &Vmmgr, n: usize, stagger: usize, dom0: bool) -> ArrayVec<(usize, usize), { l4h_abi::MAX_VCPUS }> {
+/// The CPUs of the guests that lease whole cores (Smt::Exclusive) and are
+/// not stopped, but `except`'s: their vCPUs' and their monitors'.
+fn leased(h: &Vmmgr, except: Option<usize>) -> u128 {
+    let mut cpus = 0u128;
+    for g in h.guests.iter().flatten().filter(|g| g.smt.exclusive() && g.state != State::Stopped && Some(g.id) != except) {
+        for v in &g.vcpus { cpus |= 1 << v.core; }
+        if let Some((core, _)) = g.vmm_limits { cpus |= 1 << core; }
+    }
+    cpus
+}
+
+/// The CPUs the balancer may move guest `g`'s vCPUs to: none for a lease
+/// (its cores are its own, and no other is free of others' threads for
+/// certain until reserved; moving it buys it nothing), else those its
+/// policy allows, no other guest's lease or dom0's reserved core.
+fn allowed(h: &Vmmgr, g: &Guest, leases: u128) -> u128 {
+    if g.smt.exclusive() { 0 } else { h.info.usable & !leases & !dom0_reserved(&h.info) }
+}
+
+/// CPUs and vCores for a new guest's `n` vCPUs under policy `smt`
+/// (policy::place); None if it leases whole cores and too few are free.
+/// Every vCPU of the guests not stopped weighs one, each VMM two.
+pub fn place(h: &Vmmgr, n: usize, stagger: usize, smt: Smt, dom0: bool) -> Option<ArrayVec<(usize, usize), { l4h_abi::MAX_VCPUS }>> {
     let mut load = [0; topology::MAX_CPUS];
     for g in h.guests.iter().flatten().filter(|g| g.state != State::Stopped) {
         for v in &g.vcpus { load[v.core] += 1; }
         if let Some((core, _)) = g.vmm_limits { load[core] += 2; }
     }
+    let topo = &h.info.topology;
+    let dom0_res = dom0_reserved(&h.info);
+    let usable = h.info.usable & !dom0_res;
+    let allowed = policy::candidates(topo, &load, usable, leased(h, None), h.info.reserved | dom0_res, smt);
     let mut out = [(0, 0); l4h_abi::MAX_VCPUS];
     let out = &mut out[..n.min(l4h_abi::MAX_VCPUS)];
-    let reserved = reserved_physical(&h.info);
     if dom0 && let Some(cpu) = h.info.dom0_cpu0_core && let Some((first, rest)) = out.split_first_mut() {
         *first = (cpu, 0);
-        policy::place(&h.info.topology, &load, stagger.wrapping_add(1), reserved, rest);
+        if !policy::place(topo, &load, stagger.wrapping_add(1), allowed, smt, rest) {
+            return None;
+        }
         for (_, vcore) in rest { *vcore += 1; }
+        Some(out.iter().copied().collect())
     } else {
-        policy::place(&h.info.topology, &load, stagger, reserved, out);
+        policy::place(topo, &load, stagger, allowed, smt, out).then(|| out.iter().copied().collect())
     }
-    out.iter().copied().collect()
 }
 
 /// The CPUs of some vCPUs, printed as a list.
@@ -484,6 +615,7 @@ pub fn balance(h: &mut Vmmgr, elapsed_us: u64, now: u64) {
         return;
     }
     let tsc_mhz = (h.info.tsc_hz / 1_000_000).max(1);
+    read_consumption(h);
     let backgrounds = counts(h);
     let mut vmm_used = [0; crate::MAX_GUESTS];
     let mut vmm_before = [None; crate::MAX_GUESTS];
@@ -493,10 +625,16 @@ pub fn balance(h: &mut Vmmgr, elapsed_us: u64, now: u64) {
     // PV kernels' use of each CPU (SC_K), which crowds a VMM beside an HVM
     // vCPU as other VMMs do (BoostGuard below).
     let mut core_pvk = [0u64; topology::MAX_CPUS];
+    let mut may = [0u128; policy::MAX_GUESTS];
+    let leases = policy::whole_cores(&h.info.topology, leased(h, None));
+    for g in h.guests.iter().flatten() {
+        may[g.id] = allowed(h, g, if g.smt.exclusive() { 0 } else { leases });
+    }
     let migration = SAMPLES.with(|sample| {
         sample.clear();
         for g in h.guests.iter_mut().flatten() {
-            let cv = g.vmm.as_ref().map_or(0, |vmm| consumed(vmm.sc));
+            // read_consumption read only the VMMs that can run.
+            let cv = if active(g) { core::mem::take(&mut g.vmm_consumed) } else { 0 };
             vmm_used[g.id] = cv;
             vmm_before[g.id] = g.vmm_limits.map(|(_, p)| p);
             if active(g) {
@@ -508,15 +646,19 @@ pub fn balance(h: &mut Vmmgr, elapsed_us: u64, now: u64) {
                 }
             }
             g.vmm_usage = if active(g) { (cv * 1000 / elapsed_us) as u32 } else { 0 };
+            // vCPUs of a guest not running have not run since their last
+            // read (a created guest's have never run, a stopped guest's are
+            // suspended): reading their contexts would only cost a kernel
+            // call each, and on a large host most of the balancer's time.
+            if g.state != State::Running {
+                continue;
+            }
             for v in 0..g.vcpus.len() {
                 let page = g.event_page(v);
                 let has_vmm = v == 0 && active(g);
                 let old = if has_vmm { g.vmm_limits.expect("VMM limits").1 } else { plan(&h.info, g, v, false, 0) };
-                let (ck, cu) = (consumed(g.vcpus[v].sc_k), g.vcpus[v].sc_u.map_or(0, consumed));
+                let [ck, cu] = core::mem::take(&mut g.vcpus[v].consumed);
                 let c = ck + cu;
-                if g.state != State::Running {
-                    continue;
-                }
                 if g.vcpus[v].sc_u.is_some() {
                     core_pvk[g.vcpus[v].core] += ck;
                 }
@@ -566,18 +708,18 @@ pub fn balance(h: &mut Vmmgr, elapsed_us: u64, now: u64) {
                 // What it waited for a CPU counts as demand (policy.rs,
                 // Census::busy), unless it waited for its own cap's budget.
                 let wanted = if g.cpu_cap_pct > 0 { c } else { c.saturating_add(waited).min(elapsed_us.max(c)) };
+                let pinned = g.dom0 && v == 0 && h.info.dom0_cpu0_core.is_some();
                 let _ = sample.push(policy::Sample { guest: g.id, vcpu: v, vcore: vcpu.vcore, cpu: vcpu.core, used: c,
-                    wanted, movable: vcpu.cooldown == 0 });
+                    wanted, movable: !pinned && vcpu.cooldown == 0 && may[g.id] != 0 });
             }
         }
-        let action = if cores < 2 { None } else {
-            policy::choose(&h.info.topology, sample, elapsed_us, &core_vmm, reserved_physical(&h.info))
-        }?;
+        let action = if cores < 2 { None } else { policy::choose(&h.info.topology, sample, elapsed_us, &core_vmm, &may) }?;
         let mut moves = ArrayVec::<(usize, usize), { l4h_abi::MAX_VCPUS }>::new();
         match action {
             policy::Action::IntraCore { vcpu, dst, .. } => moves.must_push((vcpu, dst)),
             policy::Action::VcoreSwap { guest, ps, pd } =>
-                policy::swap_moves(&h.info.topology, sample, elapsed_us, &core_vmm, guest, ps, pd, |v, dst| { let _ = moves.push((v, dst)); }),
+                policy::swap_moves(&h.info.topology, sample, elapsed_us, &core_vmm, guest, may[guest], ps, pd,
+                    |v, dst| { let _ = moves.push((v, dst)); }),
         }
         Some((action, moves))
     });
