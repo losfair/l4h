@@ -5958,8 +5958,12 @@ partition's `/l4h/pN/dom0/initrd` and `/l4h/pN/l4h.conf` (or the shared
 `/l4h/dom0/initrd` and `/l4h/l4h.conf`). `tools/build-efi.sh` builds the
 shim into every shipped UEFI application. The installer's `--partitions
 N` (UEFI only) writes a NUMA-aligned `l4h-mk.conf` that gives each other
-partition an NVMe controller and a NIC of its own; their dom0s need their
-own `pN/` files.
+partition an NVMe controller and a NIC of its own, from its nodes where it
+can; their dom0s need their own `pN/` files. With at least as many NUMA
+nodes (with CPUs) as partitions, each partition takes a contiguous run of
+whole nodes (`node:0,1`), so that every node's CPUs are in one; with
+fewer, the shim's even shares. It refuses a split that would give a
+partition more than 64 CPUs, naming a `--partitions` that fits.
 
 **Configuration.** `/l4h/l4h-mk.conf`, `key = value` lines:
 
