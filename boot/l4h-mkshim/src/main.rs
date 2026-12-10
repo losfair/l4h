@@ -40,6 +40,7 @@ mod kvm_clock;
 mod madt;
 mod mem;
 mod pci;
+mod split;
 
 use core::fmt::Write as _;
 
@@ -134,11 +135,15 @@ struct Plan {
     channels: Vec<part::Channel, { part::MAX_CHANNELS }>,
     /// APIC IDs for the kernel's peers= list.
     peers: Vec<u32, { MAX_PARTITIONS - 1 }>,
-    /// The NUMA node of its boot CPU.
-    node: u32,
+    /// Its CPUs' NUMA nodes, its boot CPU's first: where its RAM comes
+    /// from (a `node:` list may name several).
+    nodes: Vec<u32, { split::MAX_NODES }>,
     /// Other partitions' functions it may read (Descriptor::upstream).
     upstream: Vec<u16, { part::MAX_UPSTREAM }>,
 }
+
+// A partition's CPUs fit Plan::cpus.
+const _: () = assert!(split::MAX_CPUS <= 256);
 
 /// Per partition: [0, 64K) multiboot information, [64K, 192K) ACPI copy,
 /// [192K, 256K) console ring, [256K, ...) descriptor.
@@ -193,7 +198,7 @@ extern "C" fn shim_main(magic: u32, info: u64) -> ! {
             block: 0,
             channels: Vec::new(),
             peers: Vec::new(),
-            node: 0,
+            nodes: Vec::new(),
             upstream: Vec::new(),
         }) {
             unreachable!();
@@ -434,28 +439,36 @@ fn num(s: &str) -> Option<u64> {
 }
 
 /// Split the CPUs: as configured, partition 0 always with the boot CPU,
-/// the rest evenly in APIC ID order (which keeps SMT siblings together).
+/// the rest evenly in APIC ID order (which keeps SMT siblings together),
+/// none with more than its kernel starts (split::MAX_CPUS).
 fn assign_cpus(conf: &Conf, cpus: &[acpi::Cpu], bsp: usize, plans: &mut [Plan]) {
     let n = plans.len();
+    let want = |k: usize, i: usize| -> bool {
+        match conf.parts[k].cpus {
+            Cpus::Default | Cpus::Count(_) => false,
+            Cpus::Range(a, b) => (a as usize..=b as usize).contains(&i),
+            Cpus::Node(ref l) => l.contains(cpus[i].node),
+            Cpus::Apic(ref l) => l.contains(&cpus[i].apic_id),
+        }
+    };
     let mut owner = [u8::MAX; 1024];
-    for (k, p) in plans.iter_mut().enumerate() {
-        let want = |i: usize| -> bool {
-            match conf.parts[k].cpus {
-                Cpus::Default | Cpus::Count(_) => false,
-                Cpus::Range(a, b) => (a as usize..=b as usize).contains(&i),
-                Cpus::Node(node) => cpus[i].node == node,
-                Cpus::Apic(ref l) => l.contains(&cpus[i].apic_id),
-            }
-        };
+    let mut asks = [split::Ask::Default; MAX_PARTITIONS];
+    for (k, ask) in asks.iter_mut().enumerate().take(n) {
+        let mut listed = 0;
         for i in 0..cpus.len() {
-            if want(i) {
+            if want(k, i) {
                 if owner[i] != u8::MAX {
                     fail(format_args!("CPU {} (APIC ID {}) is in p{} and p{}", i, cpus[i].apic_id, owner[i], k));
                 }
                 owner[i] = k as u8;
-                p.cpus.must_push(i);
+                listed += 1;
             }
         }
+        *ask = match conf.parts[k].cpus {
+            Cpus::Default => split::Ask::Default,
+            Cpus::Count(c) => split::Ask::Count(c as usize),
+            _ => split::Ask::Listed(listed),
+        };
     }
     // Counts and defaults from what is left, in APIC ID order.
     let mut order: Vec<usize, 1024> = Vec::new();
@@ -465,21 +478,17 @@ fn assign_cpus(conf: &Conf, cpus: &[acpi::Cpu], bsp: usize, plans: &mut [Plan]) 
         }
     }
     order.sort_unstable_by_key(|&i| (i != bsp, cpus[i].apic_id));
-    let defaults = (0..n).filter(|&k| matches!(conf.parts[k].cpus, Cpus::Default)).count();
-    let counted: usize = (0..n).map(|k| match conf.parts[k].cpus { Cpus::Count(c) => c as usize, _ => 0 }).sum();
-    if counted > order.len() {
-        fail(format_args!("{} CPUs asked for, {} left", counted, order.len()));
+    let mut counts = [0; MAX_PARTITIONS];
+    split::counts(&asks[..n], order.len(), &mut counts).unwrap_or_else(|r| fail(format_args!("{}", r)));
+    for i in 0..cpus.len() {
+        if owner[i] != u8::MAX {
+            plans[owner[i] as usize].cpus.must_push(i);
+        }
     }
-    let share = if defaults > 0 { (order.len() - counted) / defaults } else { 0 };
     let mut next = 0;
     // Partition 0 first, so that it gets the boot CPU if it is left.
     for k in 0..n {
-        let count = match conf.parts[k].cpus {
-            Cpus::Count(c) => c as usize,
-            Cpus::Default => if k == 0 { share + (order.len() - counted) % defaults.max(1) } else { share },
-            _ => 0,
-        };
-        for _ in 0..count {
+        for _ in 0..counts[k] {
             plans[k].cpus.must_push(order[next]);
             next += 1;
         }
@@ -509,7 +518,12 @@ fn assign_cpus(conf: &Conf, cpus: &[acpi::Cpu], bsp: usize, plans: &mut [Plan]) 
         if first > 0xff {
             fail(format_args!("partition {}: its first CPU has APIC ID {}, but device interrupts reach APIC IDs up to 255 only", k, first));
         }
-        p.node = cpus[p.cpus[0]].node;
+        for &c in p.cpus.iter() {
+            if !p.nodes.contains(&cpus[c].node) {
+                // Past MAX_NODES nodes, the rest is taken from any node.
+                let _ = p.nodes.push(cpus[c].node);
+            }
+        }
     }
 }
 
@@ -762,7 +776,7 @@ fn place_memory(bi: &mut BootInfo, conf: &Conf, acpi: &acpi::Acpi, plans: &mut [
     payload_ram.remove(Range::new(out, out + out_size));
     free = payload_ram;
     // The rest: secondaries first, each its configured size or an even
-    // share, preferring its CPUs' NUMA node; partition 0 the remainder.
+    // share, preferring its CPUs' NUMA nodes; partition 0 the remainder.
     let affinity = acpi.mem_affinity();
     let total = free.total() + plans.iter().map(|p| p.ram.total()).sum::<u64>();
     for k in (1..n).chain(core::iter::once(0)) {
@@ -777,11 +791,10 @@ fn place_memory(bi: &mut BootInfo, conf: &Conf, acpi: &acpi::Acpi, plans: &mut [
             fail(format_args!("p{}.mem: at least {} MiB", k, have >> 20));
         }
         let want = target.saturating_sub(have);
-        // From each of the node's ranges in turn: free RAM is merged
+        // From each of the nodes' ranges in turn: free RAM is merged
         // across node boundaries, so a free range can span nodes.
-        let node = p.node;
         let mut got = 0;
-        for a in affinity.iter().filter(|a| a.node == node) {
+        for a in p.nodes.iter().flat_map(|&node| affinity.iter().filter(move |a| a.node == node)) {
             let (lo, hi) = (a.base.max(MIB), (a.base + a.len).min(PADDR_TOP));
             if got < want && lo < hi {
                 got += free.take_pieces(want - got, 2 * MIB, lo, hi, &mut p.ram, |_| true);
@@ -790,7 +803,7 @@ fn place_memory(bi: &mut BootInfo, conf: &Conf, acpi: &acpi::Acpi, plans: &mut [
         if got < want {
             let more = free.take_pieces(want - got, 2 * MIB, MIB, PADDR_TOP, &mut p.ram, |_| true);
             if more > 0 && !affinity.is_empty() {
-                println!("partition {}: {} MiB of RAM off its NUMA node", k, more >> 20);
+                println!("partition {}: {} MiB of RAM off its NUMA nodes", k, more >> 20);
             }
             got += more;
         }

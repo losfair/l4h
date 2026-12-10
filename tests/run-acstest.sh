@@ -2,7 +2,8 @@
 # Host-side checks of root's PCIe ACS setup (host/l4h-root/src/acs.rs)
 # and BAR sizing (host/l4h-root/src/barsize.rs) against a model of
 # configuration space, which MADT entries l4h-mkshim gives each
-# partition (boot/l4h-mkshim/src/madt.rs), and root's device tree walk
+# partition (boot/l4h-mkshim/src/madt.rs) and how many CPUs
+# (boot/l4h-mkshim/src/split.rs), and root's device tree walk
 # (host/l4h-root/src/fdt.rs).
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -13,7 +14,11 @@ rustc +stable --edition=2024 --test "$root/tests/acs.rs" -o "$out/unit-tests"
 rustc +stable --edition=2024 --test "$root/tests/barsize.rs" -o "$out/barsize-tests"
 "$out/barsize-tests"
 rustc +stable --edition=2024 --test "$root/tests/mkshim-madt.rs" -o "$out/mkshim-madt-tests"
+rustc +stable --edition=2024 --test "$root/tests/mkshim-split.rs" -o "$out/mkshim-split-tests"
+"$out/mkshim-split-tests"
 "$out/mkshim-madt-tests"
+rustc +stable --edition=2024 --test "$root/tests/mkshim-split.rs" -o "$out/mkshim-split-tests"
+"$out/mkshim-split-tests"
 # The device tree walk that tells root whether QEMU virt's GICv2m is
 # there (host/l4h-root/src/fdt.rs), also on QEMU's own trees if it is
 # installed.

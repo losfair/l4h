@@ -11,6 +11,11 @@ use std::path::Path;
 use l4hctl::{Error, Result};
 
 const MAX_PARTITIONS: usize = 8;
+/// The most CPUs one partition's kernel starts: seL4 x86_64 is built with
+/// `KernelMaxNumNodes=64` (kernel/configs/l4h-x86_64.cmake), and the shim
+/// refuses a partition of more (boot/l4h-mkshim/src/split.rs) rather than
+/// leave the rest halted.
+const MAX_CPUS: usize = 64;
 
 #[derive(Clone, Default)]
 struct Part {
@@ -205,9 +210,17 @@ fn check(root: &Path, path: &str) -> Result<i32> {
     let mut counts = vec![None; n];
     for (k, p) in parts.iter().enumerate() {
         let Some(spec) = &p.cpus else { continue };
-        let want: Box<dyn Fn(usize) -> bool + '_> = if let Some(node) = spec.strip_prefix("node:") {
-            let node: u32 = node.trim().parse().map_err(|_| Error(format!("p{k}.cpus: {spec}")))?;
-            Box::new(move |i| cpus[i].node == node)
+        let want: Box<dyn Fn(usize) -> bool + '_> = if let Some(list) = spec.strip_prefix("node:") {
+            // node:0 or node:0,2: each node once, as the shim takes them.
+            let mut nodes: Vec<u32> = Vec::new();
+            for v in list.split(',') {
+                let v = v.trim().parse().map_err(|_| Error(format!("p{k}.cpus: {spec}")))?;
+                if nodes.contains(&v) {
+                    return fail(format!("p{k}.cpus: {spec}"));
+                }
+                nodes.push(v);
+            }
+            Box::new(move |i| nodes.contains(&cpus[i].node))
         } else if let Some(list) = spec.strip_prefix("apic:") {
             let list: Vec<u32> = list.split(',').map(|a| a.trim().parse().map_err(|_| Error(format!("p{k}.cpus: {spec}")))).collect::<Result<_>>()?;
             Box::new(move |i| list.contains(&cpus[i].apic))
@@ -235,13 +248,19 @@ fn check(root: &Path, path: &str) -> Result<i32> {
     if counted > left.len() {
         return fail(format!("{counted} CPUs asked for, {} left", left.len()));
     }
-    let share = if defaults > 0 { (left.len() - counted) / defaults } else { 0 };
+    // Even shares, the first partitions one more each until none is left
+    // over (split::counts).
+    let rest = left.len() - counted;
+    let (share, mut extra) = (rest.checked_div(defaults).unwrap_or(0), rest.checked_rem(defaults).unwrap_or(0));
     let mut next = 0;
     for k in 0..n {
         let c = match (counts[k], &parts[k].cpus) {
             (Some(c), _) => c,
-            (None, None) if k == 0 => share + (left.len() - counted) % defaults.max(1),
-            (None, None) => share,
+            (None, None) => {
+                let c = share + (extra > 0) as usize;
+                extra = extra.saturating_sub(1);
+                c
+            }
             _ => 0,
         };
         for _ in 0..c {
@@ -300,6 +319,11 @@ fn check(root: &Path, path: &str) -> Result<i32> {
         let fs: Vec<&Func> = funcs.iter().filter(|f| fowner[&f.bdf] == k).collect();
         if c.is_empty() {
             println!("p{k}: no CPU");
+            ok = false;
+        }
+        if c.len() > MAX_CPUS {
+            let how = if parts[k].cpus.is_none() { format!("as its even share (use more partitions or set p{k}.cpus)") } else { format!("from p{k}.cpus") };
+            println!("p{k}: {} CPUs {how}, but its kernel starts at most {MAX_CPUS} (KernelMaxNumNodes)", c.len());
             ok = false;
         }
         if !fs.iter().any(|f| f.is_disk()) {
@@ -362,6 +386,39 @@ mod tests {
             m.pci("00:04.0", 0x010000, 0x1af4, 0x1042);
             m.pci("00:06.0", 0x010802, 0x1b36, 0x0010);
             m
+        }
+
+        /// Replace the CPUs: `count` x2APIC CPUs on each SRAT node in turn.
+        fn cpus(&self, nodes: &[(u32, u32)]) {
+            let table = |sig: &[u8; 4], header: usize, entries: &[u8]| {
+                let mut t = vec![0u8; header];
+                t[..4].copy_from_slice(sig);
+                t.extend_from_slice(entries);
+                let len = t.len() as u32;
+                t[4..8].copy_from_slice(&len.to_le_bytes());
+                t
+            };
+            let (mut madt, mut srat, mut id) = (Vec::new(), Vec::new(), 0u32);
+            for &(count, node) in nodes {
+                for _ in 0..count {
+                    madt.extend_from_slice(&[9, 16, 0, 0]);
+                    madt.extend_from_slice(&id.to_le_bytes());
+                    madt.extend_from_slice(&1u32.to_le_bytes());
+                    madt.extend_from_slice(&id.to_le_bytes());
+                    srat.extend_from_slice(&[2, 24, 0, 0]);
+                    srat.extend_from_slice(&node.to_le_bytes());
+                    srat.extend_from_slice(&id.to_le_bytes());
+                    srat.extend_from_slice(&1u32.to_le_bytes());
+                    srat.extend_from_slice(&[0; 8]);
+                    id += 1;
+                }
+            }
+            self.write("sys/firmware/acpi/tables/APIC", &table(b"APIC", 44, &madt));
+            self.write("sys/firmware/acpi/tables/SRAT", &table(b"SRAT", 48, &srat));
+        }
+
+        fn conf(&self, text: &str) {
+            self.write("l4h-mk.conf", text.as_bytes());
         }
 
         fn write(&self, path: &str, data: &[u8]) {
@@ -467,5 +524,39 @@ mod tests {
         let m = Machine::new();
         m.write("sys/kernel/l4h/present", &[]);
         assert!(m.check().unwrap_err().0.contains("run it from native Linux, not dom0"));
+    }
+
+    #[test]
+    fn rejects_a_partition_beyond_the_kernels_cpus() {
+        let m = Machine::new();
+        // Even shares: 128 CPUs are 64 each, 129 one too many for p0.
+        m.cpus(&[(128, 0)]);
+        m.conf("partitions = 2\np1.pci = 00:06.0\n");
+        assert_eq!(m.check().unwrap(), 0);
+        m.cpus(&[(129, 0)]);
+        assert_eq!(m.check().unwrap(), 1);
+        // A count, a node and a range of more than 64.
+        for conf in ["p1.cpus = 65", "p1.cpus = node:1", "p1.cpus = 10-74", "p0.cpus = 0-64\np1.cpus = 65-104"] {
+            m.cpus(&[(40, 0), (65, 1)]);
+            m.conf(&format!("partitions = 2\n{conf}\np1.pci = 00:06.0\n"));
+            assert_eq!(m.check().unwrap(), 1, "{conf}");
+        }
+        m.conf("partitions = 2\np1.cpus = 64\np1.pci = 00:06.0\n");
+        assert_eq!(m.check().unwrap(), 0);
+    }
+
+    #[test]
+    fn node_lists() {
+        let m = Machine::new();
+        m.cpus(&[(16, 0), (16, 1), (16, 2), (16, 3)]);
+        m.conf("partitions = 2\np0.cpus = node:0,1\np1.cpus = node:2, 3\np1.pci = 00:06.0\n");
+        assert_eq!(m.check().unwrap(), 0);
+        // Both partitions name node 1.
+        m.conf("partitions = 2\np0.cpus = node:0,1\np1.cpus = node:1,2\np1.pci = 00:06.0\n");
+        assert!(m.check().unwrap_err().0.contains("is in p0 and p1"));
+        for bad in ["node:1,1", "node:1,", "node:"] {
+            m.conf(&format!("partitions = 2\np1.cpus = {bad}\np1.pci = 00:06.0\n"));
+            assert!(m.check().unwrap_err().0.contains("p1.cpus"), "{bad}");
+        }
     }
 }
