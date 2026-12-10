@@ -841,18 +841,50 @@ def verify_elf(path, multiboot2=False):
          path.name + " has no multiboot2 header")
 
 
+def manifest_entry(manifest, name, release=None):
+    """name's SHA-256 and size from a release's manifest.json
+    (tools/release-manifest.py): listed exactly once, under any architecture,
+    and, given release, of that release."""
+    need(isinstance(manifest, dict) and manifest.get("schema") == 1 and isinstance(manifest.get("architectures"), dict),
+         "manifest.json: unknown format")
+    need(release is None or manifest.get("version") == release,
+         "manifest.json is for {}, not {}".format(manifest.get("version"), release))
+    entries = [files[name] for files in manifest["architectures"].values() if isinstance(files, dict) and name in files]
+    need(len(entries) == 1, "missing/duplicate manifest entry for " + name)
+    entry = entries[0]
+    need(isinstance(entry, dict) and isinstance(entry.get("sha256"), str) and re.fullmatch(r"[a-f0-9]{64}", entry["sha256"])
+         and type(entry.get("size")) is int and entry["size"] >= 0, "invalid manifest entry for " + name)
+    return entry["sha256"], entry["size"]
+
+
 def release_file(args, name, dest):
-    sums = [line.split() for line in args.checksums.read_text().splitlines()]
-    hashes = [line[0] for line in sums if len(line) == 2 and line[1] == name]
-    need(len(hashes) == 1 and re.fullmatch(r"[a-f0-9]{64}", hashes[0]), "missing/duplicate checksum for " + name)
-    if getattr(args, "artifacts", None) is not None:
-        source = args.artifacts / name
+    """Fetch a release file and verify it against the release's manifest.json
+    (--manifest) and SHA256SUMS (--checksums), whichever are given: both
+    must list it, and agree."""
+    artifacts = getattr(args, "artifacts", None)
+    hashes, size = [], None
+    if getattr(args, "checksums", None) is not None:
+        sums = [line.split() for line in args.checksums.read_text().splitlines()]
+        found = [line[0] for line in sums if len(line) == 2 and line[1] == name]
+        need(len(found) == 1 and re.fullmatch(r"[a-f0-9]{64}", found[0]), "missing/duplicate checksum for " + name)
+        hashes.append(found[0])
+    if getattr(args, "manifest", None) is not None:
+        manifest = json.loads(args.manifest.read_text())
+        # A downloaded manifest must be the tag's; a local artifact
+        # directory may carry a build of its own name.
+        sha, size = manifest_entry(manifest, name, None if artifacts is not None else args.release)
+        hashes.append(sha)
+    need(hashes, "no manifest.json or SHA256SUMS to verify " + name)
+    need(len(set(hashes)) == 1, name + ": manifest.json and SHA256SUMS disagree")
+    if artifacts is not None:
+        source = artifacts / name
         need(source.is_file() and not source.is_symlink(), "release artifact missing: " + name)
         shutil.copyfile(source, dest)
     else:
         run("curl", "--fail", "--silent", "--show-error", "--location", "--proto", "=https",
             "--proto-redir", "=https", "--retry", "3", "--output", str(dest),
             "https://github.com/losfair/l4h/releases/download/" + args.release + "/" + name)
+    need(size is None or dest.stat().st_size == size, name + ": download size mismatch")
     need(digest(dest) == hashes[0], name + ": download checksum mismatch")
 
 
@@ -1278,7 +1310,9 @@ def arguments(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check", action="store_true")
     parser.add_argument("--release")
-    parser.add_argument("--checksums", type=Path)
+    parser.add_argument("--checksums", type=Path, help="the release's SHA256SUMS")
+    parser.add_argument("--manifest", type=Path,
+                        help="the release's manifest.json (default with --artifacts: the one in that directory)")
     parser.add_argument("--artifacts", type=Path,
                         help="read release artifacts from this directory instead of downloading them")
     parser.add_argument("--esp")
@@ -1319,7 +1353,9 @@ def main():
         print("Firmware behavior and application compatibility still require a boot test.")
     if args.check:
         return
-    need(args.release and re.fullmatch(r"v[A-Za-z0-9][A-Za-z0-9._-]*", args.release) and args.checksums,
+    if args.manifest is None and args.artifacts is not None and (args.artifacts / "manifest.json").is_file():
+        args.manifest = args.artifacts / "manifest.json"
+    need(args.release and re.fullmatch(r"v[A-Za-z0-9][A-Za-z0-9._-]*", args.release) and (args.checksums or args.manifest),
          "install through tools/install.sh with a verified release package")
     with tempfile.TemporaryDirectory() as work:
         if plan["firmware"] == "uefi":
