@@ -1645,7 +1645,7 @@ Global on each core, with `P_K` = `PRIO_KERNEL` = 100:
 | Priority | Components |
 |----------|------------|
 | root task | l4h-root |
-| `P_K + 4` | l4h-netd (switches and NIC drivers), l4h-blkd (disk drivers), l4h-memd and l4h-vmmgr (both on core 0) |
+| `P_K + 4` | l4h-netd (switches and NIC drivers), l4h-blkd (disk drivers): on service CPUs on large hosts (§7.8), else core 0 (nicds on cores 1..); l4h-memd and l4h-vmmgr (both on core 0) |
 | `P_K + 3` | boosted l4h-vmm instances; l4h-trustd (last core, at most 5 ms per 20 ms) |
 | `P_K + 2` | l4h-logd (core 0, at most 1 ms per 5 ms), strictly above throttled VMMs |
 | `P_K + 1` | VMMs whose boost was withdrawn; their budgets are limited while other running guests have vCPUs assigned to their core, including blocked vCPUs |
@@ -1855,6 +1855,7 @@ seL4 does no load balancing, so `l4h-vmmgr` runs a balancer every 100 ms.
   `CTL_HOST_INFO` and `l4hctl info`); a VM may ask for its own at creation
   (`CTL_VM_CREATE` `args[5]` `VM_CREATE_SMT`, `l4hctl create --smt`; its
   effective policy is in `CtlVm::flags`). dom0 always shares.
+  - Service CPUs' cores (§7.8) run no guest under any policy.
   - `shared`, the default: every thread runs vCPUs, overcommitted, and a
     guest's vCPUs take the siblings of one physical core together before
     another core (*sibling packing*), so its vCores are whole cores and
@@ -1865,7 +1866,7 @@ seL4 does no load balancing, so `l4h-vmmgr` runs a balancer every 100 ms.
     VM's lease on such a node is a latency lease.
   - `exclusive-core` / `exclusive-core-paired`: the VM leases whole free
     physical cores (no thread with a vCPU or VMM of anyone, never CPU 0's
-    core, where root, logd, vmmgr and the services run), one vCPU each with
+    core, where root, logd and vmmgr run, nor a service CPU's, §7.8), one vCPU each with
     the sibling idle (latency), or two on the siblings (density). Creation
     fails with `ENOSPC` when too few are free, taking nothing. No other
     guest is placed, balanced or has its monitor on a leased core while
@@ -2049,6 +2050,64 @@ as integers like every host op. Root keeps the title until dom0 sets
 another or the host reboots, also while dom0 restarts; none restores
 "l4h". The op fails with `ENODEV` on a host without a dashboard. dom0 can
 draw nothing else on the screen.
+
+### 7.8 Service CPUs and MSI routing
+
+Root starts every blkd, netd and nicd, and before this every device MSI
+went to the partition's first CPU (`partition::msi_dest`, the BSP's APIC
+ID). On a 64- to 128-CPU host all I/O drivers and their interrupts then
+shared CPU 0 with root, memd, vmmgr, logd and whatever guest vCPUs landed
+there. Instead root reserves a few *service CPUs* (`service.rs`):
+
+- **Count.** `service_cpus` in `l4h.conf` (`L4H_SERVICE_CPUS` at build
+  time): a number, or `auto` (the default): none below 8 CPUs, then one
+  per 16 CPUs, from 1 to 4. At most 8, and at most half the physical
+  cores. `service_cpus=0` keeps the old placement on any host; hosts
+  below 8 CPUs, every QEMU test but the one below included, keep it by
+  default.
+- **Which.** The first thread of each of the last physical cores (the
+  topology of §7.3), one per core, never CPU 0's core. On x86 only, and
+  only CPUs whose APIC ID root read through CPUID on that CPU during the
+  topology visit and that is below 256: VT-d's IRTEs are in xAPIC format
+  (no EIME), AMD-Vi's in the 32-bit format (no XTEn/GA) and unremapped
+  MSIs carry 8 destination bits. A host without CPUID topology (flat)
+  gets none.
+- **Assignment.** Round-robin over the selection in a fixed order: netd,
+  then each disk controller's blkd as it starts at boot, then each NIC's
+  nicd at its first bind. The choice is made once and kept: blkd and netd
+  never restart, and a NIC keeps its CPU and MSI across nicd restarts and
+  rebinds (`Nic::place`). Without service CPUs blkd and netd stay on core
+  0 and the nicds spread over cores 1.. with their MSIs on CPU 0, as
+  before.
+- **MSI routing.** The device's MSI or MSI-X destination is the APIC ID
+  of its driver's CPU (`Iommu::msi_to`): in the MSI address without
+  remapping (`pci::msi_address_to`), in the IRTE with VT-d remapping, or
+  in the group's interrupt table entry with AMD-Vi. The kernel (seL4 or
+  FL4) handles an MSI vector on whichever core takes it, signals the
+  notification and ends it on that core's local APIC, so the interrupt
+  wakes the driver without a cross-core IPI. The I/O APIC entries root
+  remaps (`Vtd::ioapic_irq`), usbd (claimed rarely, mostly idle), logd's
+  virtio console and the inter-partition doorbells stay on the
+  partition's first CPU, and root, logd, memd and vmmgr stay on core 0.
+- **AArch64.** No service CPUs: the ITS LPIs and GICv2m SPIs root asks
+  for target core 0 (FL4's GetMSI and `IRQControl_GetTriggerCore` could
+  name another core, which is not wired up), so drivers stay where they
+  were.
+- **Guests.** vmmgr gets the set as `VmmgrConfig::service_cpus` (bit n:
+  CPU n) and keeps it in `HostInfo::service_cpus` (a `u128`): no guest
+  vCPU, VMM or HVM monitor is placed or balanced onto a service CPU's
+  physical core, its SMT siblings included, and no lease takes one
+  (`sched::host_policy`, §7.3); root logs the selection
+  (`l4h-root: N service CPU(s) of M asked`) and vmmgr the mask.
+
+A service CPU is shared by its drivers at `PRIO_SERVICE`, above every
+guest, as core 0 was; what changes is that they no longer queue behind
+root and vmmgr, and that guests placed elsewhere no longer take their
+interrupts. `tests/run-acstest.sh` checks the selection
+(`tests/service-cpus.rs`); `tests/run-vtdtest.sh --qemu` runs the NVMe
+block test and the network test with `service_cpus=1` under VT-d
+remapping, which puts blkd, netd and the nicd on CPU 3 of the 4 with
+their MSI-X remapped there.
 
 ---
 
@@ -3532,7 +3591,8 @@ Common behaviour:
   apart; root logs each device's shared requester at attach. Other groups
   stay isolated.
 - **Interrupt remapping** (`iommu_intremap`, on by default). Each entry
-  permits exactly one vector, delivered to APIC ID 0: AMD-Vi gives each
+  permits exactly one vector, delivered to one APIC ID (the partition's
+  first CPU, or the driver's service CPU, §7.8): AMD-Vi gives each
   group its own table, and VT-d has one table per remapping unit whose
   entries each also name one requester ID. The common `Iommu::msi` interface returns the MSI address and
   data: VT-d puts the table index in the remappable MSI address, AMD-Vi in
@@ -6755,7 +6815,7 @@ machine and guests of 256–512 MiB.
 | `tests/run-novtxtest.sh` | builds the host and Linux guest with `KernelVTX=OFF` headers and boots the guest self-test with 1 and 4 vCPUs; Linux KVM stays disabled and root never probes a VCPU object |
 | `tests/run-fl4test.sh` | builds the pinned public FL4 revision (or a frozen `L4H_FL4_SOURCE` override); tests 1- and 4-vCPU Linux with VMX/SVM hidden, 4-vCPU disk I/O, networking and balloon reporting; `L4H_RELEASE=1` also checks the ABI and guest build SDK; tests KVM inside 1- and 4-vCPU Linux guests when host nesting is available (`L4H_FL4_KVM=1` requires it, `0` skips it) |
 | `tests/run-flagstest.sh` | focused flags-only boot: console/display seals, kernel taints, userspace gates and instance reuse, on either architecture |
-| `tests/run-acstest.sh` | PCIe ACS setup against a model of configuration space: implemented bits only, firmware bits kept, bits that do not stick, hostile capability lists, read-only checks; ECAM window block planning |
+| `tests/run-acstest.sh` | PCIe ACS setup against a model of configuration space: implemented bits only, firmware bits kept, bits that do not stick, hostile capability lists, read-only checks; ECAM window block planning; service CPU selection (§7.8) |
 | `tests/run-trusttest.sh` | taint/seal permissions, atomic gates, instances, seqlock snapshots and verifier policy |
 | `tests/run-alloctest.sh` | host allocator growth under fragmentation, reclaim, fixed-container panic safety and memd grant validation |
 | `tests/run-devicetest.sh [--qemu]` | console ordering, bounded sequence gaps, cursor wrap, draining and writer wakeups; endpoint fairness and malformed replies; bounded VMM network batches; VMM CPU accounting, caps and priority protection; checked wiring cannot be replaced; memory-hotplug completion and timed retry scheduling; USB attachment failures and DMA ownership on failed halt/disable; control completions after manager failure; block replies across nested calls; host log wraparound and concurrent writers; with QEMU, hypercalls under continuous console output and VMM priority enforcement |

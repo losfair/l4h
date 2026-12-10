@@ -916,7 +916,7 @@ enum l4h_vm_state {
 #define L4H_VM_CREATE_HVM	(1u << 0)
 /* L4H_CTL_VM_START args[5] of an HVM guest: none are defined yet. */
 #define L4H_HVM_BOOT_FLAGS	0u
-/* SMT policies (DESIGN.md §7.2): how vCPUs share physical cores with
+/* SMT policies (DESIGN.md §7.3): how vCPUs share physical cores with
  * other VMs'.  The node's is l4h.conf's smt_policy (L4H_CTL_HOST_INFO
  * data[16..24]); a VM may ask for its own at L4H_CTL_VM_CREATE. */
 #define L4H_SMT_SHARED			0u	/* both siblings, a VM's pairs first */

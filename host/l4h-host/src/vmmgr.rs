@@ -289,6 +289,9 @@ pub struct VmmgrConfig {
     pub dom0_vspaces: u64,
     /// The node's SMT policy, l4h_abi::SMT_* (l4h.conf `smt_policy`).
     pub smt_policy: u64,
+    /// CPUs root runs its device drivers on and routes their MSIs to
+    /// (bit n: CPU n; DESIGN.md §7.8), for guest placement to avoid.
+    pub service_cpus: u128,
 }
 const _: () = assert!(crate::CONFIG_OFFSET + core::mem::size_of::<VmmgrConfig>() <= crate::INFO_SIZE);
 

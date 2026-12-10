@@ -50,7 +50,8 @@ pub fn secondary() -> bool {
     get().is_some_and(|d| !d.is_primary())
 }
 
-/// The APIC ID MSIs go to: this partition's first CPU, where root runs.
+/// The APIC ID MSIs go to unless their driver runs on a service CPU
+/// (service.rs): this partition's first CPU, where root runs.
 pub fn msi_dest() -> u32 {
     get().map_or(0, |d| d.boot_apic)
 }

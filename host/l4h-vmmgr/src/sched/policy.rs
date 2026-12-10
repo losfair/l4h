@@ -57,7 +57,7 @@ pub enum Action {
 }
 
 /// How a guest's vCPUs share physical cores with other guests' (DESIGN.md
-/// §7.2).  SMT siblings share caches, buffers and execution ports: what
+/// §7.3).  SMT siblings share caches, buffers and execution ports: what
 /// one thread runs can be observed from its sibling.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Smt {

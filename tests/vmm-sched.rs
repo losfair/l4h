@@ -114,7 +114,7 @@ mod slot {
 }
 mod vspace { pub fn flush_tlb_bitmap(_: crate::cap::Tcb) {} }
 struct HostInfo { timeslice_us: u64, tsc_hz: u64, cores: usize, topology: topology::Topology, smt: sched::Smt, usable: u128,
-    reserved: u128 }
+    reserved: u128, service_cpus: u128 }
 impl HostInfo { fn sched_control(&self, core: usize) -> sel4::cap::SchedControl { sel4::cap::SchedControl(core) } }
 mod guest {
     use super::*;
@@ -157,7 +157,7 @@ fn manager() -> Vmmgr {
         m.priority_calls.clear(); m.fail_priority = None; m.fail_config = None; m.suspended.clear(); m.operations.clear();
         m.hops.clear(); m.here = 0; m.fail_hop = None; m.reads.clear(); });
     Vmmgr { info: HostInfo { timeslice_us: 5000, tsc_hz: 1_000_000, cores: 1, topology: topology::Topology::flat(1),
-        smt: sched::Smt::Shared, usable: u128::MAX, reserved: 1 },
+        smt: sched::Smt::Shared, usable: u128::MAX, reserved: 1, service_cpus: 0 },
         guests: (0..MAX_GUESTS).map(|_| None).collect() }
 }
 fn create(id: usize, core: usize, cap: u32, vcpus: usize) -> Guest {

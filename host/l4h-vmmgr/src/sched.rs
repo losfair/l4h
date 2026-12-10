@@ -42,15 +42,21 @@ pub fn smt_abi(s: Smt) -> u64 {
 
 /// `info` with the node's SMT policy (VmmgrConfig::smt_policy, abi::SMT_*;
 /// root checked it) and what follows from it: the CPUs guests may use,
-/// and those whose cores are never leased, CPU 0's, where root, logd,
-/// vmmgr and the services run.
+/// none of the service CPUs' cores (where root runs blkd, netd and the
+/// nicds and routes their MSIs, DESIGN.md §7.8), and the CPUs whose cores
+/// are never leased, CPU 0's too, where root, logd and vmmgr run.
 pub fn host_policy(mut info: HostInfo, raw: u64) -> HostInfo {
     info.smt = smt_of(raw).unwrap_or_else(|| {
         l4h_rt::log!("l4h-vmmgr: unknown SMT policy {}; sharing cores", raw);
         Smt::Shared
     });
-    info.usable = policy::usable(&info.topology, info.smt);
-    info.reserved = policy::whole_cores(&info.topology, 1);
+    let service = policy::whole_cores(&info.topology, info.service_cpus);
+    info.usable = policy::usable(&info.topology, info.smt) & !service;
+    if info.usable == 0 {
+        // Never happens (root reserves at most half the cores): fail open.
+        info.usable = policy::usable(&info.topology, info.smt);
+    }
+    info.reserved = policy::whole_cores(&info.topology, 1) | service;
     info
 }
 

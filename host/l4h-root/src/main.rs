@@ -46,6 +46,7 @@ mod partition;
 mod pci;
 mod reset;
 mod rtc;
+mod service;
 mod trustd;
 mod usb;
 mod vmmgr;
@@ -132,6 +133,8 @@ pub struct HostInfo {
     /// GICv2's virtual CPU interface (GICV), two 4 KiB device frames,
     /// for the guests' L4H_SLOT_GICV: with `vtx` on a GICv2 host only.
     pub gicv_frames: Option<[cap::Granule; l4h_abi::GICV_PAGES]>,
+    /// CPUs for blkd, netd and the nicds, with their devices' MSIs (§7.8).
+    pub service: service::ServiceCpus,
 }
 
 impl HostInfo {
@@ -155,6 +158,20 @@ impl HostInfo {
     pub fn sched_control(&self, core: usize) -> cap::SchedControl {
         sel4::init_thread::Slot::<cap_type::SchedControl>::from_index(self.sched_control_base + core).cap()
     }
+}
+
+/// The service CPUs (§7.8) `service_cpus` asks for (None: auto): only
+/// on x86, and only CPUs whose APIC ID root read and an MSI can name.
+/// AArch64 keeps its drivers and their LPIs and SPIs on core 0.
+fn service_cpus(topology: &topology::Topology, want: Option<usize>) -> service::ServiceCpus {
+    let (cpus, physical, _) = topology.raw();
+    let want = want.unwrap_or(service::auto_count(cpus));
+    let eligible = |cpu| cfg!(target_arch = "x86_64") && topology.apic(cpu).is_some_and(|a| a <= service::MAX_MSI_APIC);
+    let s = service::ServiceCpus::new(service::select(&physical[..cpus], want, eligible), |cpu| topology.apic(cpu).unwrap_or(0));
+    if want > 0 {
+        info!("l4h-root: {} service CPU(s) of {} asked: {:#x}", s.count(), want, s.mask());
+    }
+    s
 }
 
 /// ASID pools; x86_64 seL4 has 8 pools of 512 ASIDs each in total.  Root
@@ -594,6 +611,7 @@ fn main(bootinfo: &sel4::BootInfoPtr) -> sel4::Result<Never> {
         }
         (vtx, arm_virt, frames)
     };
+    let service = service_cpus(&topology, cfg.service_cpus);
     let info = HostInfo {
         cores,
         topology,
@@ -619,6 +637,7 @@ fn main(bootinfo: &sel4::BootInfoPtr) -> sel4::Result<Never> {
         vtx,
         arm_virt,
         gicv_frames,
+        service,
     };
     let mut asids = AsidPools::new(slot::ASID_POOL.cap(), 1);
     let dashboard = dashboard::Dashboard::new(bootinfo, &mut alloc, &mut devmem, cfg.fb_console);

@@ -11,12 +11,17 @@ pub struct Topology {
     physical: [u8; MAX_CPUS],
     /// One thread of every physical core, then the second threads, etc.
     order: [u8; MAX_CPUS],
+    /// Each CPU's APIC ID, as CPUID reported it on that CPU (NO_APIC:
+    /// unknown), for root's MSIs to a CPU other than its own.
+    apic: [u32; MAX_CPUS],
 }
+
+const NO_APIC: u32 = u32::MAX;
 
 impl Topology {
     pub fn flat(cpus: usize) -> Self {
         assert!(cpus <= MAX_CPUS, "{} CPUs, at most {}", cpus, MAX_CPUS);
-        let mut t = Self { cpus, physical: [0; MAX_CPUS], order: [0; MAX_CPUS] };
+        let mut t = Self { cpus, physical: [0; MAX_CPUS], order: [0; MAX_CPUS], apic: [NO_APIC; MAX_CPUS] };
         for cpu in 0..cpus {
             t.physical[cpu] = cpu as u8;
             t.order[cpu] = cpu as u8;
@@ -46,7 +51,19 @@ impl Topology {
 
     pub fn from_raw(cpus: usize, physical: [u8; MAX_CPUS], order: [u8; MAX_CPUS]) -> Self {
         assert!(cpus <= MAX_CPUS && physical.iter().chain(&order).all(|&c| (c as usize) < cpus.max(1)));
-        Self { cpus, physical, order }
+        Self { cpus, physical, order, apic: [NO_APIC; MAX_CPUS] }
+    }
+
+    /// The same, with each CPU's APIC ID (`apics[cpu]`).
+    pub fn with_apics(mut self, apics: &[u32]) -> Self {
+        assert_eq!(apics.len(), self.cpus);
+        self.apic[..self.cpus].copy_from_slice(apics);
+        self
+    }
+
+    /// CPU `cpu`'s APIC ID, if root read it (x86 with CPUID topology).
+    pub fn apic(&self, cpu: usize) -> Option<u32> {
+        self.apic[..self.cpus].get(cpu).copied().filter(|&a| a != NO_APIC)
     }
 
     /// Each CPU's physical core (its first seL4 CPU).
@@ -163,7 +180,7 @@ pub fn discover(
     move_to(boot_cpu).expect("restore root CPU after topology discovery");
     crate::vspace::flush_tlb_bitmap(vspace);
     if n == cpus {
-        Topology::from_ids(&ids[..n])
+        Topology::from_ids(&ids[..n]).with_apics(&apics[..n])
     } else {
         log!("l4h-task: CPU topology unavailable; using flat placement");
         Topology::flat(cpus)
@@ -206,6 +223,9 @@ mod tests {
         assert_eq!(flat.physical_cores(), 4);
         let (cpus, physical, order) = t.raw();
         assert_eq!(Topology::from_raw(cpus, physical, order).physical_cores(), 3);
+        assert_eq!(t.apic(0), None);
+        let t = t.with_apics(&[0, 2, 1, 6, 3, 7]);
+        assert_eq!((t.apic(3), t.apic(5), t.apic(6)), (Some(6), Some(7), None));
     }
 
     #[cfg(target_arch = "x86_64")]

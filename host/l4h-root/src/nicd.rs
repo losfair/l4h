@@ -170,6 +170,9 @@ pub struct Nic {
     dom: Option<Domain>,
     /// Its vector, and the MSI address and data that send it, once bound.
     msi: Option<(u64, u64, u32)>,
+    /// Its driver's CPU and the APIC ID its MSI goes to, chosen at its
+    /// first bind for good (`bind`).
+    place: Option<(usize, u32)>,
     irq: Option<cap::IrqHandler>,
     io: Option<cap::Null>,
     chan: Option<Chan>,
@@ -270,6 +273,7 @@ pub fn found(d: pci::Device, ids: Ids, pin: Option<Option<&'static str>>, pci: &
         bars: [const { None }; 6],
         dom: None,
         msi: None,
+        place: None,
         irq: None,
         io: None,
         chan: None,
@@ -596,6 +600,14 @@ pub fn bind(h: &mut Host, i: usize, driver: Option<usize>) -> Result<(), &'stati
     // MSI controller left, or the ITS is full) the bind fails, and the
     // vector is free for another device.
     if n.msi.is_none() {
+        // A service CPU (§7.8), the MSI routed to it; without any, spread
+        // across the cores, netd's (0) last, MSIs to root's CPU.
+        let (core, dest) = match nics()[i].place {
+            Some(p) => p,
+            None => h.info.service.assign().map_or((spread(h, i), crate::partition::msi_dest()), |p| (p.core, p.dest)),
+        };
+        nics()[i].place = Some((core, dest));
+        let n = &nics()[i];
         if pci::has_msix_support() {
             let v = pci::vector_alloc().ok_or("no interrupt vector left")?;
             let s = h.alloc.slots.global(|s| s.alloc());
@@ -606,11 +618,10 @@ pub fn bind(h: &mut Host, i: usize, driver: Option<usize>) -> Result<(), &'stati
             }
             let dom = n.dom.unwrap();
             let n = &mut nics()[i];
-            let (a, data) = h.iommu.msi(dom, v);
+            let (a, data) = h.iommu.msi_to(dom, v, dest);
             n.msi = Some((v, a, data));
             n.irq = Some(root_cap::<cap_type::IrqHandler>(s));
         } else {
-            let core = if h.info.cores > 1 { 1 + i % (h.info.cores - 1) } else { 0 };
             let s = h.alloc.slots.global(|s| s.alloc());
             if let Err(why) = pci::intx_irq(&n.pci, core, &abs_of(root_cap::<cap_type::Null>(s))) {
                 h.alloc.slots.global(|sl| sl.free(s));
@@ -769,6 +780,12 @@ fn snapshot(pci: &pci::Pci, d: &pci::Device, page: *mut u8) {
 
 /// Start a new nicd for NIC `i`, bound already: its memory, its
 /// capabilities, then Start.
+/// NIC `i`'s driver CPU without service CPUs: spread across the cores,
+/// netd's (0) last.
+fn spread(h: &Host, i: usize) -> usize {
+    if h.info.cores > 1 { 1 + i % (h.info.cores - 1) } else { 0 }
+}
+
 fn spawn(h: &mut Host, i: usize) -> Result<(), &'static str> {
     let d = nics()[i].driver.unwrap();
     // What its group holds may have changed since the bind.
@@ -939,8 +956,7 @@ fn spawn(h: &mut Host, i: usize) -> Result<(), &'static str> {
             cnode: Some(root_cap::<cap_type::CNode>(cspace)),
             cnode_bits: None,
         };
-        // Spread across the cores, netd's core (0) last.
-        let core = if h.info.cores > 1 { 1 + i % (h.info.cores - 1) } else { 0 };
+        let core = nics()[i].place.map_or_else(|| spread(h, i), |(core, _)| core);
         let comp = component::create(&args, &mut h.alloc, &mut arena, &mut h.wins.a,
             &mut |alloc, vspace| h.asids.assign(alloc, vspace), &h.info.spawn_context(core));
 
