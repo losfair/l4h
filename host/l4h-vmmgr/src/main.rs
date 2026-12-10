@@ -325,8 +325,9 @@ impl Vmmgr {
         let id = (0..MAX_GUESTS).find(|&i| self.guest(i).is_none()).ok_or(ctl::ENOSPC)?;
         // Placed before slot tracking starts: a refused lease returns here
         // with nothing to give back.
-        let smt = sched::smt_for(&self.info, cfg.smt)
-            .inspect_err(|_| info!("l4h-vmmgr: cannot create guest '{}': CPU topology unverified, no whole-core lease", cfg.name))?;
+        let smt = sched::smt_for(&self.info, cfg.smt, cfg.dom0)
+            .inspect_err(|_| info!("l4h-vmmgr: cannot create guest '{}': CPU topology unverified, no {:?} placement",
+                cfg.name, sched::Smt::effective(self.info.smt, cfg.smt)))?;
         let cores = sched::place(self, cfg.vcpus, self.info.stagger(), smt).ok_or(ctl::ENOSPC)
             .inspect_err(|_| info!("l4h-vmmgr: cannot create guest '{}': too few free whole cores for {:?}", cfg.name, smt))?;
         self.alloc.slots.track(id);
@@ -383,8 +384,9 @@ impl Vmmgr {
         let id = (0..MAX_GUESTS).find(|&i| self.guest(i).is_none()).ok_or(ctl::ENOSPC)?;
         // Placed before slot tracking starts: a refused lease returns here
         // with nothing to give back.
-        let smt = sched::smt_for(&self.info, cfg.smt)
-            .inspect_err(|_| info!("l4h-vmmgr: cannot create guest '{}': CPU topology unverified, no whole-core lease", cfg.name))?;
+        let smt = sched::smt_for(&self.info, cfg.smt, cfg.dom0)
+            .inspect_err(|_| info!("l4h-vmmgr: cannot create guest '{}': CPU topology unverified, no {:?} placement",
+                cfg.name, sched::Smt::effective(self.info.smt, cfg.smt)))?;
         let cores = sched::place(self, cfg.vcpus, self.info.stagger(), smt).ok_or(ctl::ENOSPC)
             .inspect_err(|_| info!("l4h-vmmgr: cannot create guest '{}': too few free whole cores for {:?}", cfg.name, smt))?;
         self.alloc.slots.track(id);

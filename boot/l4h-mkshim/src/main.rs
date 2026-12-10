@@ -206,8 +206,8 @@ extern "C" fn shim_main(magic: u32, info: u64) -> ! {
     }
     // Physical cores from APIC IDs, by the boot CPU's SMT width: without
     // it the shim cannot keep siblings together, and says so to every
-    // partition (FLAG_CORES_UNVERIFIED), whose root would otherwise take
-    // the threads it has for whole cores.
+    // partition by not setting FLAG_WHOLE_CORES, whose root would
+    // otherwise take the threads it has for whole cores.
     let smt = split::smt_shift(io::cpuid);
     if smt.is_none() && n > 1 {
         println!("warning: CPUID gives no SMT width: partitions may share physical cores (core ownership unverified)");
@@ -323,7 +323,9 @@ extern "C" fn shim_main(magic: u32, info: u64) -> ! {
         d.index = k as u32;
         d.count = n as u32;
         d.flags = if k == 0 { part::FLAG_PRIMARY } else { 0 }
-            | if smt.is_none() && n > 1 { part::FLAG_CORES_UNVERIFIED } else { 0 };
+            // One partition has every CPU: its root's own CPUID topology
+            // is the whole machine's.
+            | if smt.is_some() || n == 1 { part::FLAG_WHOLE_CORES } else { 0 };
         d.boot_apic = parts_info[k].boot_apic;
         d.tsc_khz = tsc_khz;
         d.apic_khz = apic_khz;

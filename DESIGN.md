@@ -1858,10 +1858,11 @@ seL4 does no load balancing, so `l4h-vmmgr` runs a balancer every 100 ms.
   effective policy is in `CtlVm::flags`). dom0 always shares. Whole-core
   policies need the cores to be known (`Topology::verified`: root read
   every CPU's core with CPUID, and the multikernel shim gave no core's
-  siblings to two partitions): on an unverified topology, where every CPU
-  would pass for a whole core, the node shares cores whatever
-  `smt_policy` says (vmmgr logs it) and a VM's lease fails with
-  `ENODEV`.
+  siblings to two partitions, `FLAG_WHOLE_CORES`): on an unverified
+  topology, where every CPU would pass for a whole core, the configured
+  policy stays, and every VM it would place on whole cores or first
+  threads, by its own request or the node's, fails with `ENODEV`
+  (fail-closed, logged); only dom0 comes up, sharing.
   - Service CPUs' cores (§7.8) run no guest under any policy.
   - `shared`, the default: every thread runs vCPUs, overcommitted, and a
     guest's vCPUs take the siblings of one physical core together before
@@ -6138,7 +6139,11 @@ runs that keep every partition within 64 CPUs and 32 nodes
 `node:2`), the earlier partitions smaller on a tie; with fewer, the
 shim's even shares. It refuses a split that would give a partition more
 than 64 CPUs or 32 nodes, naming a `--partitions` that fits, and more
-partitions than CPUs.
+partitions than CPUs. From Linux's `/proc/cpuinfo` (APIC IDs, physical
+and core ids) it also checks what the shim will: an even split in whole
+physical cores (refused with fewer cores than partitions, or a partition
+past 64 CPUs once whole), and each partition's first CPU at APIC ID 254
+or below.
 
 **Configuration.** `/l4h/l4h-mk.conf`, `key = value` lines:
 
@@ -6196,10 +6201,13 @@ partitions one core more each until none is left over; a count must be a
 whole number of cores from where it starts (`p1.cpus = 3` on two-thread
 cores is refused), and a list must name every thread of each core it
 names (`CPU x and its SMT sibling CPU y are in p0 and p1`). Without an
-SMT width the shim boots each CPU as its own core, warns that core
-ownership is unverified, and sets `FLAG_CORES_UNVERIFIED` in every
-descriptor (`partition::cores_unverified`): the partition's cores may be
-shared with another. It refuses a partition of no CPU (a list or count
+SMT width, or on a hybrid CPU (CPUID 07H EDX[15]: its other cores may
+have another width), the shim boots each CPU as its own core and warns
+that core ownership is unverified. Only a shim that read the width sets
+`FLAG_WHOLE_CORES` in the descriptors (or that runs one partition); a
+partition without it, from such a shim or an older one, is taken by root
+to share cores with another (`partition::cores_unverified`), and its
+vmmgr refuses whole-core SMT policies (§7.3). It refuses a partition of no CPU (a list or count
 of none, or fewer cores left than partitions to share them). A partition has at most 64 CPUs: its seL4 is
 built with `KernelMaxNumNodes=64` and starts no more, so the shim (and
 `l4hctl mk-check`, with the same rules and cores from Linux's

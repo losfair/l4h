@@ -48,18 +48,17 @@ pub fn smt_abi(s: Smt) -> u64 {
 /// `host_cpus`, where root runs other components of its own (trustd, and
 /// nicds on a host without service CPUs; VmmgrConfig::host_cpus).
 ///
-/// Whole-core policies need the cores to be known (Topology::verified):
-/// on a flat topology every CPU would pass for a whole core, so the node
-/// shares cores instead, and says so.
+/// The policy stays as configured even where whole cores cannot be
+/// promised (Topology::verified): smt_for then refuses the guests that
+/// would get one, rather than sharing cores the operator asked to keep.
 pub fn host_policy(mut info: HostInfo, raw: u64, host_cpus: u128) -> HostInfo {
     info.smt = smt_of(raw).unwrap_or_else(|| {
         l4h_rt::log!("l4h-vmmgr: unknown SMT policy {}; sharing cores", raw);
         Smt::Shared
     });
     if info.smt != Smt::Shared && !info.topology.verified() {
-        l4h_rt::log!("l4h-vmmgr: SMT policy {:?} refused: CPU topology unverified (no CPUID topology, or cores \
-            shared with another partition); sharing cores", info.smt);
-        info.smt = Smt::Shared;
+        l4h_rt::log!("l4h-vmmgr: SMT policy {:?}, but the CPU topology is unverified (no CPUID topology, or cores \
+            shared with another partition): guests under it will be refused", info.smt);
     }
     let service = policy::whole_cores(&info.topology, info.service_cpus);
     info.usable = policy::usable(&info.topology, info.smt) & !service;
@@ -71,11 +70,18 @@ pub fn host_policy(mut info: HostInfo, raw: u64, host_cpus: u128) -> HostInfo {
     info
 }
 
-/// A new guest's policy: its own (`own`), or the node's.  A whole-core
-/// lease needs a verified topology (host_policy): ENODEV without.
-pub fn smt_for(info: &HostInfo, own: Option<Smt>) -> Result<Smt, Errno> {
+/// A new guest's policy: its own (`own`), or the node's.  Any but Shared
+/// promises whole cores or idle siblings, which only a verified topology
+/// can keep (Topology::verified): ENODEV without, whether the guest asked
+/// for it or inherits the node's, fail-closed.  dom0 is the host's own
+/// and must come up: it shares, on the first threads where the node is
+/// strict.
+pub fn smt_for(info: &HostInfo, own: Option<Smt>, dom0: bool) -> Result<Smt, Errno> {
     let smt = Smt::effective(info.smt, own);
-    if smt.exclusive() && !info.topology.verified() {
+    if smt != Smt::Shared && !info.topology.verified() {
+        if dom0 {
+            return Ok(Smt::Shared);
+        }
         return Err(l4h_host::errno::ENODEV);
     }
     Ok(smt)
@@ -106,8 +112,8 @@ const HOME: usize = 0;
 /// The contexts are grouped by CPU once (counting sort into CONTEXTS), so
 /// the reads take one pass over the contexts and one over the CPUs.
 /// Fail-open: a CPU it cannot go to is read from afar.  If it cannot get
-/// home it says so (STRANDED), and the next period goes home first,
-/// visits or not.
+/// home it says so (STRANDED), and the next period tries to go home first,
+/// before any visit, and again after them if that failed too.
 fn read_consumption(h: &mut Vmmgr) {
     let contexts = h.guests.iter().flatten().flat_map(|g| {
         let vmm = g.vmm_limits.filter(|_| active(g)).map(|(core, _)| (core, g.vmm_usage));
@@ -122,7 +128,17 @@ fn read_consumption(h: &mut Vmmgr) {
         group_by_cpu(h, ctx, start);
         let bucket = |cpu: usize| start[cpu] as usize..start[cpu + 1] as usize;
         let mut done = 0u128;
-        let mut away = STRANDED.load(core::sync::atomic::Ordering::Relaxed);
+        // Left away by the last period: home before anything else.
+        let mut away = false;
+        if STRANDED.load(core::sync::atomic::Ordering::Relaxed) {
+            match go(&h.info, HOME) {
+                Ok(()) => {
+                    STRANDED.store(false, core::sync::atomic::Ordering::Relaxed);
+                    crate::vspace::flush_tlb_bitmap(crate::slot::VSPACE.cap());
+                }
+                Err(_) => away = true,
+            }
+        }
         for cpu in (0..h.info.cores).filter(|&c| visit & 1 << c != 0) {
             if go(&h.info, cpu).is_err() { continue; }
             away = true;

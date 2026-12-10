@@ -1354,21 +1354,51 @@ fn whole_core_policies_need_a_verified_topology() {
         smt: sched::Smt::Shared, usable: 0, reserved: 0, service_cpus: 0 };
     let lease = Some(sched::Smt::Exclusive { paired: false });
     // A flat topology (no CPUID topology, or a partition sharing cores):
-    // the node shares, whatever it asked, and a lease is refused.
+    // the node keeps its policy, and every guest under a whole-core one,
+    // its own or the node's, is refused (fail-closed); dom0 still comes
+    // up, sharing.
     for raw in [l4h_abi::SMT_NO_SHARING, l4h_abi::SMT_EXCLUSIVE, l4h_abi::SMT_EXCLUSIVE_PAIRED] {
         let h = sched::host_policy(info(topology::Topology::flat(4)), raw, 0);
-        assert_eq!(h.smt, sched::Smt::Shared, "policy {raw}");
-        assert_eq!(h.usable, 0b1111);
-        assert_eq!(sched::smt_for(&h, lease), Err(l4h_host::errno::ENODEV));
-        assert_eq!(sched::smt_for(&h, None), Ok(sched::Smt::Shared));
+        assert_eq!(Some(h.smt), sched::smt_of(raw), "policy {raw}");
+        assert_eq!(sched::smt_for(&h, lease, false), Err(l4h_host::errno::ENODEV));
+        assert_eq!(sched::smt_for(&h, None, false), Err(l4h_host::errno::ENODEV), "inherited {raw}");
+        assert_eq!(sched::smt_for(&h, Some(sched::Smt::Shared), true), Ok(sched::Smt::Shared), "dom0 under {raw}");
     }
+    // Sharing needs no verified cores.
+    let h = sched::host_policy(info(topology::Topology::flat(4)), l4h_abi::SMT_SHARED, 0);
+    assert_eq!(sched::smt_for(&h, None, false), Ok(sched::Smt::Shared));
+    assert_eq!(sched::smt_for(&h, lease, false), Err(l4h_host::errno::ENODEV));
     // Known cores: as asked.
     let h = sched::host_policy(info(topology::Topology::from_ids(&[0, 0, 1, 1])), l4h_abi::SMT_NO_SHARING, 0);
     assert_eq!((h.smt, h.usable), (sched::Smt::NoSharing, 0b0101));
-    assert_eq!(sched::smt_for(&h, lease), Ok(lease.unwrap()));
+    assert_eq!(sched::smt_for(&h, lease, false), Ok(lease.unwrap()));
+    assert_eq!(sched::smt_for(&h, None, false), Ok(sched::Smt::NoSharing));
+    assert_eq!(sched::smt_for(&h, Some(sched::Smt::Shared), true), Ok(sched::Smt::NoSharing));
     // A verified topology passed through vmmgr's config keeps it.
     let t = topology::Topology::from_ids(&[0, 0, 1, 1]);
     let (cpus, physical, order) = t.raw();
     let passed = topology::Topology::from_raw(cpus, physical, order);
     assert!(!passed.verified() && passed.with_verified(true).verified());
+}
+
+#[test]
+fn a_stranded_vmmgr_goes_home_before_anything_else() {
+    let mut h = manager();
+    h.info.cores = 3;
+    h.info.topology = topology::Topology::flat(3);
+    spawn(&mut h, 0, 1, 0, 1);
+    MODEL.with_borrow_mut(|m| m.used.extend([(1, 90_000)]));
+    sched::balance(&mut h, 100_000, 0);
+    // Busy on CPU 1: vmmgr goes there, and cannot get back.
+    MODEL.with_borrow_mut(|m| { m.hops.clear(); m.fail_hop = Some(0); m.used.extend([(1, 90_000)]); });
+    sched::balance(&mut h, 100_000, 0);
+    MODEL.with_borrow(|m| assert_eq!((m.hops.as_slice(), m.here), ([1].as_slice(), 1)));
+    // Next period: home first, then the visit, then home.
+    MODEL.with_borrow_mut(|m| { m.hops.clear(); m.fail_hop = None; m.used.extend([(1, 90_000)]); });
+    sched::balance(&mut h, 100_000, 0);
+    MODEL.with_borrow(|m| assert_eq!((m.hops.as_slice(), m.here), ([0, 1, 0].as_slice(), 0)));
+    // Home again: no extra trip.
+    MODEL.with_borrow_mut(|m| { m.hops.clear(); m.used.extend([(1, 90_000)]); });
+    sched::balance(&mut h, 100_000, 0);
+    MODEL.with_borrow(|m| assert_eq!(m.hops, [1, 0]));
 }

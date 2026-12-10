@@ -364,6 +364,48 @@ class MultikernelConfig(unittest.TestCase):
         with self.assertRaisesRegex(installer.Incompatible, "the machine has 1 CPUs"):
             installer.mk_configuration(2, {0: 1, 1: 0}, self.devices(range(2)), {"00:04.0", "00:05.0"})
 
+    @staticmethod
+    def cpus(cores, threads=2, node=lambda core: 0, apic=lambda core, t: None):
+        """CPUs of `cores` physical cores of `threads` SMT threads each."""
+        return [dict(apic=apic(c, t) if apic(c, t) is not None else c * threads + t, core=(0, c), node=node(c))
+                for c in range(cores) for t in range(threads)]
+
+    def test_an_even_split_is_checked_in_whole_cores(self):
+        # One node, 2 cores of 2 threads, 3 partitions: 4 CPUs, but the
+        # shim gives whole cores, and one partition would have none.
+        with self.assertRaisesRegex(installer.Incompatible, "--partitions 3: the machine has 2 physical cores"):
+            installer.mk_configuration(3, {0: 4}, self.devices(range(3)), {"00:04.0", "00:05.0"}, self.cpus(2))
+        # 3 cores of 2: 2 + 1 cores, 4 and 2 CPUs.
+        parts = installer.partition_cpus(2, [(), ()], self.cpus(3))
+        self.assertEqual([len(p) for p in parts], [4, 2])
+        self.assertEqual([sorted({c["core"] for c in p}) for p in parts], [[(0, 0), (0, 1)], [(0, 2)]])
+        # Hybrid: 40 2-thread cores, then 40 1-thread ones: 120 CPUs, 60 a
+        # partition by count, but 40 whole cores give partition 0 80.
+        hybrid = self.cpus(40) + [dict(apic=100 + i, core=(1, i), node=0) for i in range(40)]
+        self.assertEqual([len(p) for p in installer.partition_cpus(2, [(), ()], hybrid)], [80, 40])
+        with self.assertRaisesRegex(installer.Incompatible, "partition 0 would have 80 CPUs in whole cores"):
+            installer.mk_configuration(2, {0: 120}, self.devices(range(2)), {"00:04.0", "00:05.0"}, hybrid)
+        installer.mk_configuration(2, {0: 128}, self.devices(range(2)), {"00:04.0", "00:05.0"}, self.cpus(64))
+
+    def test_a_partitions_first_apic_id_is_not_the_broadcast(self):
+        # Node 1's CPUs start at APIC ID 255: partition 1's MSIs could not
+        # name its first CPU.
+        cpus = self.cpus(4, node=lambda c: c // 2, apic=lambda c, t: c * 2 + t if c < 2 else 255 + (c - 2) * 2 + t)
+        with self.assertRaisesRegex(installer.Incompatible, "partition 1's first CPU has APIC ID 255"):
+            installer.mk_configuration(2, {0: 4, 1: 4}, self.devices([0, 1]), {"00:04.0", "00:05.0"}, cpus)
+        cpus = self.cpus(4, node=lambda c: c // 2, apic=lambda c, t: c * 2 + t if c < 2 else 250 + (c - 2) * 2 + t)
+        installer.mk_configuration(2, {0: 4, 1: 4}, self.devices([0, 1]), {"00:04.0", "00:05.0"}, cpus)
+
+    def test_cpu_topology_from_cpuinfo(self):
+        cpuinfo = ("processor\t: 0\napicid\t\t: 0\nphysical id\t: 0\ncore id\t\t: 0\n\n"
+                   "processor\t: 1\napicid\t\t: 1\nphysical id\t: 0\ncore id\t\t: 0\n\n"
+                   "processor\t: 2\napicid\t\t: 2\nphysical id\t: 0\ncore id\t\t: 1\n\n"
+                   "processor\t: 3\napicid\t\t: 6\n\n")
+        cpus = installer.cpu_topology(cpuinfo, {0: "0-1", 1: "2-3"})
+        self.assertEqual([(c["apic"], c["node"]) for c in cpus], [(0, 0), (1, 0), (2, 1), (6, 1)])
+        self.assertEqual(cpus[0]["core"], cpus[1]["core"])
+        self.assertEqual(len({c["core"] for c in cpus}), 3, "a CPU without a core id is its own core")
+
     def test_needs_a_disk_and_nic_each(self):
         with self.assertRaisesRegex(installer.Incompatible, "no NVMe controller left for partition 1"):
             installer.mk_configuration(2, {0: 4}, [self.nic("00:05.0", 0)], set())

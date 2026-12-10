@@ -34,7 +34,7 @@ pub fn init(module: Option<&'static [u8]>) {
                 d.index, d.count, if d.is_primary() { "primary" } else { "secondary" }, d.nfuncs, d.boot_apic
             );
             if cores_unverified() {
-                log!("l4h-root: the shim could not tell SMT siblings apart: this partition's cores may be shared with another");
+                log!("l4h-root: the shim did not give whole cores: this partition's cores may be shared with another");
             }
         }
         None => panic!("l4h-partition: not a descriptor this build understands"),
@@ -54,10 +54,12 @@ pub fn secondary() -> bool {
 }
 
 /// Whether this partition's physical cores may be shared with another
-/// partition (the shim could not tell SMT siblings apart): its CPUID
-/// topology then does not show whole cores it owns alone.
+/// partition: the shim did not say it gave whole cores (FLAG_WHOLE_CORES;
+/// it could not tell SMT siblings apart, or it predates the flag), so its
+/// CPUID topology may not show the siblings another partition runs on.
+/// Not partitioned: every CPU is ours.
 pub fn cores_unverified() -> bool {
-    get().is_some_and(|d| d.cores_unverified())
+    get().is_some_and(|d| !d.whole_cores())
 }
 
 /// The APIC ID MSIs go to unless their driver runs on a service CPU

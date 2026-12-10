@@ -162,6 +162,7 @@ struct GuestConfig<'a> {
     io_pool: usize,
     vspaces: usize,
     hvm: bool,
+    dom0: bool,
     smt: Option<sched::Smt>,
 }
 
@@ -212,7 +213,7 @@ mod sched {
     impl Smt {
         pub fn effective(node: Smt, own: Option<Smt>) -> Smt { own.unwrap_or(node) }
     }
-    pub fn smt_for(info: &super::HostInfo, own: Option<Smt>) -> Result<Smt, l4h_host::errno::Errno> {
+    pub fn smt_for(info: &super::HostInfo, own: Option<Smt>, _dom0: bool) -> Result<Smt, l4h_host::errno::Errno> {
         Ok(Smt::effective(info.smt, own))
     }
     pub fn place(_: &Vmmgr, vcpus: usize, _: usize, _: Smt) -> Option<Vec<(usize, usize)>> {
@@ -362,11 +363,11 @@ fn fixture(free_bytes: usize, free_slots: usize) -> Vmmgr {
 }
 
 fn pv_cfg(name: &'static str, vspaces: usize) -> GuestConfig<'static> {
-    GuestConfig { name, ram: 8 << 20, vcpus: 1, io_pool: 1 << 20, vspaces, hvm: false, smt: None }
+    GuestConfig { name, ram: 8 << 20, vcpus: 1, io_pool: 1 << 20, vspaces, hvm: false, dom0: false, smt: None }
 }
 
 fn hvm_cfg(name: &'static str) -> GuestConfig<'static> {
-    GuestConfig { name, ram: 8 << 20, vcpus: 1, io_pool: 1 << 20, vspaces: 0, hvm: true, smt: None }
+    GuestConfig { name, ram: 8 << 20, vcpus: 1, io_pool: 1 << 20, vspaces: 0, hvm: true, dom0: false, smt: None }
 }
 
 #[test]
