@@ -505,7 +505,8 @@ hooks (§10.2), the Android features of §5.8 and x86's
   each guest gets a fixed pool of pre-assigned VSpace roots (default 64;
   dom0's `dom0_vspaces` config takes up to 512 and raises values below its
   vCPU count to `vcpus`; `CTL_VM_CREATE` `args[2]` for PV guests accepts `0`
-  for `max(64, vcpus)` or an explicit `64..=512` at least `vcpus`, refuses
+  for `max(64, vcpus)`, down to `max(8, vcpus)` when ASIDs run short
+  (§7.5), or an explicit `64..=512` at least `vcpus`, refuses
   non-zero on HVM with `-EINVAL`, and returns `-ENOSPC` on ASID exhaustion),
   recycled least recently activated first. A running task pins its VSpace and reuses
   it between user stops. An mm that loses its VSpace simply refaults.
@@ -2005,10 +2006,40 @@ period, including its VMM's consumption.
   for what it makes for the guest (§10.3). Every size and address in a
   control request is range-checked before any arithmetic on it, and a
   request that fails half way gives back what it took.
-- x86_64 seL4 has 4096 ASIDs, 3584 of them (seven pools) vmmgr's, the
-  rest root's, and a guest holds 66: its kernel VSpace, 64 process
-  VSpaces and its VMM (74 with VT-x's EPT roots). That allows about 54
-  guests (48 with EPT roots); `MAX_GUESTS` is 64.
+- `MAX_GUESTS` is 128 (dom0 included), in root, vmmgr and memd alike:
+  guest ids, memd's CNode slots, the VMMs' log and serial lanes, trustd's
+  records, request pages and flags, and vmmgr's status pages (two) are
+  sized for it, and the scheduler's guest sets are `u128`. Static memory
+  grows (x86_64 debug build, against 64): root by 0.8 MiB of .data (its
+  guest and zombie tables) and 2.5 MiB of .bss (the VMMs' serial lanes,
+  1 MiB; the slot owner table, now `u16` for root's guests, zombies and
+  nicds, and zero-initialised so it moved from .data to .bss; the VMMs'
+  log lanes), vmmgr by 2.3 MiB of .data (its guest table, 41 KiB a guest)
+  and 1 MiB of .bss (scheduler samples, slot owner table), memd by 128 KiB
+  (`HP_HEADS`); root's image, which carries vmmgr's, by 3.6 MiB. trustd's
+  is unchanged; root gives it 128 more request pages (512 KiB).
+- vmmgr gets every ASID pool the kernel has but root's boot pool
+  (`vmmgr_asid_pools`), up to `l4h_host::vmmgr::MAX_ASID_POOLS`, 256: all
+  of C seL4's (8 on x86_64, 128 on AArch64), and of FL4's 2048 on x86_64
+  enough for 128 guests with 512-VSpace pools, so l4h never limits ASIDs
+  below the kernel. Root makes them when it starts vmmgr, 4 KiB each
+  (508 KiB on AArch64, 1 MiB on FL4 x86_64).
+  x86_64 C seL4 has 4096 ASIDs (8 pools of 512): 3584 of them (seven
+  pools) are vmmgr's, the rest root's. vmmgr counts a PV guest's VSpace
+  pool and 4 more (its kernel VSpace and VMM, and margin), 12 more with
+  VT-x's EPT roots: 68 (76) with the default pool of 64. At that size only
+  about 52 guests (47 with EPT roots) would fit, so a guest created with the
+  default pool (`CTL_VM_CREATE` `args[2]` 0) gets 64 only while that
+  leaves every other free guest id the ASIDs of a guest with
+  `MIN_DEFAULT_VSPACES` (8; its vCPU count if higher), and less once it
+  would not (`vmmgr::default_vspaces`). On x86_64 C seL4 with dom0's 64,
+  the first 35 guests after dom0 get 64 VSpaces (17 with EPT roots), one a
+  partial pool, and the rest 8, so all 127 others fit (with 2-vCPU guests:
+  `default_vspaces_shrink_before_asids_run_out`). A smaller pool only
+  costs the guest's processes refaults (§5, "VSpace pool"); an explicit
+  pool size is taken as it is and fails `ENOSPC` when it does not fit.
+  AArch64 C seL4 (127 pools for vmmgr) and FL4 (256) have ASIDs for 128
+  guests at the default.
 - Free root CNode slots are kept in a bitmap, so the slot ranges of vNIC
   ports and disk DMA buffers can be allocated again as ranges after
   destroy.
@@ -4297,8 +4328,10 @@ one way to do each part of it:
   the space's constant; there are no other names for them. The guest
   vCPUs' badges are the guest ABI's (`L4H_BADGE_*`). memd's timer moved
   from bit 0 to bit 40 when its space was declared (bit 0 lay in the VMMs'
-  guest field), and trustd's kick shares guest 63's bit with the relay
-  (`trust::RELAY_BADGE`) by design, as one range.
+  guest field), and trustd's kick bits are shared by design, as one range:
+  guest g signals bit `g % 64` (`trust::kick_bit`), so guests g and g + 64
+  share one, and the relay (`trust::RELAY_BADGE`) shares bit 63 with
+  guests 63 and 127; trustd looks at every guest of a bit it sees.
 - **Protocols.** Every request one component makes of another is a call
   of a protocol (`protocol!`): its label, typed arguments and reply
   (`wire::Wire`: integers that reject a word too wide instead of
@@ -4912,7 +4945,8 @@ The chain has four links.
      in the host TCB for this: whoever builds a guest can make it run
      anything.
    - vmmgr passes the digest to root (`TRUST_REGISTER`), which writes
-     {instance, RAM, vCPUs, dom0, digest} into a registry page that trustd
+     {instance, RAM, vCPUs, dom0, digest} into a registry (two pages, a
+     64-byte record per guest id) that trustd
      maps read-only, once per guest (a second registration is `EEXIST`): a
      running guest's record never changes, and its instance, written last,
      never reads as 0 before the guest is destroyed. Root writes a record
@@ -5191,8 +5225,8 @@ runs the secondary's ActivateCredential calls (the relay):
 - **Transport.** trustd writes a request into a relay page it shares with
   root and calls root (`root::call::relay`), which sends it over the control
   channel (`MSG_TPM_REQUEST`); the other root writes it into the sender's
-  inbox slot there and kicks trustd (badge bit 63, also guest 63's kick,
-  which is only a hint). Answers go back as `MSG_TPM_REPLY`. Channels
+  inbox slot there and kicks trustd (badge bit 63, also guests 63's and
+  127's kick, which is only a hint). Answers go back as `MSG_TPM_REPLY`. Channels
   never wait and can lose messages, so a request carries an id and is sent
   again every second (key) or five seconds (ActivateCredential) until its
   answer comes, for at most two minutes or 20 s; partition 0 answers a

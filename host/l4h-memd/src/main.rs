@@ -113,7 +113,7 @@ impl Hotplug {
 }
 
 /// The units of each plugged hotplug block, by guest and hotplug block:
-/// the head of a list of its 64 blocks through the table.  Static: 128 KiB
+/// the head of a list of its 64 blocks through the table.  Static: 256 KiB
 /// would not fit on the stack.
 static HP_HEADS: Scratch<[[u32; HP_MAX]; MAX_GUESTS]> = Scratch::new([[u32::MAX; HP_MAX]; MAX_GUESTS]);
 

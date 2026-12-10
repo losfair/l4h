@@ -22,7 +22,7 @@ pub const SLOT_BALLOON_IOPORT: u64 = crate::SLOT_FIRST_FREE;
 /// `guest_destroy`.
 pub const SLOT_GUEST_BCN: u64 = 32;
 const _: () = assert!(SLOT_BALLOON_IOPORT < SLOT_GUEST_BCN);
-pub const MAX_GUESTS: usize = 64;
+pub const MAX_GUESTS: usize = 128;
 /// Slot of guest g's hotplug CNode (L4H_SLOT_HP of the guest, without its
 /// guard), SLOT_GUEST_HCN + g, which memd makes at `guest_create` and
 /// deletes, with every copy, at `guest_destroy`.
@@ -30,14 +30,14 @@ pub const SLOT_GUEST_HCN: u64 = SLOT_GUEST_BCN + MAX_GUESTS as u64;
 /// Root's exchange area: slots [SLOT_XCHG, SLOT_XCHG + XCHG_AREA) of
 /// memd's CNode.  vmmgr's is the CNode in SLOT_XCHG_CNODE, of radix
 /// XCHG_RADIX.
-pub const SLOT_XCHG: u64 = 160;
+pub const SLOT_XCHG: u64 = 288;
 pub const XCHG_RADIX: usize = 6;
 pub const XCHG_AREA: usize = 1 << XCHG_RADIX;
 /// Blocks an `alloc` or `free` passes, at most (`free` takes two message
 /// registers for each).
 pub const XCHG_SLOTS: usize = 32;
 /// The blocks' slots start here (`block_slots`).
-pub const SLOT_DYN_BASE: u64 = 256;
+pub const SLOT_DYN_BASE: u64 = 384;
 const _: () = assert!(SLOT_GUEST_HCN as usize + MAX_GUESTS <= SLOT_XCHG as usize);
 const _: () = assert!(SLOT_XCHG as usize + XCHG_AREA <= SLOT_DYN_BASE as usize);
 

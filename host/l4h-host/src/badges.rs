@@ -194,10 +194,10 @@ crate::badge_space! {
 crate::badge_space! {
     /// trustd's kick notification (trust::SLOT_KICK).
     pub mod trustd_kick {
-        /// Guest g kicked its attestation device: bit g.  The relay shares
-        /// guest 63's bit (trust::RELAY_BADGE): kicks are only hints, so
-        /// trustd looks at both.
-        signals GUEST: 0..crate::trust::MAX_RECORDS as u32;
+        /// Guest g kicked its attestation device: bit trust::kick_bit(g),
+        /// g modulo 64.  The relay shares the last bit (trust::RELAY_BADGE):
+        /// kicks are only hints, so trustd looks at every guest of a bit.
+        signals GUEST: 0..crate::trust::KICK_BITS as u32;
     }
 }
 

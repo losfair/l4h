@@ -229,11 +229,12 @@ fn execute(h: &mut Vmmgr, caller: usize, req: &abi::CtlReq, resp: &mut abi::CtlR
                 resp.vals[0] = h.create_guest(&cfg)? as u64;
                 return Ok(());
             }
-            // a[2]: optional VSpace pool size (0 = default 64, else 64..=512
-            // and at least vcpus).  a[3] is unused (guests' objects come from
-            // their own RAM).
+            // a[2]: optional VSpace pool size (0 = default: max(64, vcpus),
+            // less when ASIDs run short, Vmmgr::default_vspaces; else
+            // 64..=512 and at least vcpus).  a[3] is unused (guests'
+            // objects come from their own RAM).
             let vspaces = if a[2] == 0 {
-                crate::guest::DEFAULT_VSPACES.max(vcpus)
+                h.default_vspaces(vcpus)
             } else {
                 usize::try_from(a[2])
                     .ok()
