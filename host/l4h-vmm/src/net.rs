@@ -66,15 +66,16 @@ pub struct Net {
     /// Queues whose batch ended before they were found empty.
     pub more: u64,
     link: net::LinkState,
+    no_rx_gso: bool,
 }
 
 impl Net {
-    pub fn new(chan_va: usize, kick: sel4::cap::Notification, mac: [u8; 6], rx_queue: u32) -> Self {
+    pub fn new(chan_va: usize, kick: sel4::cap::Notification, mac: [u8; 6], rx_queue: u32, no_rx_gso: bool) -> Self {
         let chan = chan_va as *mut Port;
         let link = net::LinkState(unsafe { addr_of!((*chan).link_state).read_volatile() });
         // Fresh port memory: both rings start empty.
         Net { chan, tx: Producer::new(net::RING_SIZE), rx: Consumer::new(net::RING_SIZE), kick, mac,
-            rx_queue: rx_queue.min(QUEUE_SIZE), tx_blocked: false, more: 0, link }
+            rx_queue: rx_queue.min(QUEUE_SIZE), tx_blocked: false, more: 0, link, no_rx_gso }
     }
 
     fn link_config(&self, config: &mut [u8]) {
@@ -218,6 +219,7 @@ impl Backend for Net {
     }
 
     fn features(&self) -> u64 {
+        let guest_tso = if self.no_rx_gso { 0 } else { VIRTIO_NET_F_GUEST_TSO4 | VIRTIO_NET_F_GUEST_TSO6 };
         VIRTIO_NET_F_MAC
             | VIRTIO_NET_F_SPEED_DUPLEX
             | VIRTIO_NET_F_STATUS
@@ -226,8 +228,7 @@ impl Backend for Net {
             | VIRTIO_NET_F_GUEST_CSUM
             | VIRTIO_NET_F_HOST_TSO4
             | VIRTIO_NET_F_HOST_TSO6
-            | VIRTIO_NET_F_GUEST_TSO4
-            | VIRTIO_NET_F_GUEST_TSO6
+            | guest_tso
     }
 
     fn num_queues(&self) -> usize {

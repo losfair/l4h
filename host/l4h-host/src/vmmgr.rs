@@ -233,6 +233,7 @@ pub struct Dom0Disk {
 pub struct Dom0Nic {
     pub switch: u64,
     pub mac: u64,
+    pub no_rx_gso: u64,
 }
 
 pub const DOM0_MAX_DISKS: usize = crate::MAX_GUEST_DEVICES;

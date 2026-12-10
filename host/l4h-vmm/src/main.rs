@@ -219,6 +219,7 @@ fn main(info: &'static Info) -> ! {
                     cap::<cap_type::Notification>(d.chan_kick_slot),
                     d.mac[..6].try_into().unwrap(),
                     rx_queue,
+                    d.net_no_rx_gso != 0,
                 ),
             )),
             host::VDEV_GPU => Dev::Gpu(Device::new(

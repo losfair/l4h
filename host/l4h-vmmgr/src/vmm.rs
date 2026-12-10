@@ -76,6 +76,7 @@ pub enum Backend {
         /// Notification of netd (badged for this port).
         kick: cap::Notification,
         mac: [u8; 6],
+        no_rx_gso: bool,
         /// CNode (radix PORT_RADIX) for the VMM's mapping capabilities of
         /// the port.
         keep: cap::CNode,
@@ -171,8 +172,9 @@ fn create(
                 dev.chan_size = (chan.len() * PAGE) as u64;
                 dev.chan_kick_slot = l4h_host::wiring::VMM_BLKD_KICK.slot(d);
             }
-            Backend::Net { mac, .. } => {
+            Backend::Net { mac, no_rx_gso, .. } => {
                 dev.kind = host::VDEV_NET;
+                dev.net_no_rx_gso = *no_rx_gso as u32;
                 dev.chan_va = host::vmm_chan_va(d) as u64;
                 dev.chan_size = (host::net::PORT_PAGES * PAGE) as u64;
                 dev.chan_kick_slot = l4h_host::wiring::VMM_NETD_KICK.slot(d);

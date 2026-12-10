@@ -118,6 +118,8 @@ pub struct Config {
     pub dom0_disk0_windows: Option<&'static str>,
     /// vNICs of dom0 on switch 0, which has the first NIC as its uplink.
     pub dom0_nics: usize,
+    /// Receive GSO on dom0's vNIC that uses the primary uplink MAC.
+    pub dom0_uplink_rx_gso: bool,
     /// Internal switches, after switch 0 and the second uplink's (1..=n, or
     /// 2..=n+1), created at first boot, each with one more vNIC of dom0 (a
     /// normal port, for routing between it and isolated guests).
@@ -187,6 +189,7 @@ impl Config {
             dom0_disk0_mb: parse_usize(option_env!("L4H_DOM0_DISK0_MB"), 0),
             dom0_disk0_windows: option_env!("L4H_DOM0_DISK0_WINDOWS"),
             dom0_nics: parse_usize(option_env!("L4H_DOM0_NICS"), 1),
+            dom0_uplink_rx_gso: true,
             dom0_internal_switches: parse_usize(option_env!("L4H_DOM0_INTERNAL_SWITCHES"), 0),
             dom0_cmdline: option_env!("L4H_DOM0_CMDLINE").unwrap_or("console=hvc0"),
             uplink_nic: parse_bdf(option_env!("L4H_UPLINK_NIC")),
@@ -251,6 +254,7 @@ impl Config {
                 true
             }
             "dom0_nics" => num(&mut self.dom0_nics),
+            "dom0_uplink_rx_gso" => flag(&mut self.dom0_uplink_rx_gso),
             "dom0_internal_switches" => num(&mut self.dom0_internal_switches),
             "dom0_cmdline" => {
                 self.dom0_cmdline = value;
