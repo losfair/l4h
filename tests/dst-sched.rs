@@ -20,7 +20,7 @@ mod budget;
 
 use topology::{MAX_CPUS, Topology};
 
-const MAX_GUESTS: usize = 64;
+const MAX_GUESTS: usize = 128;
 const MAX_VCPUS: usize = 64;
 const TIMESLICE_US: u64 = 5_000;
 const BALANCE_US: u64 = 100_000;
@@ -548,16 +548,16 @@ impl Sim {
     }
 
     fn protect_vmms(&mut self) {
-        let mut occupied = [0u64; MAX_CPUS];
+        let mut occupied = [0u128; MAX_CPUS];
         for g in self.guests.iter().flatten().filter(|g| g.active) {
             for v in &g.vcpus {
-                occupied[v.core] |= 1u64 << g.id;
+                occupied[v.core] |= 1u128 << g.id;
             }
         }
         let mut backgrounds = [0usize; MAX_CPUS];
         for g in self.guests.iter_mut().flatten().filter(|g| g.active && g.has_vmm) {
             let core = g.vmm_limits.unwrap().0;
-            g.vmm_limited = !g.vmm_boosted && (occupied[core] & !(1u64 << g.id)) != 0;
+            g.vmm_limited = !g.vmm_boosted && (occupied[core] & !(1u128 << g.id)) != 0;
             if g.vmm_limited {
                 backgrounds[core] += 1;
             }
@@ -1264,11 +1264,11 @@ impl Sim {
 
         // Production BoostGuard
         let hvm = self.hvm_cpus();
-        let mut occupied = [0u64; MAX_CPUS];
+        let mut occupied = [0u128; MAX_CPUS];
         let mut guarded_vmms = [0usize; MAX_CPUS];
         for g in self.guests.iter().flatten().filter(|g| g.active) {
             for v in &g.vcpus {
-                occupied[v.core] |= 1u64 << g.id;
+                occupied[v.core] |= 1u128 << g.id;
             }
             if g.has_vmm && !g.vmm_boosted {
                 guarded_vmms[g.vmm_limits.unwrap().0] += 1;
@@ -1276,7 +1276,7 @@ impl Sim {
         }
         for g in self.guests.iter_mut().flatten().filter(|g| g.active && g.has_vmm) {
             let core = g.vmm_limits.unwrap().0;
-            let contended = (occupied[core] & !(1u64 << g.id)) != 0
+            let contended = (occupied[core] & !(1u128 << g.id)) != 0
                 || core == 0
                 || core_vmm[core].saturating_sub(vmm_used[g.id]) >= TIMESLICE_US
                 || guarded_vmms[core] > usize::from(!g.vmm_boosted);
