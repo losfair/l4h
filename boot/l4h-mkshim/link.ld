@@ -1,9 +1,9 @@
 /* l4h-mkshim runs where the boot loader puts it: above every kernel slot
- * (1 MiB + 8 * 32 MiB, l4h_partition::SLOT_*), identity mapped. */
+ * (16 MiB + 8 * 64 MiB, l4h_partition::SLOT_*), identity mapped. */
 ENTRY(_start)
 SECTIONS
 {
-    . = 0x11000000;
+    . = 0x21000000;
     __shim_start = .;
     .multiboot : { KEEP(*(.multiboot)) }
     .text : { *(.text.entry) *(.text .text.*) }

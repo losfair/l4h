@@ -384,7 +384,7 @@ extern "C" fn shim_main(magic: u32, info: u64) -> ! {
         let mut name: Str<16> = Str::new();
         let _ = write!(name, "kernel-s{}", k);
         let kernel_mod = bi.module(name.as_str()).unwrap_or_else(|| fail(format_args!("no {} module", name.as_str())));
-        entries[k] = load_kernel(kernel_mod, plans[k].slot);
+        entries[k] = load_kernel(kernel_mod, plans[k].slot, root_memsz);
         let desc_bytes = unsafe {
             core::slice::from_raw_parts((&raw const DESCS[k]) as *const u8, core::mem::size_of::<Descriptor>())
         };
@@ -621,13 +621,20 @@ fn segments(elf: &[u8]) -> impl Iterator<Item = Segment> + '_ {
 }
 
 /// Load a kernel's segments at their physical addresses, within its slot;
-/// returns its (physical) entry point.
-fn load_kernel(m: &Module, slot: Range) -> u64 {
+/// returns its (physical) entry point.  seL4 moves root's image (`root_memsz`
+/// bytes) to the page after the kernel, so both must fit the slot: past it
+/// is the next partition's kernel.
+fn load_kernel(m: &Module, slot: Range, root_memsz: u64) -> u64 {
     let elf = m.bytes();
     let (lo, size) = elf_span(elf);
     if lo < slot.start || lo + size > slot.end {
         fail(format_args!("{} at {:#x}-{:#x} is not built for slot {:#x}-{:#x}",
             m.name.as_str(), lo, lo + size, slot.start, slot.end));
+    }
+    let root_end = align_up(lo + size, 4096) + align_up(root_memsz, 4096);
+    if root_end > slot.end {
+        fail(format_args!("{} and l4h-root ({} KiB) end at {:#x}, past slot {:#x}-{:#x}",
+            m.name.as_str(), root_memsz >> 10, root_end, slot.start, slot.end));
     }
     for s in segments(elf) {
         let dst = unsafe { phys_mut(s.paddr, s.memsz as usize) };

@@ -6115,7 +6115,7 @@ tables, devices and the shared pages another partition writes.
 
 **Boot shim.** `boot/l4h-mkshim` (built with `tools/build-mkshim.sh`) is a
 freestanding multiboot1/multiboot2 image that GRUB (or QEMU's `-kernel`)
-loads at 272 MiB with these modules, each named by its last word:
+loads at 528 MiB with these modules, each named by its last word:
 `kernel-s0` … `kernel-s7`, `l4h-root`, `l4h-mk.conf`, and `guest-kernel`,
 `guest-sdk`, `dom0-initrd`, `l4h-config` for every partition, where
 `pN:ROLE` replaces ROLE for partition N. It runs once on the boot CPU:
@@ -6260,8 +6260,9 @@ variant's kernels and does not know which it has: `mk-check --xapic` and
 the installer refuse such a CPU in any partition for those variants.
 
 **Memory.** seL4 x86_64 is linked at a physical address: kernel *k* is
-built for slot *k* at 16 MiB + *k* × 32 MiB (`L4H_KERNEL_SLOT`), where root's
-image follows it. Each partition's RAM is its slot, a low chunk below 4 GiB
+built for slot *k* at 16 MiB + *k* × 64 MiB (`L4H_KERNEL_SLOT`), where root's
+image follows it; the shim refuses to boot a kernel and root image that
+overrun their slot (they would run into the next partition's kernel). Each partition's RAM is its slot, a low chunk below 4 GiB
 for its modules (seL4 loads root above them and copies them again), and
 its share of the rest, carved from its CPUs' NUMA nodes where it can. Its
 multiboot2 memory map lists only its own RAM as available; everyone else's

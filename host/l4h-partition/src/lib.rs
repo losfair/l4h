@@ -32,11 +32,13 @@ pub const MAX_CHANNELS: usize = 2 * (MAX_PARTITIONS - 1);
 
 /// Each kernel's slot: kernel K is linked at `SLOT_BASE + K * SLOT_STRIDE`
 /// (tools/build-kernel.sh, L4H_KERNEL_SLOT) and its root task image follows
-/// it there.
+/// it there, so a slot holds the kernel and root's whole image (a debug
+/// root at 128 guests is 28 MiB, a debug kernel 9 MiB); the shim refuses
+/// a kernel and root that do not fit (load_kernel).
 /// Above 16 MiB: firmware keeps ranges below it (OVMF has ACPI NVS at 8 MiB),
-/// and the slots end where the shim is loaded (272 MiB).
+/// and the slots end where the shim is loaded (528 MiB, its link.ld).
 pub const SLOT_BASE: u64 = 16 << 20;
-pub const SLOT_STRIDE: u64 = 32 << 20;
+pub const SLOT_STRIDE: u64 = 64 << 20;
 
 /// The page below 1 MiB where partition K's kernel starts its APs (and the
 /// shim its first CPU): seL4's usual 0x1000 for partition 0.
