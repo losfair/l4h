@@ -331,6 +331,9 @@ pub struct VmmgrConfig {
     /// CPUs root runs its device drivers on and routes their MSIs to
     /// (bit n: CPU n; DESIGN.md §7.8), for guest placement to avoid.
     pub service_cpus: u128,
+    /// CPUs where root runs other components of its own (trustd, and the
+    /// nicds on a host without service CPUs): no guest leases their cores.
+    pub host_cpus: u128,
 }
 const _: () = assert!(crate::CONFIG_OFFSET + core::mem::size_of::<VmmgrConfig>() <= crate::INFO_SIZE);
 

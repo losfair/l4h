@@ -780,6 +780,17 @@ fn snapshot(pci: &pci::Pci, d: &pci::Device, page: *mut u8) {
 
 /// Start a new nicd for NIC `i`, bound already: its memory, its
 /// capabilities, then Start.
+/// The CPUs the NICs' drivers run on, or will (`spread`), on a host
+/// without service CPUs (those are the service CPUs' otherwise), for vmmgr
+/// to lease no core of (VmmgrConfig::host_cpus).
+pub fn host_cpus(h: &Host) -> u128 {
+    nics().iter().enumerate().fold(0u128, |m, (i, n)| match n.place {
+        Some((core, _)) => m | 1 << core,
+        None if h.info.service.count() == 0 => m | 1 << spread(h, i),
+        None => m,
+    })
+}
+
 /// NIC `i`'s driver CPU without service CPUs: spread across the cores,
 /// netd's (0) last.
 fn spread(h: &Host, i: usize) -> usize {

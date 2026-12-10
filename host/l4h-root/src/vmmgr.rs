@@ -233,6 +233,8 @@ pub fn spawn(h: &mut Host, modules: &Modules, plan: &Dom0Plan) -> Vmmgr {
         let (cpus, physical, order) = h.info.topology.raw();
         (cfg.topo_cpus, cfg.topo_physical, cfg.topo_order) = (cpus as u64, physical, order);
         cfg.service_cpus = h.info.service.mask();
+        cfg.host_cpus = crate::nicd::host_cpus(h)
+            | if h.trustd.is_some() { 1u128 << (h.info.cores - 1) } else { 0 };
         cfg.watchdog_secs = h.cfg.watchdog_secs as u64;
         cfg.trust = h.trustd.is_some() as u64;
         cfg.vtx = h.info.vtx as u64;

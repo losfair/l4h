@@ -323,10 +323,12 @@ impl Vmmgr {
             return Err(e);
         }
         let id = (0..MAX_GUESTS).find(|&i| self.guest(i).is_none()).ok_or(ctl::ENOSPC)?;
-        self.alloc.slots.track(id);
+        // Placed before slot tracking starts: a refused lease returns here
+        // with nothing to give back.
         let smt = sched::Smt::effective(self.info.smt, cfg.smt);
         let cores = sched::place(self, cfg.vcpus, self.info.stagger(), smt).ok_or(ctl::ENOSPC)
             .inspect_err(|_| info!("l4h-vmmgr: cannot create guest '{}': too few free whole cores for {:?}", cfg.name, smt))?;
+        self.alloc.slots.track(id);
         let g = self.asids.transaction(|asids| {
             match guest::create(id, cfg, &mut self.alloc, asids, &self.info, kernel, &cores) {
                 Ok(mut g) => {
@@ -378,10 +380,12 @@ impl Vmmgr {
             return Err(e);
         }
         let id = (0..MAX_GUESTS).find(|&i| self.guest(i).is_none()).ok_or(ctl::ENOSPC)?;
-        self.alloc.slots.track(id);
+        // Placed before slot tracking starts: a refused lease returns here
+        // with nothing to give back.
         let smt = sched::Smt::effective(self.info.smt, cfg.smt);
         let cores = sched::place(self, cfg.vcpus, self.info.stagger(), smt).ok_or(ctl::ENOSPC)
             .inspect_err(|_| info!("l4h-vmmgr: cannot create guest '{}': too few free whole cores for {:?}", cfg.name, smt))?;
+        self.alloc.slots.track(id);
         let g = self.asids.transaction(|asids| {
             hvm::create(id, cfg, &mut self.alloc, asids, &self.info, &cores)
         });
@@ -761,7 +765,7 @@ fn main(info: &'static Info) -> ! {
         usable: 0,
         reserved: 0,
     };
-    let info = sched::host_policy(info, cfg.smt_policy);
+    let info = sched::host_policy(info, cfg.smt_policy, cfg.host_cpus);
     if info.service_cpus != 0 {
         l4h_rt::log!("l4h-vmmgr: service CPUs {:#x}", info.service_cpus);
     }

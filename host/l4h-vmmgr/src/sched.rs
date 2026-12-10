@@ -44,8 +44,10 @@ pub fn smt_abi(s: Smt) -> u64 {
 /// root checked it) and what follows from it: the CPUs guests may use,
 /// none of the service CPUs' cores (where root runs blkd, netd and the
 /// nicds and routes their MSIs, DESIGN.md §7.8), and the CPUs whose cores
-/// are never leased, CPU 0's too, where root, logd and vmmgr run.
-pub fn host_policy(mut info: HostInfo, raw: u64) -> HostInfo {
+/// are never leased: CPU 0's too, where root, logd and vmmgr run, and
+/// `host_cpus`, where root runs other components of its own (trustd, and
+/// nicds on a host without service CPUs; VmmgrConfig::host_cpus).
+pub fn host_policy(mut info: HostInfo, raw: u64, host_cpus: u128) -> HostInfo {
     info.smt = smt_of(raw).unwrap_or_else(|| {
         l4h_rt::log!("l4h-vmmgr: unknown SMT policy {}; sharing cores", raw);
         Smt::Shared
@@ -56,7 +58,7 @@ pub fn host_policy(mut info: HostInfo, raw: u64) -> HostInfo {
         // Never happens (root reserves at most half the cores): fail open.
         info.usable = policy::usable(&info.topology, info.smt);
     }
-    info.reserved = policy::whole_cores(&info.topology, 1) | service;
+    info.reserved = policy::whole_cores(&info.topology, 1 | host_cpus) | service;
     info
 }
 
@@ -78,9 +80,12 @@ const HOME: usize = 0;
 /// guest mode): on a large host, one or two per CPU and balancer period.
 /// Where a context likely runs (policy::batch_cpus), vmmgr instead moves
 /// its own context there, reads that CPU's contexts locally, and goes on
-/// to the next, then home; the moves interrupt each CPU once,
-/// asynchronously.  Fail-open: a CPU it cannot go to is read from afar,
-/// as is everything once it cannot get home.
+/// to the next, then home: each move interrupts its CPU once without
+/// anyone waiting for it, and one TLB-bitmap flush of vmmgr's VSpace at
+/// the end reaches the CPUs visited in one parallel round, instead of a
+/// round trip each, one after the other, under the kernel lock.
+/// Fail-open: a CPU it cannot go to is read from afar; if it cannot get
+/// home it says so, and tries again from wherever it is next period.
 fn read_consumption(h: &mut Vmmgr) {
     let contexts = h.guests.iter().flatten().flat_map(|g| {
         let vmm = g.vmm_limits.filter(|_| active(g)).map(|(core, _)| (core, g.vmm_usage));
@@ -92,7 +97,8 @@ fn read_consumption(h: &mut Vmmgr) {
     let go = |info: &HostInfo, cpu: usize| info.sched_control(cpu)
         .sched_control_configure_flags(own, info.timeslice_us, info.timeslice_us, 0, 0, 0);
     let mut done = 0u128;
-    let mut away = false;
+    // Not home since a failed return: go back first.
+    let mut away = STRANDED.load(core::sync::atomic::Ordering::Relaxed);
     for cpu in (0..h.info.cores).filter(|&c| visit & 1 << c != 0) {
         if go(&h.info, cpu).is_err() { continue; }
         away = true;
@@ -100,14 +106,19 @@ fn read_consumption(h: &mut Vmmgr) {
         done |= 1 << cpu;
     }
     if away {
-        if let Err(e) = go(&h.info, HOME) {
+        let home = go(&h.info, HOME);
+        if let Err(e) = home {
             l4h_rt::log!("l4h-vmmgr: balancer: cannot return to CPU {}: {:?}", HOME, e);
         }
+        STRANDED.store(home.is_err(), core::sync::atomic::Ordering::Relaxed);
         // Its VSpace ran on those CPUs: unmaps need not interrupt them.
         crate::vspace::flush_tlb_bitmap(crate::slot::VSPACE.cap());
     }
     read_on(h, !done);
 }
+
+/// vmmgr could not return to HOME after reading elsewhere (read_consumption).
+static STRANDED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// Read the contexts on the CPUs in `cpus` (read_consumption).
 fn read_on(h: &mut Vmmgr, cpus: u128) {
