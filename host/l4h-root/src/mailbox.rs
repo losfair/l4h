@@ -111,7 +111,7 @@ impl<P: Protocol> Mailbox<P> {
 
     /// What the driver publishes (blk::Published, net::Published).
     pub fn published<T>(&self) -> &T {
-        const { assert!(core::mem::size_of::<T>() <= PAGE) };
+        const { assert!(core::mem::size_of::<T>() <= mb::PUBLISHED_PAGES * PAGE) };
         unsafe { &*(self.published as *const T) }
     }
 }
