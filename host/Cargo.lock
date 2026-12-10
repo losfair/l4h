@@ -396,6 +396,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "l4h-nicd-igb"
+version = "0.1.0"
+dependencies = [
+ "l4h-nicdrv",
+ "l4h-rt",
+ "l4h-virtio",
+]
+
+[[package]]
 name = "l4h-nicd-ixgbe"
 version = "0.1.0"
 dependencies = [
