@@ -204,7 +204,15 @@ extern "C" fn shim_main(magic: u32, info: u64) -> ! {
             unreachable!();
         }
     }
-    assign_cpus(&conf, &cpus, bsp_index, &mut plans);
+    // Physical cores from APIC IDs, by the boot CPU's SMT width: without
+    // it the shim cannot keep siblings together, and says so to every
+    // partition (FLAG_CORES_UNVERIFIED), whose root would otherwise take
+    // the threads it has for whole cores.
+    let smt = split::smt_shift(io::cpuid);
+    if smt.is_none() && n > 1 {
+        println!("warning: CPUID gives no SMT width: partitions may share physical cores (core ownership unverified)");
+    }
+    assign_cpus(&conf, &cpus, bsp_index, smt.unwrap_or(0), &mut plans);
     // The requester IDs AMD-Vi takes functions' DMA as (IVRS aliases):
     // root's domains follow them (amdvi.rs).
     let aliases = acpi.find(b"IVRS").map(|t| acs::IvrsAliases::parse(acpi::table(t))
@@ -314,7 +322,8 @@ extern "C" fn shim_main(magic: u32, info: u64) -> ! {
         d.size = core::mem::size_of::<Descriptor>() as u32;
         d.index = k as u32;
         d.count = n as u32;
-        d.flags = if k == 0 { part::FLAG_PRIMARY } else { 0 };
+        d.flags = if k == 0 { part::FLAG_PRIMARY } else { 0 }
+            | if smt.is_none() && n > 1 { part::FLAG_CORES_UNVERIFIED } else { 0 };
         d.boot_apic = parts_info[k].boot_apic;
         d.tsc_khz = tsc_khz;
         d.apic_khz = apic_khz;
@@ -438,10 +447,11 @@ fn num(s: &str) -> Option<u64> {
     }
 }
 
-/// Split the CPUs: as configured, partition 0 always with the boot CPU,
-/// the rest evenly in APIC ID order (which keeps SMT siblings together),
-/// none with more than its kernel starts (split::MAX_CPUS).
-fn assign_cpus(conf: &Conf, cpus: &[acpi::Cpu], bsp: usize, plans: &mut [Plan]) {
+/// Split the CPUs in whole physical cores (an APIC ID shifted right by
+/// `smt`, split::core_of): as configured, partition 0 always with the boot
+/// CPU, the rest evenly in APIC ID order, none with more than its kernel
+/// starts (split::MAX_CPUS).
+fn assign_cpus(conf: &Conf, cpus: &[acpi::Cpu], bsp: usize, smt: u32, plans: &mut [Plan]) {
     let n = plans.len();
     let want = |k: usize, i: usize| -> bool {
         match conf.parts[k].cpus {
@@ -470,16 +480,38 @@ fn assign_cpus(conf: &Conf, cpus: &[acpi::Cpu], bsp: usize, plans: &mut [Plan]) 
             _ => split::Ask::Listed(listed),
         };
     }
-    // Counts and defaults from what is left, in APIC ID order.
+    let mut core: Vec<u32, 1024> = Vec::new();
+    for c in cpus.iter() {
+        core.must_push(split::core_of(c.apic_id, smt));
+    }
+    if let Some((i, j)) = split::split_core(&core, &owner[..cpus.len()]) {
+        let (a, b) = ((i, cpus[i].apic_id), (j, cpus[j].apic_id));
+        if owner[j] == split::UNLISTED {
+            fail(format_args!("CPU {} (APIC ID {}) is in p{}, but its SMT sibling CPU {} (APIC ID {}) is not: list whole physical cores",
+                a.0, a.1, owner[i], b.0, b.1));
+        }
+        fail(format_args!("CPU {} (APIC ID {}) and its SMT sibling CPU {} (APIC ID {}) are in p{} and p{}: list whole physical cores",
+            a.0, a.1, b.0, b.1, owner[i], owner[j]));
+    }
+    // Counts and defaults from what is left, the boot CPU's core first,
+    // then in APIC ID order, which keeps each core's threads together.
     let mut order: Vec<usize, 1024> = Vec::new();
     for i in 0..cpus.len() {
         if owner[i] == u8::MAX {
             order.must_push(i);
         }
     }
-    order.sort_unstable_by_key(|&i| (i != bsp, cpus[i].apic_id));
+    order.sort_unstable_by_key(|&i| (core[i] != core[bsp], cpus[i].apic_id));
+    let mut threads: Vec<usize, 1024> = Vec::new();
+    for (x, &i) in order.iter().enumerate() {
+        if x > 0 && core[order[x - 1]] == core[i] {
+            *threads.last_mut().unwrap() += 1;
+        } else {
+            threads.must_push(1);
+        }
+    }
     let mut counts = [0; MAX_PARTITIONS];
-    split::counts(&asks[..n], order.len(), &mut counts).unwrap_or_else(|r| fail(format_args!("{}", r)));
+    split::counts(&asks[..n], &threads, &mut counts).unwrap_or_else(|r| fail(format_args!("{}", r)));
     for i in 0..cpus.len() {
         if owner[i] != u8::MAX {
             plans[owner[i] as usize].cpus.must_push(i);
@@ -515,8 +547,9 @@ fn assign_cpus(conf: &Conf, cpus: &[acpi::Cpu], bsp: usize, plans: &mut [Plan]) 
         // destination (an MSI's address, a VT-d or AMD-Vi remapping
         // entry as root writes them) has 8 bits.
         let first = cpus[p.cpus[0]].apic_id;
-        if first > 0xff {
-            fail(format_args!("partition {}: its first CPU has APIC ID {}, but device interrupts reach APIC IDs up to 255 only", k, first));
+        // 0xff is the xAPIC broadcast.
+        if first >= 0xff {
+            fail(format_args!("partition {}: its first CPU has APIC ID {}, but device interrupts reach APIC IDs up to 254 only", k, first));
         }
         for &c in p.cpus.iter() {
             if !p.nodes.contains(&cpus[c].node) {

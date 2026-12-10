@@ -16,6 +16,8 @@ const MAX_PARTITIONS: usize = 8;
 /// refuses a partition of more (boot/l4h-mkshim/src/split.rs) rather than
 /// leave the rest halted.
 const MAX_CPUS: usize = 64;
+/// The most NUMA nodes a `node:` list names (split::MAX_NODES).
+const MAX_NODES: usize = 32;
 
 #[derive(Clone, Default)]
 struct Part {
@@ -188,6 +190,119 @@ fn ram_bytes(root: &Path) -> u64 {
         .flatten().map_or(0, |kb| kb << 10)
 }
 
+/// Each MADT CPU's physical core, as Linux shows it: /proc/cpuinfo's
+/// `apicid` of each Linux CPU, and that CPU's package, die and core IDs in
+/// sysfs.  None if Linux does not show every CPU's (one offline, or no
+/// cpuinfo).  The shim takes the same cores from APIC IDs and the boot
+/// CPU's CPUID SMT width.
+fn cores(root: &Path, cpus: &[Cpu]) -> Option<Vec<u32>> {
+    let info = fs::read_to_string(root.join("proc/cpuinfo")).ok()?;
+    let mut keys: Vec<(u32, [u32; 3])> = Vec::new();
+    let field = |block: &str, name: &str| block.lines().find_map(|l| {
+        let (k, v) = l.split_once(':')?;
+        (k.trim() == name).then(|| v.trim().parse::<u32>().ok()).flatten()
+    });
+    for block in info.split("\n\n") {
+        let (Some(cpu), Some(apic)) = (field(block, "processor"), field(block, "apicid")) else { continue };
+        let topo = root.join(format!("sys/devices/system/cpu/cpu{cpu}/topology"));
+        let id = |name: &str| fs::read_to_string(topo.join(name)).ok().and_then(|v| v.trim().parse::<i64>().ok()).map(|v| v as u32);
+        keys.push((apic, [id("physical_package_id")?, id("die_id").unwrap_or(0), id("core_id")?]));
+    }
+    let key = |apic: u32| keys.iter().find(|k| k.0 == apic).map(|k| k.1);
+    let all: Vec<[u32; 3]> = cpus.iter().map(|c| key(c.apic)).collect::<Option<_>>()?;
+    Some(all.iter().map(|k| all.iter().position(|o| o == k).unwrap() as u32).collect())
+}
+
+// The shim's rules for splitting the CPUs (boot/l4h-mkshim/src/split.rs,
+// which documents them), and its refusals word for word.  Keep in step.
+
+/// `owner` of a CPU no list names.
+const UNLISTED: usize = usize::MAX;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Ask {
+    Default,
+    Count(usize),
+    Listed(usize),
+}
+
+/// split::split_core.
+fn split_core(cores: &[u32], owner: &[usize]) -> Option<(usize, usize)> {
+    (0..cores.len()).filter(|&i| owner[i] != UNLISTED).find_map(|i| {
+        (0..cores.len()).find(|&j| cores[j] == cores[i] && owner[j] != owner[i]).map(|j| (i, j))
+    })
+}
+
+/// split::lay.
+fn lay(asks: &[Ask], cores: &[usize], d: usize, out: &mut [usize]) -> std::result::Result<usize, String> {
+    let defaults = asks.iter().filter(|&&a| a == Ask::Default).count();
+    let (share, mut extra) = (d.checked_div(defaults).unwrap_or(0), d.checked_rem(defaults).unwrap_or(0));
+    let short = || format!("{} CPUs asked for, {} left",
+        asks.iter().map(|a| if let Ask::Count(c) = *a { c } else { 0 }).sum::<usize>(), cores.iter().sum::<usize>());
+    let mut next = 0;
+    for (k, &ask) in asks.iter().enumerate() {
+        out[k] = match ask {
+            Ask::Listed(_) => 0,
+            Ask::Count(c) => {
+                let mut got = 0;
+                while got < c {
+                    got += *cores.get(next).ok_or_else(short)?;
+                    next += 1;
+                }
+                if got != c {
+                    return Err(format!("p{k}.cpus = {c}: not a whole number of physical cores (its last has {} threads), so \
+                        another partition would run on that core's siblings", cores[next - 1]));
+                }
+                c
+            }
+            Ask::Default => {
+                let take = share + (extra > 0) as usize;
+                extra = extra.saturating_sub(1);
+                let taken = cores.get(next..next + take).ok_or_else(short)?;
+                next += take;
+                taken.iter().sum()
+            }
+        };
+    }
+    Ok(next)
+}
+
+/// split::counts.
+fn counts(asks: &[Ask], cores: &[usize], out: &mut [usize]) -> std::result::Result<(), String> {
+    let left: usize = cores.iter().sum();
+    let counted: usize = asks.iter().map(|a| if let Ask::Count(c) = *a { c } else { 0 }).sum();
+    if counted > left {
+        return Err(format!("{counted} CPUs asked for, {left} left"));
+    }
+    if let Some(part) = asks.iter().position(|&a| matches!(a, Ask::Count(0) | Ask::Listed(0))) {
+        return Err(format!("p{part}.cpus: no CPU"));
+    }
+    let shares = asks.iter().filter(|&&a| a == Ask::Default).count();
+    if shares == 0 {
+        lay(asks, cores, 0, out)?;
+    } else {
+        let Some(d) = (shares..=cores.len()).rev().find(|&d| lay(asks, cores, d, out) == Ok(cores.len())) else {
+            let used = lay(asks, cores, 0, out)?;
+            let part = asks.iter().position(|&a| a == Ask::Default).unwrap_or(0);
+            return Err(format!("partition {part} would get no CPU: {} CPUs ({} physical cores) are left for {shares} \
+                partition(s) without pN.cpus", left - counted, cores.len() - used));
+        };
+        lay(asks, cores, d, out)?;
+    }
+    for (k, &ask) in asks.iter().enumerate() {
+        let cpus = if let Ask::Listed(c) = ask { c } else { out[k] };
+        if cpus > MAX_CPUS {
+            return Err(if ask == Ask::Default {
+                format!("partition {k} would get {cpus} CPUs as its even share, but its kernel starts at most {MAX_CPUS} \
+                    (KernelMaxNumNodes): use more partitions or set p{k}.cpus")
+            } else {
+                format!("p{k}.cpus: {cpus} CPUs, but its kernel starts at most {MAX_CPUS} (KernelMaxNumNodes)")
+            });
+        }
+    }
+    Ok(())
+}
+
 pub fn run(args: &[String]) -> Result<i32> {
     let path = args.first().map_or("/boot/efi/l4h/l4h-mk.conf", |s| s.as_str());
     check(Path::new("/"), path)
@@ -204,14 +319,16 @@ fn check(root: &Path, path: &str) -> Result<i32> {
     let funcs = funcs(root)?;
     // Without MCFG the shim and roots use shared PCI configuration ports;
     // Linux exposes the functions through sysfs either way.
-    // CPUs: explicit ones first, then counts and even shares in APIC ID
-    // order, the boot CPU (the MADT's first) first.
-    let mut owner: Vec<Option<usize>> = vec![None; cpus.len()];
-    let mut counts = vec![None; n];
+    // CPUs: explicit ones first, then counts and even shares in whole
+    // physical cores, the boot CPU's (the MADT's first) first, then in
+    // APIC ID order.
+    let mut owner: Vec<usize> = vec![UNLISTED; cpus.len()];
+    let mut asks = vec![Ask::Default; n];
     for (k, p) in parts.iter().enumerate() {
         let Some(spec) = &p.cpus else { continue };
         let want: Box<dyn Fn(usize) -> bool + '_> = if let Some(list) = spec.strip_prefix("node:") {
-            // node:0 or node:0,2: each node once, as the shim takes them.
+            // node:0 or node:0,2: each node once, at most MAX_NODES, as
+            // the shim takes them (split::Nodes).
             let mut nodes: Vec<u32> = Vec::new();
             for v in list.split(',') {
                 let v = v.trim().parse().map_err(|_| Error(format!("p{k}.cpus: {spec}")))?;
@@ -219,6 +336,9 @@ fn check(root: &Path, path: &str) -> Result<i32> {
                     return fail(format!("p{k}.cpus: {spec}"));
                 }
                 nodes.push(v);
+            }
+            if nodes.len() > MAX_NODES {
+                return fail(format!("p{k}.cpus: {} NUMA nodes, the shim takes at most {MAX_NODES}", nodes.len()));
             }
             Box::new(move |i| nodes.contains(&cpus[i].node))
         } else if let Some(list) = spec.strip_prefix("apic:") {
@@ -229,47 +349,60 @@ fn check(root: &Path, path: &str) -> Result<i32> {
                 b.trim().parse().map_err(|_| Error(format!("p{k}.cpus: {spec}")))?);
             Box::new(move |i| (a..=b).contains(&i))
         } else {
-            counts[k] = Some(spec.parse::<usize>().map_err(|_| Error(format!("p{k}.cpus: {spec}")))?);
+            asks[k] = Ask::Count(spec.parse::<usize>().map_err(|_| Error(format!("p{k}.cpus: {spec}")))?);
             continue;
         };
+        let mut listed = 0;
         for i in 0..cpus.len() {
             if want(i) {
-                if let Some(o) = owner[i] {
-                    return fail(format!("CPU {i} (APIC ID {}) is in p{o} and p{k}", cpus[i].apic));
+                if owner[i] != UNLISTED {
+                    return fail(format!("CPU {i} (APIC ID {}) is in p{} and p{k}", cpus[i].apic, owner[i]));
                 }
-                owner[i] = Some(k);
+                owner[i] = k;
+                listed += 1;
             }
         }
+        asks[k] = Ask::Listed(listed);
     }
-    let mut left: Vec<usize> = (0..cpus.len()).filter(|&i| owner[i].is_none()).collect();
-    left.sort_by_key(|&i| (i != 0, cpus[i].apic));
-    let counted: usize = counts.iter().flatten().sum();
-    let defaults = (0..n).filter(|&k| parts[k].cpus.is_none()).count();
-    if counted > left.len() {
-        return fail(format!("{counted} CPUs asked for, {} left", left.len()));
+    let core = cores(root, cpus).unwrap_or_else(|| {
+        println!("warning: Linux does not show every CPU's physical core (an offline CPU, or no /proc/cpuinfo): \
+            SMT siblings are not checked here; the shim checks with CPUID at boot");
+        (0..cpus.len() as u32).collect()
+    });
+    if let Some((i, j)) = split_core(&core, &owner) {
+        let (a, b) = (cpus[i].apic, cpus[j].apic);
+        return fail(if owner[j] == UNLISTED {
+            format!("CPU {i} (APIC ID {a}) is in p{}, but its SMT sibling CPU {j} (APIC ID {b}) is not: list whole physical cores", owner[i])
+        } else {
+            format!("CPU {i} (APIC ID {a}) and its SMT sibling CPU {j} (APIC ID {b}) are in p{} and p{}: list whole physical cores",
+                owner[i], owner[j])
+        });
     }
-    // Even shares, the first partitions one more each until none is left
-    // over (split::counts).
-    let rest = left.len() - counted;
-    let (share, mut extra) = (rest.checked_div(defaults).unwrap_or(0), rest.checked_rem(defaults).unwrap_or(0));
+    let mut left: Vec<usize> = (0..cpus.len()).filter(|&i| owner[i] == UNLISTED).collect();
+    left.sort_by_key(|&i| (core.first().is_some_and(|&c| core[i] != c), cpus[i].apic));
+    let mut threads: Vec<usize> = Vec::new();
+    for (x, &i) in left.iter().enumerate() {
+        if x > 0 && core[left[x - 1]] == core[i] {
+            *threads.last_mut().unwrap() += 1;
+        } else {
+            threads.push(1);
+        }
+    }
+    let mut taken = vec![0; n];
+    if let Err(why) = counts(&asks, &threads, &mut taken) {
+        println!("{why}");
+        println!("mk-check: not bootable");
+        return Ok(1);
+    }
     let mut next = 0;
-    for k in 0..n {
-        let c = match (counts[k], &parts[k].cpus) {
-            (Some(c), _) => c,
-            (None, None) => {
-                let c = share + (extra > 0) as usize;
-                extra = extra.saturating_sub(1);
-                c
-            }
-            _ => 0,
-        };
+    for (k, &c) in taken.iter().enumerate() {
         for _ in 0..c {
-            owner[left[next]] = Some(k);
+            owner[left[next]] = k;
             next += 1;
         }
     }
-    let part_cpus = |k: usize| (0..cpus.len()).filter(|&i| owner[i] == Some(k)).collect::<Vec<_>>();
-    if owner.first().copied().flatten() != Some(0) {
+    let part_cpus = |k: usize| (0..cpus.len()).filter(|&i| owner[i] == k).collect::<Vec<_>>();
+    if owner.first() != Some(&0) {
         return fail("partition 0 does not have the boot CPU (the MADT's first)".into());
     }
     // PCI functions.
@@ -317,13 +450,12 @@ fn check(root: &Path, path: &str) -> Result<i32> {
     for k in 0..n {
         let c = part_cpus(k);
         let fs: Vec<&Func> = funcs.iter().filter(|f| fowner[&f.bdf] == k).collect();
-        if c.is_empty() {
-            println!("p{k}: no CPU");
-            ok = false;
-        }
-        if c.len() > MAX_CPUS {
-            let how = if parts[k].cpus.is_none() { format!("as its even share (use more partitions or set p{k}.cpus)") } else { format!("from p{k}.cpus") };
-            println!("p{k}: {} CPUs {how}, but its kernel starts at most {MAX_CPUS} (KernelMaxNumNodes)", c.len());
+        // Its first CPU takes its device interrupts, whose destination
+        // has 8 bits, 0xff the xAPIC broadcast: the boot CPU in partition
+        // 0, the lowest APIC ID in the others (as the shim picks it).
+        let first = if k == 0 { c.first().map(|&i| cpus[i].apic) } else { c.iter().map(|&i| cpus[i].apic).min() };
+        if let Some(first) = first.filter(|&a| a >= 0xff) {
+            println!("p{k}: its first CPU has APIC ID {first}, but device interrupts reach APIC IDs up to 254 only");
             ok = false;
         }
         if !fs.iter().any(|f| f.is_disk()) {
@@ -415,6 +547,18 @@ mod tests {
             }
             self.write("sys/firmware/acpi/tables/APIC", &table(b"APIC", 44, &madt));
             self.write("sys/firmware/acpi/tables/SRAT", &table(b"SRAT", 48, &srat));
+        }
+
+        /// What Linux shows of APIC IDs 0..`cpus`: `threads` per core.
+        fn smt(&self, cpus: u32, threads: u32) {
+            let mut info = String::new();
+            for apic in 0..cpus {
+                info += &format!("processor\t: {apic}\nvendor_id\t: GenuineIntel\napicid\t\t: {apic}\n\n");
+                let topo = format!("sys/devices/system/cpu/cpu{apic}/topology");
+                self.write(&format!("{topo}/physical_package_id"), b"0\n");
+                self.write(&format!("{topo}/core_id"), format!("{}\n", apic / threads).as_bytes());
+            }
+            self.write("proc/cpuinfo", info.as_bytes());
         }
 
         fn conf(&self, text: &str) {
@@ -558,5 +702,91 @@ mod tests {
             m.conf(&format!("partitions = 2\np1.cpus = {bad}\np1.pci = 00:06.0\n"));
             assert!(m.check().unwrap_err().0.contains("p1.cpus"), "{bad}");
         }
+    }
+
+    #[test]
+    fn whole_physical_cores() {
+        let m = Machine::new();
+        m.cpus(&[(8, 0)]);
+        m.smt(8, 2);
+        // Even shares and counts of whole cores, lists of whole cores.
+        for conf in ["", "p1.cpus = 2", "p1.cpus = 4", "p1.cpus = 2-3", "p1.cpus = apic:6,7", "p0.cpus = 0-3\np1.cpus = 4-7"] {
+            m.conf(&format!("partitions = 2\n{conf}\np1.pci = 00:06.0\n"));
+            assert_eq!(m.check().unwrap(), 0, "{conf}");
+        }
+        // A count within a core.
+        for conf in ["p1.cpus = 3", "p1.cpus = 1"] {
+            m.conf(&format!("partitions = 2\n{conf}\np1.pci = 00:06.0\n"));
+            assert_eq!(m.check().unwrap(), 1, "{conf}");
+        }
+        // Lists that split a core, with another list or with what is left.
+        m.conf("partitions = 2\np0.cpus = 0-2\np1.cpus = 3-7\np1.pci = 00:06.0\n");
+        let e = m.check().unwrap_err().0;
+        assert!(e.contains("CPU 2 (APIC ID 2) and its SMT sibling CPU 3 (APIC ID 3) are in p0 and p1"), "{e}");
+        m.conf("partitions = 2\np1.cpus = apic:1\np1.pci = 00:06.0\n");
+        let e = m.check().unwrap_err().0;
+        assert!(e.contains("CPU 1 (APIC ID 1) is in p1, but its SMT sibling CPU 0 (APIC ID 0) is not"), "{e}");
+        // Without SMT the same counts and lists are whole cores.
+        m.smt(8, 1);
+        m.conf("partitions = 2\np0.cpus = 0-2\np1.cpus = 3-7\np1.pci = 00:06.0\n");
+        assert_eq!(m.check().unwrap(), 0);
+    }
+
+    #[test]
+    fn split_rules_match_the_shims() {
+        // The cases of tests/mkshim-split.rs, in mk-check's copy.
+        use Ask::*;
+        let split = |asks: &[Ask], threads: &[usize]| {
+            let mut out = vec![usize::MAX; asks.len()];
+            counts(asks, threads, &mut out).map(|()| out)
+        };
+        assert_eq!(split(&[Default, Default, Default], &[1; 11]), Ok(vec![4, 4, 3]));
+        assert_eq!(split(&[Default, Count(2), Default], &[1; 9]), Ok(vec![4, 2, 3]));
+        assert_eq!(split(&[Default, Default, Default], &[2; 8]), Ok(vec![6, 6, 4]));
+        assert_eq!(split(&[Default, Count(4)], &[2; 8]), Ok(vec![12, 4]));
+        assert_eq!(split(&[Default, Count(3)], &[2, 2, 2, 1, 1, 1]), Ok(vec![6, 3]));
+        assert_eq!(split(&[Default, Count(2), Default], &[2, 2, 1, 1, 1, 1]), Ok(vec![4, 2, 2]));
+        assert!(split(&[Default, Count(3)], &[2; 8]).unwrap_err().starts_with("p1.cpus = 3: not a whole number of physical cores"));
+        assert!(split(&[Default, Default, Default], &[1; 2]).unwrap_err()
+            .starts_with("partition 0 would get no CPU: 2 CPUs (2 physical cores) are left for 3"));
+        assert!(split(&[Default, Default], &[2]).unwrap_err().starts_with("partition 0 would get no CPU"));
+        assert_eq!(split(&[Default, Count(0)], &[1; 4]).unwrap_err(), "p1.cpus: no CPU");
+        assert_eq!(split(&[Count(4), Count(5)], &[1; 8]).unwrap_err(), "9 CPUs asked for, 8 left");
+        assert!(split(&[Default], &[1; 65]).unwrap_err().starts_with("partition 0 would get 65 CPUs as its even share"));
+        assert_eq!(split(&[Default, Listed(96)], &[1; 10]).unwrap_err(),
+            "p1.cpus: 96 CPUs, but its kernel starts at most 64 (KernelMaxNumNodes)");
+    }
+
+    #[test]
+    fn rejects_an_empty_partition() {
+        let m = Machine::new();
+        m.cpus(&[(2, 0)]);
+        m.pci("00:07.0", 0x010802, 0x1b36, 0x0010);
+        m.conf("partitions = 3\np1.pci = 00:06.0\np2.pci = 00:07.0\n");
+        assert_eq!(m.check().unwrap(), 1);
+        m.cpus(&[(3, 0)]);
+        assert_eq!(m.check().unwrap(), 0);
+    }
+
+    #[test]
+    fn first_cpus_below_the_broadcast_apic_id() {
+        let m = Machine::new();
+        // p1's first CPU is APIC ID 254, then 255.
+        for (before, code) in [(254, 0), (255, 1)] {
+            m.cpus(&[(before, 0), (4, 1)]);
+            m.conf("partitions = 2\np0.cpus = 0-3\np1.cpus = node:1\np1.pci = 00:06.0\n");
+            assert_eq!(m.check().unwrap(), code, "{before}");
+        }
+    }
+
+    #[test]
+    fn node_lists_of_at_most_32_nodes() {
+        let m = Machine::new();
+        m.cpus(&(0..34).map(|n| (1, n)).collect::<Vec<_>>());
+        let list = |nodes: std::ops::Range<u32>| nodes.map(|n| n.to_string()).collect::<Vec<_>>().join(",");
+        m.conf(&format!("partitions = 2\np0.cpus = node:{}\np1.cpus = node:32,33\np1.pci = 00:06.0\n", list(0..32)));
+        assert_eq!(m.check().unwrap(), 0);
+        m.conf(&format!("partitions = 2\np0.cpus = node:{}\np1.cpus = node:33\np1.pci = 00:06.0\n", list(0..33)));
+        assert!(m.check().unwrap_err().0.contains("33 NUMA nodes"));
     }
 }
