@@ -410,9 +410,11 @@ fn an_added_port_sees_the_tx_its_kick_published() {
     assert!(net::kick_port(&w), "cleared: the client's next kick signals");
 }
 
-/// netd publishes what root reports before it waits, after it served
-/// root's commands and as soon as an uplink changed; a netd that never
-/// waits publishes every 10 ms, not on each of its passes.
+/// netd publishes what root reports before it waits (idle: no
+/// notification pending after the pass, nothing deferred), after it served
+/// root's commands and as soon as an uplink changed; a netd whose clients
+/// keep kicking (every pass finds a notification) publishes every 10 ms,
+/// not on each of its passes.
 #[test]
 fn netd_publishes_at_its_moments_not_every_pass() {
     use publish::{Pass, due};
@@ -421,7 +423,7 @@ fn netd_publishes_at_its_moments_not_every_pass() {
     assert!(!due(busy, 0, hz));
     assert!(!due(busy, hz / 100 - 1, hz), "within 10 ms of the last");
     assert!(due(busy, hz / 100, hz), "10 ms after the last");
-    assert!(due(Pass { waiting: true, ..busy }, 0, hz), "before netd waits");
+    assert!(due(Pass { idle: true, ..busy }, 0, hz), "before netd waits");
     assert!(due(Pass { commands: true, ..busy }, 0, hz), "after root's commands");
     assert!(due(Pass { uplinks: true, ..busy }, 0, hz), "an uplink's change at once");
     // A loop that never waits, a pass every microsecond for a second:

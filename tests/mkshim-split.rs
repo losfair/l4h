@@ -264,6 +264,15 @@ fn apic_ids_the_kernels_start_and_msis_reach() {
     assert_eq!(apics(&asks, &cpus, 0, Boot::Known(0), false).unwrap()[1], [250, 251, 252, 253, 300, 301]);
     // An xAPIC kernel would not start 300.
     assert_eq!(apics(&asks, &cpus, 0, Boot::Known(0), true), Err(Refusal::Xapic { part: 1, cpu: 6, apic: 300 }));
+    // The shim decides by its kernels' L4H_LAPIC_MODE as mk-check does by
+    // --xapic: the same split, the same refusal, the boot CPU known or
+    // assumed (mk-check without a known one).
+    for (mode, xapic) in [(None, false), (Some("X2APIC"), false), (Some("XAPIC"), true)] {
+        assert_eq!(split::xapic_mode(mode), xapic);
+        let shim = apics(&asks, &cpus, 0, Boot::Known(0), split::xapic_mode(mode));
+        assert_eq!(shim, apics(&asks, &cpus, 0, Boot::Assumed(0), xapic), "{mode:?}");
+        assert_eq!(shim.is_err(), xapic, "{mode:?}");
+    }
     // A first CPU past MAX_MSI_APIC, in any partition, the boot CPU's too.
     let cpus = madt(&[(0, 0), (1, 0), (255, 1), (256, 1)]);
     assert_eq!(apics(&asks, &cpus, 0, Boot::Known(0), false), Err(Refusal::MsiApic { part: 1, apic: 255 }));

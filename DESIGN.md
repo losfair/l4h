@@ -3032,10 +3032,12 @@ firewalling belong in a VM.
   fairness of passes.
 - **Publishing.** netd's counters (a word per port, uplink and rule,
   over a thousand) are only reported by root, so netd does not write
-  `net::Published` on every pass of its loop: it publishes before it
-  waits for its notification, after it served root's commands (before it
-  signals root), and otherwise once 10 ms of `host::ticks` have passed
-  since it last did (`publish.rs`). An uplink's state, generation or
+  `net::Published` on every pass of its loop: it polls its notification
+  first and publishes only before it waits (nothing signalled and nothing
+  deferred), after it served root's commands (before it signals root),
+  and otherwise once 10 ms of `host::ticks` have passed since it last did
+  (`publish.rs`); a client that keeps sending has kicked again by the end
+  of each pass, so its traffic publishes on the clock. An uplink's state, generation or
   link, which root acts on, is published on the pass that changed it. A
   netd kept busy thus publishes 100 times a second; an idle one has
   published all it counted.

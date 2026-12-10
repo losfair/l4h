@@ -34,6 +34,7 @@ mod barsize;
 mod boot;
 mod conf;
 mod cpu;
+mod elf;
 mod entry;
 mod io;
 mod kvm_clock;
@@ -52,7 +53,7 @@ use l4h_partition::{self as part, Descriptor, MAX_PARTITIONS};
 
 use crate::boot::{BootInfo, E820_RAM, E820_RESERVED, Module};
 use crate::conf::Conf;
-use crate::io::{Str, Vec, align_up, phys, phys_mut, rd16, rd32, rd64};
+use crate::io::{Str, Vec, align_up, phys, phys_mut, rd32, rd64};
 use crate::mem::{Range, Ranges};
 
 const MIB: u64 = 1 << 20;
@@ -235,9 +236,14 @@ extern "C" fn shim_main(magic: u32, info: u64) -> ! {
     // Modules for each partition: their sizes size the low chunks, and
     // place_memory may move a module out of a kernel slot, so the bytes
     // are taken again after it.
+    // What seL4 moves root's image into (elf::root_size), in the low
+    // chunk and then after the kernel in its slot.
     let root_memsz = {
         let root = bi.module("l4h-root").unwrap_or_else(|| fail(format_args!("no l4h-root module")));
-        elf_span(root.bytes()).1
+        if !elf::valid(root.bytes()) {
+            fail(format_args!("l4h-root is not an ELF file"));
+        }
+        elf::root_size(root.bytes()).unwrap_or_else(|| fail(format_args!("l4h-root has no image seL4 loads")))
     };
     collect_modules(&bi, &mut plans);
     let out = place_memory(&mut bi, &conf, &acpi, &mut plans, root_memsz);
@@ -454,17 +460,18 @@ fn num(s: &str) -> Option<u64> {
 }
 
 /// Split the CPUs as split::split does (mk-check makes the same split
-/// from Linux), with the CPU this runs on as the boot CPU.  The shim boots
-/// the kernels of every seL4 variant and does not know whether they run
-/// their local APICs in xAPIC mode: the installer and `mk-check --xapic`
-/// check that the xAPIC variants start every CPU.
+/// from Linux), with the CPU this runs on as the boot CPU.  The shim is
+/// built with its slot kernels (tools/build-mkshim.sh), and knows from
+/// their L4H_LAPIC_MODE whether they run their local APICs in xAPIC mode:
+/// then it refuses a CPU they cannot start, as `mk-check --xapic` does.
 fn assign_cpus(conf: &Conf, cpus: &[acpi::Cpu], bsp: usize, smt: u32, plans: &mut [Plan]) {
     let mut table: Vec<split::Cpu, { split::MAX_MADT }> = Vec::new();
     for c in cpus {
         table.must_push(split::Cpu { apic: c.apic_id, node: c.node });
     }
     let parts: [split::Cpus; MAX_PARTITIONS] = core::array::from_fn(|k| conf.parts[k].cpus);
-    let s = split::split(&parts[..plans.len()], &table, smt, split::Boot::Known(bsp), false)
+    let xapic = split::xapic_mode(option_env!("L4H_MKSHIM_LAPIC_MODE"));
+    let s = split::split(&parts[..plans.len()], &table, smt, split::Boot::Known(bsp), xapic)
         .unwrap_or_else(|r| fail(format_args!("{}", r)));
     for (k, p) in plans.iter_mut().enumerate() {
         for c in s.cpus(k) {
@@ -582,61 +589,25 @@ fn assign_funcs(conf: &Conf, pci: &pci::Pci, funcs: &[pci::Func], aliases: Optio
     }
 }
 
-/// The physical span of an ELF's loadable segments: (lowest address,
-/// size in memory).
-fn elf_span(elf: &[u8]) -> (u64, u64) {
-    if elf.len() < 64 || &elf[..4] != b"\x7fELF" {
-        fail(format_args!("not an ELF file"));
-    }
-    let (lo, hi) = segments(elf).fold((u64::MAX, 0), |(lo, hi), s| (lo.min(s.paddr), hi.max(s.paddr + s.memsz)));
-    (lo, hi.saturating_sub(lo))
-}
-
-#[derive(Clone, Copy)]
-struct Segment {
-    paddr: u64,
-    offset: u64,
-    filesz: u64,
-    memsz: u64,
-}
-
-fn segments(elf: &[u8]) -> impl Iterator<Item = Segment> + '_ {
-    let is64 = elf[4] == 2;
-    let (phoff, phentsize, phnum) = if is64 {
-        (rd64(elf, 32), rd16(elf, 54) as u64, rd16(elf, 56) as u64)
-    } else {
-        (rd32(elf, 28) as u64, rd16(elf, 42) as u64, rd16(elf, 44) as u64)
-    };
-    (0..phnum).filter_map(move |i| {
-        let h = &elf[(phoff + i * phentsize) as usize..];
-        if rd32(h, 0) != 1 {
-            return None;
-        }
-        Some(if is64 {
-            Segment { offset: rd64(h, 8), paddr: rd64(h, 24), filesz: rd64(h, 32), memsz: rd64(h, 40) }
-        } else {
-            Segment { offset: rd32(h, 4) as u64, paddr: rd32(h, 12) as u64, filesz: rd32(h, 16) as u64, memsz: rd32(h, 20) as u64 }
-        })
-    })
-}
-
 /// Load a kernel's segments at their physical addresses, within its slot;
 /// returns its (physical) entry point.  seL4 moves root's image (`root_memsz`
 /// bytes) to the page after the kernel, so both must fit the slot: past it
 /// is the next partition's kernel.
 fn load_kernel(m: &Module, slot: Range, root_memsz: u64) -> u64 {
     let elf = m.bytes();
-    let (lo, size) = elf_span(elf);
-    if lo < slot.start || lo + size > slot.end {
-        fail(format_args!("{} at {:#x}-{:#x} is not built for slot {:#x}-{:#x}",
-            m.name.as_str(), lo, lo + size, slot.start, slot.end));
+    if !elf::valid(elf) {
+        fail(format_args!("{} is not an ELF file", m.name.as_str()));
     }
-    let root_end = align_up(lo + size, 4096) + align_up(root_memsz, 4096);
-    if root_end > slot.end {
-        fail(format_args!("{} and l4h-root ({} KiB) end at {:#x}, past slot {:#x}-{:#x}",
-            m.name.as_str(), root_memsz >> 10, root_end, slot.start, slot.end));
+    let (lo, size) = elf::phys_span(elf);
+    if lo < slot.start || lo > slot.end || size > slot.end - lo {
+        fail(format_args!("{} at {:#x} ({} KiB) is not built for slot {:#x}-{:#x}",
+            m.name.as_str(), lo, size >> 10, slot.start, slot.end));
     }
-    for s in segments(elf) {
+    if elf::root_end_in_slot(lo, size, root_memsz, slot.end).is_none() {
+        fail(format_args!("{} ({} KiB at {:#x}) and l4h-root ({} KiB) run past slot {:#x}-{:#x}",
+            m.name.as_str(), size >> 10, lo, root_memsz >> 10, slot.start, slot.end));
+    }
+    for s in elf::segments(elf) {
         let dst = unsafe { phys_mut(s.paddr, s.memsz as usize) };
         dst[..s.filesz as usize].copy_from_slice(&elf[s.offset as usize..(s.offset + s.filesz) as usize]);
         dst[s.filesz as usize..].fill(0);
@@ -659,6 +630,12 @@ fn place_memory(bi: &mut BootInfo, conf: &Conf, acpi: &acpi::Acpi, plans: &mut [
         println!("{} MiB of RAM above 512 GiB stays unused", above >> 20);
     }
     let shim = Range::new(unsafe { &raw const __shim_start } as u64, unsafe { &raw const __shim_end } as u64);
+    // link.ld puts the shim above every slot: a slot it overlapped would
+    // be overwritten by the kernel loaded there.
+    let slots_end = part::SLOT_BASE + MAX_PARTITIONS as u64 * part::SLOT_STRIDE;
+    if shim.start < slots_end {
+        fail(format_args!("the shim at {:#x} is below the kernel slots' end {:#x} (link.ld)", shim.start, slots_end));
+    }
     free.remove(shim);
     let mut slots = Ranges::new();
     for (k, p) in plans.iter_mut().enumerate() {
