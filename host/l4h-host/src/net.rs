@@ -95,6 +95,26 @@ pub const fn port_va(p: usize) -> usize {
 pub const fn link_va(l: usize) -> usize {
     crate::SHARED_VA + 0x1_0000_0000 + l * LINK_CHANNEL_MAX
 }
+
+/// netd's frame pool (l4h-netd's pool.rs): chunks of POOL_CHUNK bytes, of
+/// which every backlog (a guest port's, an uplink's) keeps a reserve of
+/// POOL_RESERVE (two frames of any size) whatever the others hold.  The
+/// pool in netd's image covers POOL_BASE_PORTS ports and every uplink, as
+/// before there were more ports; for each guest port beyond them root
+/// maps a reserve's worth of fresh frames more (POOL_STEP_PAGES at
+/// pool_grow_va(step), AddPort's `pool`) before it adds the port.  They
+/// stay netd's, as a port's page tables do: a host pays for the most ports
+/// it has had at once, and one that never has more than 48 nothing.
+pub const POOL_CHUNK: usize = 2048;
+pub const POOL_RESERVE: usize = 2 * MAX_FRAME.div_ceil(POOL_CHUNK);
+pub const POOL_BASE_PORTS: usize = 48;
+pub const POOL_STEP_PAGES: usize = POOL_RESERVE * POOL_CHUNK / 4096;
+pub const POOL_MAX_STEPS: usize = MAX_PORTS - POOL_BASE_PORTS;
+pub const fn pool_grow_va(step: usize) -> usize {
+    crate::SHARED_VA + 0x2_0000_0000 + step * POOL_STEP_PAGES * 4096
+}
+const _: () = assert!((POOL_RESERVE * POOL_CHUNK).is_multiple_of(4096)
+    && link_va(MAX_LINKS) <= pool_grow_va(0) && pool_grow_va(POOL_MAX_STEPS) <= crate::MMIO_VA);
 pub const fn uplink_va(n: usize) -> usize {
     crate::MMIO_VA + n * UPLINK_CHANNEL_MAX
 }
@@ -155,8 +175,10 @@ crate::protocol! {
     /// instead (Published).
     pub mod call (from: Sender) {
         /// Port `port` on `switch`, with MAC `mac` (low 48 bits) and
-        /// NETD_PORT_* `flags`.
-        AddPort / add_port = 1 from [Root] (port: usize, switch: usize, mac: u64, flags: u64, alias: u64) -> ();
+        /// NETD_PORT_* `flags`.  Root has mapped `pool` steps of frames for
+        /// the frame pool (pool_grow_va), enough for the reserves of every
+        /// port netd has then: netd refuses a port its pool cannot cover.
+        AddPort / add_port = 1 from [Root] (port: usize, switch: usize, mac: u64, flags: u64, alias: u64, pool: usize) -> ();
         /// netd no longer touches the port's memory, nor signals its
         /// client, once it has counted this done.
         RemovePort / remove_port = 2 from [Root] (port: usize) -> ();
@@ -270,6 +292,10 @@ impl PortSet {
 
     pub fn is_empty(&self) -> bool {
         self.0.iter().all(|&w| w == 0)
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.iter().map(|w| w.count_ones() as usize).sum()
     }
 
     /// The lowest port in the set.

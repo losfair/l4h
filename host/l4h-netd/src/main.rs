@@ -808,12 +808,19 @@ struct Commands<'a> {
 }
 
 impl net::call::Server for Commands<'_> {
-    fn add_port(&mut self, _: net::Sender, i: usize, switch: usize, mac: u64, flags: u64, alias: u64) -> Result<(), Errno> {
+    fn add_port(&mut self, _: net::Sender, i: usize, switch: usize, mac: u64, flags: u64, alias: u64, pool: usize)
+        -> Result<(), Errno> {
         if i >= net::MAX_PORTS || switch >= net::MAX_SWITCHES {
             return Err(EINVAL);
         }
         let d = &mut *self.d;
+        d.pool.grow(pool);
         d.remove_port(i);
+        // Every backlog keeps its reserve (pool.rs): no port the pool has
+        // none for, which root's growing it prevents.
+        if d.ports.iter().flatten().count() + net::MAX_UPLINKS >= d.pool.backlogs() {
+            return Err(EINVAL);
+        }
         let chan = net::port_va(i) as *mut net::Port;
         let mac = mac_of(mac);
         unsafe {
