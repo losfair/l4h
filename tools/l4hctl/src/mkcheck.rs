@@ -286,23 +286,31 @@ pub fn run(args: &[String]) -> Result<i32> {
     check(root, path.unwrap_or("/boot/efi/l4h/l4h-mk.conf"), smt(), xapic)
 }
 
-/// split::split, but with the boot CPU unknown (Boot::Assumed) a refusal
-/// that another boot CPU would not meet is not one: the shim knows its
-/// boot CPU and decides at boot.  Each CPU is tried as the shim would take
-/// it (Boot::Known), and the split goes on with the first that passes.
+/// The split the shim makes with the boot CPU it has (split::split with
+/// Boot::Known).  Unknown here (Boot::Assumed), each CPU of the MADT is
+/// tried as the shim would take it, the MADT's first first: the split
+/// passes if one of them does (a note says when not every one would), and
+/// is refused, with the MADT's first CPU's refusal, if none does.  The
+/// assumed split alone would not do: it neither asks that partition 0 has
+/// the boot CPU nor that its first CPU takes MSIs, which every real boot
+/// CPU must meet.
 fn split_cpus(asks: &[Cpus], cpus: &[Cpu], smt: u32, boot: Boot, xapic: bool) -> std::result::Result<split::Split, split::Refusal> {
-    let refusal = match split::split(asks, cpus, smt, boot, xapic) {
-        Err(r) if matches!(boot, Boot::Assumed(_)) => r,
-        other => return other,
-    };
-    match (0..cpus.len()).find_map(|i| split::split(asks, cpus, smt, Boot::Known(i), xapic).ok().map(|s| (i, s))) {
-        Some((i, s)) => {
-            println!("note: with the MADT's first CPU booting, the shim would refuse this ({refusal}); with APIC ID {} \
-                booting it would not: the shim decides at boot, by the CPU that boots", cpus[i].apic);
-            Ok(s)
+    let Boot::Assumed(first) = boot else { return split::split(asks, cpus, smt, boot, xapic) };
+    let order = core::iter::once(first).chain((0..cpus.len()).filter(|&i| i != first));
+    let mut refusal = None;
+    for i in order {
+        match split::split(asks, cpus, smt, Boot::Known(i), xapic) {
+            Ok(s) => {
+                if let Some(r) = refusal {
+                    println!("note: with the MADT's first CPU booting, the shim would refuse this ({r}); with APIC ID {} \
+                        booting it would not: the shim decides at boot, by the CPU that boots", cpus[i].apic);
+                }
+                return Ok(s);
+            }
+            Err(r) => { refusal.get_or_insert(r); }
         }
-        None => Err(refusal),
     }
+    Err(refusal.expect("the MADT lists a CPU"))
 }
 
 fn native(root: &Path) -> Result<()> {
@@ -327,8 +335,8 @@ fn check(root: &Path, path: &str, smt: Option<u32>, xapic: bool) -> Result<i32> 
     let funcs = funcs(root)?;
     let boot = boot(cpus, &linux_cpus(root))?;
     if let Boot::Assumed(b) = boot {
-        println!("note: Linux does not show its CPU 0's APIC ID, so the boot CPU is unknown here: taken to be the \
-            MADT's first (APIC ID {}); the shim checks that partition 0 has the real one at boot", cpus[b].apic);
+        println!("note: Linux does not show its CPU 0's APIC ID, so the boot CPU is unknown here: checked with each CPU \
+            booting, the MADT's first (APIC ID {}) first; the shim checks the real one at boot", cpus[b].apic);
     }
     if smt.is_none() {
         println!("note: CPUID gives no SMT width (a hybrid CPU, or one that does not say): physical cores are \
@@ -758,6 +766,25 @@ mod tests {
         // refused.
         m.conf(&two("p0.cpus = 2\np1.cpus = 3"));
         assert!(m.check().is_err());
+    }
+
+    #[test]
+    fn an_unknown_boot_cpu_is_not_assumed_to_suit() {
+        // Two domains of one CPU each: p0 has only APIC ID 300, p1 only 0.
+        // The boot CPU is one of them: 0 is p1's, and 300 would lead p0
+        // but takes no MSIs.  The shim refuses either, so mk-check does,
+        // though the assumed split (which asks neither) passes.
+        let m = Machine::new();
+        m.madt(&[(300, 0), (0, 1)]);
+        m.conf(&two("p0.cpus = node:0\np1.cpus = node:1"));
+        fs::remove_file(m.0.join("proc/cpuinfo")).ok();
+        assert!(m.split().is_ok(), "the assumed split");
+        assert_eq!(m.refused(), "partition 0: its first CPU has APIC ID 300, but device interrupts reach APIC IDs up to 254 only");
+        // Known to be either, refused too.
+        m.linux(&[(0, 1), (300, 0)]);
+        assert_eq!(m.refused(), "partition 0 does not have the boot CPU (APIC ID 0), p1 does");
+        m.linux(&[(300, 0), (0, 1)]);
+        assert!(m.refused().contains("APIC ID 300"));
     }
 
     #[test]

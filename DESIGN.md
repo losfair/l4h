@@ -6257,9 +6257,11 @@ CPUs may have any APIC ID under the generic (x2APIC) kernels; seL4 built
 for xAPIC (the xapic-nopcid and skim-xapic-nopcid variants) sends its
 INIT/STARTUP IPIs with the 8-bit xAPIC destination, so it cannot start a
 CPU whose ID needs more (the MADT lists those in x2APIC entries) and
-starts none above 254 (`split::MAX_XAPIC_APIC`). The shim boots every
-variant's kernels and does not know which it has: `mk-check --xapic` and
-the installer refuse such a CPU in any partition for those variants.
+starts none above 254 (`split::MAX_XAPIC_APIC`). Each variant's shim is
+built with its slot kernels' local APIC mode (`tools/build-mkshim.sh`,
+`split::xapic_mode`) and refuses such a CPU in any partition for the
+xAPIC variants at boot, as `mk-check --xapic` and the installer do
+before.
 
 **Memory.** seL4 x86_64 is linked at a physical address: kernel *k* is
 built for slot *k* at 16 MiB + *k* × 64 MiB (`L4H_KERNEL_SLOT`), where root's
