@@ -5965,7 +5965,8 @@ own `pN/` files.
 
 ```
 partitions = 2               # 1..8
-p0.cpus = node:0             # or: 4 (count), 0-15 (CPU numbers), apic:0,2,4
+p0.cpus = node:0             # or: node:0,2 (nodes), 4 (count), 0-15 (CPU
+                             # numbers), apic:0,2,4; at most 64 CPUs
 p0.mem  = 60G                # partition 0 takes the rest by default
 p1.cpus = node:1
 p1.mem  = 64G                # others: an even share by default
@@ -6001,7 +6002,15 @@ or buses between), the shim uses the first and warns that the buses only
 the others decode are left out, their functions in no partition. It never
 reads or writes configuration space outside its window's buses.
 
-**CPUs.** Each partition's MADT lists only its own LAPIC/x2APIC entries,
+**CPUs.** `pN.cpus` lists CPUs (a range, NUMA nodes or APIC IDs) or
+counts them; a partition without it gets an even share of what the
+others leave, in APIC ID order, the first such partitions one more each
+until none is left over. A partition has at most 64 CPUs: its seL4 is
+built with `KernelMaxNumNodes=64` and starts no more, so the shim (and
+`l4hctl mk-check`) refuses a partition listed, counted or shared beyond
+that (`split::MAX_CPUS`) rather than leave the rest halted in no
+partition; a machine of more than 64 CPUs per partition needs more
+partitions or `pN.cpus`. Each partition's MADT lists only its own LAPIC/x2APIC entries,
 its first CPU first, so seL4 starts exactly those. Partition 0 keeps the
 interrupt source overrides and the PCAT_COMPAT flag; the others have none
 and use MSI/MSI-X only. Every partition keeps the I/O APIC entries: the
@@ -6017,7 +6026,7 @@ partition whose first CPU has an APIC ID above 255.
 built for slot *k* at 16 MiB + *k* × 32 MiB (`L4H_KERNEL_SLOT`), where root's
 image follows it. Each partition's RAM is its slot, a low chunk below 4 GiB
 for its modules (seL4 loads root above them and copies them again), and
-its share of the rest, carved from its CPUs' NUMA node where it can. Its
+its share of the rest, carved from its CPUs' NUMA nodes where it can. Its
 multiboot2 memory map lists only its own RAM as available; everyone else's
 RAM, and a shared region the shim keeps (8 MiB of IOMMU state, 8 MiB of
 per-partition blocks, and the channels), are reserved. RAM above 512 GiB

@@ -3,7 +3,8 @@
 //!
 //! ```text
 //! partitions = 2               # 1..8
-//! p0.cpus = node:0             # or: 4 (a count), 0-15 (CPU numbers), apic:0,2,4
+//! p0.cpus = node:0             # or: node:0,2 (nodes), 4 (a count), 0-15 (CPU
+//!                              # numbers), apic:0,2,4; at most split::MAX_CPUS
 //! p0.mem  = 60G                # or M; partition 0 takes the rest by default
 //! p1.pci  = 0000:80:04.0, 0000:80:05.0
 //! link.p0-p1 = 1               # a virtual wire between the two netds, or
@@ -14,6 +15,7 @@ use l4h_partition::MAX_PARTITIONS;
 
 use crate::io::Vec;
 use crate::pci::parse_bdf;
+use crate::split::Nodes;
 
 #[derive(Clone, Copy)]
 pub enum Cpus {
@@ -21,7 +23,7 @@ pub enum Cpus {
     Count(u32),
     /// CPU numbers, in MADT order: [first, last].
     Range(u32, u32),
-    Node(u32),
+    Node(Nodes),
     Apic(Vec<u32, 256>),
 }
 
@@ -100,7 +102,7 @@ impl Conf {
             match field {
                 "cpus" => {
                     part.cpus = if let Some(n) = value.strip_prefix("node:") {
-                        Cpus::Node(n.trim().parse().unwrap_or_else(|_| bad(line)))
+                        Cpus::Node(Nodes::parse(n).unwrap_or_else(|| bad(line)))
                     } else if let Some(list) = value.strip_prefix("apic:") {
                         let mut v = Vec::new();
                         for a in list.split(',') {
