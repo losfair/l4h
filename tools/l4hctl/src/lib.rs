@@ -1100,7 +1100,7 @@ pub const VM_VSPACES_MAX: u64 = 512;
 pub const VM_CREATE_HVM: u64 = 1 << 0;
 /// CtlVm::flags: an HVM guest.
 pub const VM_FLAG_HVM: u32 = 1 << 0;
-/// SMT policies (DESIGN.md §7.2), the node's (CTL_HOST_INFO data[16..24])
+/// SMT policies (DESIGN.md §7.3), the node's (CTL_HOST_INFO data[16..24])
 /// or a VM's (CTL_VM_CREATE args[5] VM_CREATE_SMT, CtlVm::flags).
 pub const SMT_SHARED: u64 = 0;
 pub const SMT_NO_SHARING: u64 = 1;

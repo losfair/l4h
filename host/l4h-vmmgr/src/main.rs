@@ -80,6 +80,10 @@ pub struct HostInfo {
     pub cores: usize,
     pub topology: topology::Topology,
     pub dom0_cpu0_core: Option<usize>,
+    /// CPUs running root's device drivers, where their MSIs land (bit n:
+    /// CPU n; VmmgrConfig::service_cpus, DESIGN.md §7.8): guest placement
+    /// should avoid them.  0 on small hosts.
+    pub service_cpus: u128,
     pub tsc_hz: u64,
     /// The kernel makes VCPU and EPT objects, on VT-x or AMD-V (VmmgrConfig::vtx).
     pub vtx: bool,
@@ -734,6 +738,7 @@ fn main(info: &'static Info) -> ! {
         cores,
         topology,
         dom0_cpu0_core,
+        service_cpus: cfg.service_cpus,
         tsc_hz: cfg.tsc_hz,
         vtx: cfg.vtx != 0,
         cpu_id: cfg.cpu_id,
@@ -748,6 +753,9 @@ fn main(info: &'static Info) -> ! {
         reserved: 0,
     };
     let info = sched::host_policy(info, cfg.smt_policy);
+    if info.service_cpus != 0 {
+        l4h_rt::log!("l4h-vmmgr: service CPUs {:#x}", info.service_cpus);
+    }
     let modules = kimage::Modules::new(cfg.modules_radix as usize, cfg.modules_pages as usize);
     let kernel = module(&cfg.kernel).and_then(|k| {
         kimage::Kernel::parse(k, &modules)

@@ -138,6 +138,12 @@ pub fn inject_hang(h: &mut Host) {
 
 /// Start netd, which has no device: uplinks come as nicds start.
 pub fn spawn(alloc: &mut Alloc, win: &mut Window, asids: &mut AsidPools, info: &HostInfo) -> Netd {
+    // On a service CPU (§7.8) if there are any: it switches every frame
+    // of every uplink and vNIC.
+    let core = info.service.assign().map_or(0, |p| p.core);
+    if core != 0 {
+        log!("l4h-root: netd on CPU {}", core);
+    }
     let mut arena = alloc.arena(16 << 20).expect("netd arena");
     let args = SpawnArgs {
         id: NETD_ID,
@@ -154,7 +160,7 @@ pub fn spawn(alloc: &mut Alloc, win: &mut Window, asids: &mut AsidPools, info: &
     };
     let comp = component::create(
         &args, alloc, &mut arena, win, &mut |alloc, vspace| asids.assign(alloc, vspace),
-        &info.spawn_context(0),
+        &info.spawn_context(core),
     );
     let keep_bits = keep_bits(host::mailbox::MAILBOX_PAGES);
     let keep = arena.object_cap::<cap_type::CNode>(alloc, ObjectBlueprint::CNode { size_bits: keep_bits });

@@ -639,7 +639,7 @@ pub const VM_VSPACES_MAX: usize = 512;
 pub const VM_CREATE_HVM: u64 = 1 << 0;
 /// CTL_VM_START args[5] of an HVM guest: none are defined yet.
 pub const HVM_BOOT_FLAGS: u64 = 0;
-/// SMT policies (DESIGN.md §7.2): how vCPUs share physical cores with
+/// SMT policies (DESIGN.md §7.3): how vCPUs share physical cores with
 /// other VMs'.  The node's is l4h.conf's `smt_policy` (CTL_HOST_INFO
 /// data[16..24]); a VM may ask for its own at CTL_VM_CREATE.
 /// SMT_SHARED: every thread runs vCPUs, a VM's taking both siblings of a

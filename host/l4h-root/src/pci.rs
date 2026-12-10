@@ -1187,14 +1187,21 @@ impl Iterator for Devices<'_> {
 
 /// MSI target address, and data for a reserved interrupt slot.
 pub fn msi_address() -> u64 {
-    // Physical destination mode, to the partition's first CPU (APIC ID 0
-    // when root has the machine to itself).  The shim gives no partition a
-    // first CPU above APIC ID 255.
-    #[cfg(target_arch = "x86_64")] { 0xfee0_0000 | (crate::partition::msi_dest() as u64 & 0xff) << 12 }
-    // FL4's ITS doorbell, QEMU virt's GICv2m, or nothing (msi_irq fails).
+    msi_address_to(crate::partition::msi_dest())
+}
+
+/// The MSI address to APIC ID `dest`: physical destination mode, to the
+/// partition's first CPU (APIC ID 0 when root has the machine to itself)
+/// or a service CPU (service.rs).  The shim gives no partition a first
+/// CPU above APIC ID 255, and service CPUs are below 256 too.
+pub fn msi_address_to(dest: u32) -> u64 {
+    #[cfg(target_arch = "x86_64")] { 0xfee0_0000 | (dest as u64 & 0xff) << 12 }
+    // FL4's ITS doorbell, QEMU virt's GICv2m, or nothing (msi_irq fails);
+    // the LPI or SPI's target is core 0 whatever `dest` (no service CPUs).
     #[cfg(target_arch = "aarch64")]
     {
         use core::sync::atomic::Ordering::Relaxed;
+        let _ = dest;
         match MSI_MODE.load(Relaxed) {
             MSI_ITS => ITS_DOORBELL.load(Relaxed),
             MSI_GICV2M => {
