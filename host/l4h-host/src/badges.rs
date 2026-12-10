@@ -76,8 +76,9 @@ crate::badge_space! {
 crate::badge_space! {
     /// l4h-netd's bound notification.
     pub mod netd: super::driver {
-        /// Port p's client kicked: bit p.
-        signals PORT: 0..crate::net::MAX_PORTS as u32;
+        /// A client of port group g kicked: bit g.  netd looks at the
+        /// kick words of the group's ports (net::take_kicks).
+        signals PORT: 0..crate::net::PORT_GROUPS as u32;
         /// A nicd produced frames or freed room in its uplink channel
         /// (crate::uplink): netd looks at every uplink.
         signal UPLINK: 48;

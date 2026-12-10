@@ -98,8 +98,8 @@ pub struct Netd {
     removals: [Option<Removal>; RING],
     /// Ports being removed: netd may still use them (held), and the
     /// removal may wait for room in the ring (backlog), with its zombie.
-    held: u64,
-    backlog: u64,
+    held: net::PortSet,
+    backlog: net::PortSet,
     /// Uplink removals waiting for room in the ring (bit n: uplink n).
     uplink_backlog: u32,
     zombies: [Option<usize>; net::MAX_PORTS],
@@ -178,8 +178,8 @@ pub fn spawn(alloc: &mut Alloc, win: &mut Window, asids: &mut AsidPools, info: &
         mailbox,
         removals: [None; RING],
         failed: false,
-        held: 0,
-        backlog: 0,
+        held: net::PortSet::EMPTY,
+        backlog: net::PortSet::EMPTY,
         uplink_backlog: 0,
         zombies: [None; net::MAX_PORTS],
         uplinks: [None; net::MAX_UPLINKS],
@@ -360,7 +360,7 @@ impl Netd {
             return Err(ctl::ENOENT);
         }
         // A port being removed is netd's until it says it is done.
-        let p = (0..net::MAX_PORTS).find(|&p| self.ports[p].is_none() && self.held & (1 << p) == 0).ok_or(ctl::ENOSPC)?;
+        let p = (0..net::MAX_PORTS).find(|&p| self.ports[p].is_none() && !self.held.has(p)).ok_or(ctl::ENOSPC)?;
         Ok(p)
     }
 
@@ -462,14 +462,16 @@ impl Netd {
             crate::vmmgr::zombie_done(h, zombie, true);
             return;
         }
-        // The port leaves every rule; netd does the same.
+        // The port leaves every rule; netd does the same.  Only the first
+        // MAX_STEER_TARGETS ports can be targets.
+        let bit = 1u64.checked_shl(p as u32).unwrap_or(0);
         for r in n.rules.iter_mut() {
-            if r.is_some_and(|r| r.targets & (1 << p) != 0) {
+            if r.is_some_and(|r| r.targets & bit != 0) {
                 *r = None;
             }
         }
-        n.held |= 1 << p;
-        n.backlog |= 1 << p;
+        n.held.add(p);
+        n.backlog.add(p);
         n.zombies[p] = zombie;
         n.flush_backlog();
     }
@@ -483,11 +485,10 @@ impl Netd {
             self.removals[k as usize % RING] = Some(Removal::Uplink(nic));
             self.uplink_backlog &= !(1 << nic);
         }
-        while self.backlog != 0 && !self.failed {
-            let p = self.backlog.trailing_zeros() as usize;
+        while let Some(p) = self.backlog.first().filter(|_| !self.failed) {
             let Some(k) = self.mailbox.send(&Request::RemovePort { port: p }) else { break };
             self.removals[k as usize % RING] = Some(Removal::Port(p, self.zombies[p].take()));
-            self.backlog &= !(1 << p);
+            self.backlog.remove(p);
         }
     }
 
@@ -509,9 +510,8 @@ impl Netd {
             h.netd.uplink_backlog &= !(1 << nic);
             crate::nicd::netd_released(h, nic);
         }
-        while h.netd.failed && h.netd.backlog != 0 {
-            let p = h.netd.backlog.trailing_zeros() as usize;
-            h.netd.backlog &= !(1 << p);
+        while let Some(p) = h.netd.backlog.first().filter(|_| h.netd.failed) {
+            h.netd.backlog.remove(p);
             let zombie = h.netd.zombies[p].take();
             Self::released(h, p, zombie);
         }
@@ -521,7 +521,7 @@ impl Netd {
     /// netd no longer uses port `p`'s memory.
     fn released(h: &mut Host, p: usize, zombie: Option<usize>) {
         h.netd.take_port_done(p);
-        h.netd.held &= !(1 << p);
+        h.netd.held.remove(p);
         crate::vmmgr::zombie_done(h, zombie, true);
     }
 
@@ -695,6 +695,10 @@ impl Netd {
     pub fn ep_set(&mut self, switch: u32, mac: u64, peer: u64) -> Result<usize, Errno> {
         if switch >= self.switches {
             return Err(ctl::ENOENT);
+        }
+        // netd steers on the first switches only (it would ignore this).
+        if switch as usize >= net::MAX_STEER_SWITCHES {
+            return Err(ctl::EINVAL);
         }
         if !is_unicast_mac(mac) || !is_unicast_mac(peer) || mac == peer {
             return Err(ctl::EINVAL);

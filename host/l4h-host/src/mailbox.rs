@@ -18,9 +18,9 @@
 //! quarantine suspends the driver and turns its device off, and keeps what
 //! either may still reach out of use.
 //!
-//! The third page is the driver's to publish what root reads without
-//! asking: blkd's disks (blk::Published), netd's counters (net::Published),
-//! usbd's (usb::Published).
+//! The pages after the ring are the driver's to publish what root reads
+//! without asking: blkd's disks (blk::Published), netd's counters
+//! (net::Published), usbd's (usb::Published).
 
 use core::marker::PhantomData;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -28,9 +28,10 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use crate::wire::{Message, Protocol};
 
 /// The pages, in the driver from MAILBOX_VA: the ring, then the published
-/// page.
+/// pages (netd's counters of 256 ports take more than one).
 pub const MAILBOX_VA: usize = 0x1020_0000;
-pub const MAILBOX_PAGES: usize = 3;
+pub const PUBLISHED_PAGES: usize = 3;
+pub const MAILBOX_PAGES: usize = 2 + PUBLISHED_PAGES;
 pub const PUBLISHED_OFFSET: usize = 2 * 4096;
 const _: () = assert!(MAILBOX_VA >= crate::serial::VA + crate::serial::PAGES * 4096
     && MAILBOX_VA + MAILBOX_PAGES * 4096 < crate::KEEPER_STACK_TOP - crate::KEEPER_STACK_SIZE);

@@ -2941,11 +2941,11 @@ firewalling belong in a VM.
   is driven by its own nicd: modern and legacy virtio-net, gVNIC, Amazon
   ENA, Intel X550, ConnectX-5 and Realtek RTL8125.
 - **vNICs.** Each vNIC is on one switch and appears as a separate `ethN`.
-  There are 48 guest ports in all. Guest vNICs have one RX/TX queue pair.
+  There are 256 guest ports in all. Guest vNICs have one RX/TX queue pair.
   A VMM processes at most 32 chains per RX or TX batch, counting malformed
   or empty chains too. Remaining work gets another IPC turn without a new
   kick, so a producer on another vCPU cannot keep a handler from returning.
-- **Switches and uplinks.** The API creates switches dynamically, up to 64
+- **Switches and uplinks.** The API creates switches dynamically, up to 272
   (one per guest port and uplink, of which there are 16); switches are not deleted. Each is an L2
   broadcast domain with its own learned MAC table. A physical NIC can be
   the uplink of one switch; a switch without one is internal. VLAN tags pass
@@ -2963,6 +2963,27 @@ firewalling belong in a VM.
   The shared counts wrap as `u32`; each producer and consumer also keeps
   its slot privately (`l4h_host::spsc`), advancing modulo the ring size.
   A counter wrap therefore preserves unread entries in the 24-slot rings.
+- **Port kicks.** netd's notification has one badge bit per group of 64
+  ports (`badges::netd::PORT`, bits 0-3; the uplinks' bit 48, the links'
+  52-58 and root's 62 are unchanged), not one per port, which had held
+  the ports to 48. A client (the VMM, or l4h-hvm) raises the kick word in
+  its own port page (`net::kick_port`, an atomic swap after the ring
+  index it published) and signals its group's bit only if the word was
+  clear. For each group bit it wakes with, netd swaps to zero the kick
+  word of every port of the group it serves (`net::take_kicks`) and
+  serves the ports whose words were raised; the word is cleared before
+  the port is served, so a kick during the service raises it again and
+  signals, and no wakeup is lost. A raised word netd has not taken means
+  it will (it is taken after the signal that raised it), so the client's
+  skipped signal is safe and saves a syscall per batch. A word is only a
+  hint: netd still checks the rings as before, a client writes only its
+  own port's word, and a signal costs netd at most one look at each of
+  the group's 64 words. AddPort clears the word (a kick from before netd
+  served the port is served as one). The passes over the kicked ports
+  still start where the last pass's first served port left off
+  (`turns.rs`), over all 256, so high-numbered ports take their turns
+  first as low ones do. `tests/net-ports.rs` checks the interleavings,
+  concurrent clients in every group and the fairness of passes.
 - **Offloads.** Checksum and TSO metadata pass through in the virtio-net
   header. netd validates flags, checksum offsets and GSO type, including
   that a GSO frame is TCP over IPv4/IPv6 and that no checksum starts in
@@ -2992,7 +3013,7 @@ firewalling belong in a VM.
   the port and polls on its next turn, so it need not wait for a lost kick.
   Frames for an
   uplink without a free TX buffer wait in a per-NIC backlog (512 frames,
-  4 MiB). All backlogs share one pool of 2 KiB chunks, 16 MiB, fixed in
+  4 MiB). All backlogs share one pool of 2 KiB chunks, 48 MiB, fixed in
   netd's image. The pool keeps 136 KiB for each backlog (two frames of any
   size), and a backlog takes more of the rest only while it holds no more
   of it than is left (`pool::Pool::push`): however many ports stall, each
@@ -3042,7 +3063,10 @@ dom0's external IP, or owns a cloud alias IP outright.
   (`L4H_CTL_STEER_SET`) matches (IP, proto, port), where proto and port may
   be wildcards and a port needs TCP or UDP, and names one target port. The
   most specific rule wins: (IP, proto, port), then (IP, proto, \*), then
-  (IP, \*, \*). Up to 16 endpoints and 128 rules.
+  (IP, \*, \*). Up to 16 endpoints and 128 rules. An endpoint is on one of
+  the first 64 switches and a target one of the first 64 ports
+  (`net::MAX_STEER_SWITCHES`, `MAX_STEER_TARGETS`: netd's masks, and the
+  port mask `L4H_CTL_STEER_SET` takes); root refuses others.
 - **Inbound.** A frame on the endpoint's switch, from the peer to the
   endpoint MAC, that matches (dst IP, proto, dst port) and does not come
   from the target, goes to the target with the target's MAC as destination.
@@ -3521,6 +3545,24 @@ root restarts. Root and netd know no device kind. The design is issue
   domain), multiqueue, measuring dom0-loaded drivers and firmware into
   the attestation event log, and isolation groups and confinement on aarch64 (which has no
   IOMMU support).
+- **Not yet: several netds.** One netd switches every port, on one
+  thread. Sharding it would give each instance a set of switches (a
+  switch never spans instances: its FDB, flooding and steering stay in
+  one address space): root would pick the instance when it creates a
+  switch, spawn each as a component of its own (`KIND_NETD`, its own
+  mailbox, `Published`, port and uplink VA ranges, and CNode), and route
+  `AddPort`, `AttachUplink` and steering commands by the switch's
+  instance; a port's kick and done capabilities name its instance's
+  notification, so the guest ABI and the port page do not change. An
+  uplink stays on one switch and hence one instance. Steering between
+  switches of different instances (an endpoint on one, a target on
+  another) would need a channel between them, like a link (§11.4), or
+  the rule is refused; so would a bonded dom0's two uplink switches,
+  which would be kept together. CPU placement of the instances is the
+  spawn context's (`HostInfo::spawn_context`). Not done: the port
+  groups above already lift the port limit, and splitting the frame
+  pool, the steering tables and root's per-netd state is more change than
+  one thread's throughput has needed so far.
 
 ### 9.4 Console and other devices
 

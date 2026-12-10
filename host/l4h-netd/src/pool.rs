@@ -20,8 +20,9 @@ use crate::offload::HDR_SIZE;
 use l4h_rt::host::net;
 
 pub const CHUNK: usize = 2048;
-/// Bytes held in all backlogs, guest ports' and NICs' together.
-pub const BYTES: usize = 16 << 20;
+/// Bytes held in all backlogs, guest ports' and NICs' together: their
+/// reserves (37 MiB for 256 ports and 16 NICs) and 12 MiB they share.
+pub const BYTES: usize = 48 << 20;
 pub const CHUNKS: usize = BYTES / CHUNK;
 const NIL: u16 = u16::MAX;
 const _: () = assert!(CHUNKS < NIL as usize);

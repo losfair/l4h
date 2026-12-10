@@ -2,7 +2,7 @@
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use crate::host::mailbox::{ANSWER, ARGS, MAILBOX_VA, Mailbox, PUBLISHED_OFFSET, RING, SLOT_MAILBOX_DONE};
+use crate::host::mailbox::{ANSWER, ARGS, MAILBOX_VA, Mailbox, PUBLISHED_OFFSET, PUBLISHED_PAGES, RING, SLOT_MAILBOX_DONE};
 use crate::{cap, sel4};
 
 fn page() -> &'static Mailbox {
@@ -15,7 +15,7 @@ static DONE: AtomicU64 = AtomicU64::new(0);
 
 /// The page the driver publishes for root (blk::Published, net::Published).
 pub fn published<T>() -> &'static T {
-    const { assert!(core::mem::size_of::<T>() <= 4096) };
+    const { assert!(core::mem::size_of::<T>() <= PUBLISHED_PAGES * 4096) };
     unsafe { &*((MAILBOX_VA + PUBLISHED_OFFSET) as *const T) }
 }
 
