@@ -237,7 +237,7 @@ fn publish_io_flags(h: &Vmmgr, arrival: Option<Arrival>) {
     let occupied = occupied(h, arrival);
     for g in h.guests.iter().flatten().filter(|g| g.hvm.is_some() && active(g)) {
         let core = g.vmm_limits.expect("VMM limits").0;
-        let no_poll = g.cpu_cap_pct > 0 || !g.vmm_boosted || occupied[core] & !(1u64 << g.id) != 0;
+        let no_poll = g.cpu_cap_pct > 0 || !g.vmm_boosted || occupied[core] & !(1u128 << g.id) != 0;
         let flags = if no_poll { l4h_abi::EVENT_IO_NO_POLL } else { 0 };
         let page = g.event_page(0);
         unsafe {
@@ -257,14 +257,14 @@ fn publish_io_flags(h: &Vmmgr, arrival: Option<Arrival>) {
 #[derive(Clone, Copy)]
 struct Arrival<'a> { guest: usize, cores: u128, moves: &'a [(usize, usize)], vmm: Option<usize> }
 
-fn occupied(h: &Vmmgr, arrival: Option<Arrival>) -> [u64; topology::MAX_CPUS] {
+fn occupied(h: &Vmmgr, arrival: Option<Arrival>) -> [u128; topology::MAX_CPUS] {
     let mut cores = [0; topology::MAX_CPUS];
     for g in h.guests.iter().flatten().filter(|g| g.state == State::Running) {
-        for v in &g.vcpus { cores[v.core] |= 1u64 << g.id; }
+        for v in &g.vcpus { cores[v.core] |= 1u128 << g.id; }
     }
     if let Some(a) = arrival.filter(|a| h.guest(a.guest).is_some_and(|g| g.state != State::Stopped)) {
         for (i, core) in cores.iter_mut().enumerate() {
-            if a.cores & (1u128 << i) != 0 { *core |= 1u64 << a.guest; }
+            if a.cores & (1u128 << i) != 0 { *core |= 1u128 << a.guest; }
         }
     }
     cores
@@ -278,7 +278,7 @@ fn protect(h: &mut Vmmgr, arrival: Option<Arrival>) {
         let occupied = occupied(h, arrival);
         for g in h.guests.iter_mut().flatten().filter(|g| active(g)) {
             g.vmm_limited = !g.vmm_boosted
-                && occupied[g.vmm_limits.expect("VMM limits").0] & !(1u64 << g.id) != 0;
+                && occupied[g.vmm_limits.expect("VMM limits").0] & !(1u128 << g.id) != 0;
         }
         // Limit PV kernels beside HVM vCPUs before those run (an arrival
         // included), and lift the limit where none is left.
@@ -414,7 +414,7 @@ pub fn set_cap(h: &mut Vmmgr, gid: usize, cap_pct: u32) -> Result<(), Errno> {
 }
 
 const _: () = assert!(crate::MAX_GUESTS <= policy::MAX_GUESTS);
-const _: () = assert!(crate::MAX_GUESTS <= u64::BITS as usize);
+const _: () = assert!(crate::MAX_GUESTS <= u128::BITS as usize);
 // policy::swap_moves keeps a guest's moved vCPUs in a u128.
 const _: () = assert!(l4h_abi::MAX_VCPUS <= u128::BITS as usize);
 const _: () = assert!(sel4::sel4_cfg_usize!(MAX_NUM_NODES) <= topology::MAX_CPUS);
@@ -576,7 +576,7 @@ pub fn balance(h: &mut Vmmgr, elapsed_us: u64, now: u64) {
         // or an existing lower-priority VMM establishes VMM contention.
         // Snapshot the latter before changing priorities so guest order
         // cannot affect the decisions. logd shares core 0.
-        let contended = occupied[core] & !(1u64 << g.id) != 0 || core == 0
+        let contended = occupied[core] & !(1u128 << g.id) != 0 || core == 0
             || core_vmm[core].saturating_sub(vmm_used[g.id]) >= h.info.timeslice_us
             || guarded_vmms[core] > usize::from(!g.vmm_boosted);
         // Beside an HVM vCPU, the PV kernels' use (at most a quarter of

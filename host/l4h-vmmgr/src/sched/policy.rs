@@ -11,10 +11,9 @@ use super::topology::{MAX_CPUS, Topology};
 
 /// Guests a sample may name (`Sample::guest` is below it); sched.rs checks
 /// it against the host's limit.
-pub const MAX_GUESTS: usize = 64;
-// A guest's CPUs and its vCPUs are bitmasks of a u128 each, the guests
-// one of a u64.
-const _: () = assert!(MAX_CPUS <= 128 && MAX_GUESTS <= 64);
+pub const MAX_GUESTS: usize = 128;
+// A guest's CPUs, its vCPUs and the guests are bitmasks of a u128 each.
+const _: () = assert!(MAX_CPUS <= 128 && MAX_GUESTS <= 128);
 
 const ACTIVE_PCT: u64 = 2;
 const LIGHT_PCT: u64 = 50;
@@ -131,7 +130,7 @@ pub fn choose(topology: &Topology, sample: &[Sample], elapsed_us: u64, vmm_load:
         }
     }
     let mut guest_cpu = [0u128; MAX_GUESTS];
-    let mut guests = 0u64;
+    let mut guests = 0u128;
     for s in sample {
         let p = topology.core(s.cpu);
         physical_load[p] += s.used;
