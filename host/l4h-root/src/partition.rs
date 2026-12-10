@@ -33,6 +33,9 @@ pub fn init(module: Option<&'static [u8]>) {
                 "l4h-root: partition {} of {} ({}), {} PCI function(s), first CPU APIC ID {}",
                 d.index, d.count, if d.is_primary() { "primary" } else { "secondary" }, d.nfuncs, d.boot_apic
             );
+            if cores_unverified() {
+                log!("l4h-root: the shim could not tell SMT siblings apart: this partition's cores may be shared with another");
+            }
         }
         None => panic!("l4h-partition: not a descriptor this build understands"),
     }
@@ -48,6 +51,13 @@ pub fn get() -> Option<&'static Descriptor> {
 /// devices are not ours.
 pub fn secondary() -> bool {
     get().is_some_and(|d| !d.is_primary())
+}
+
+/// Whether this partition's physical cores may be shared with another
+/// partition (the shim could not tell SMT siblings apart): its CPUID
+/// topology then does not show whole cores it owns alone.
+pub fn cores_unverified() -> bool {
+    get().is_some_and(|d| d.cores_unverified())
 }
 
 /// The APIC ID MSIs go to unless their driver runs on a service CPU
@@ -182,9 +192,4 @@ fn ring_frames(alloc: &mut Alloc, devmem: &mut DevMem, ring: Ring) -> Option<Ran
 pub fn serial_ring(alloc: &mut Alloc, devmem: &mut DevMem) -> Option<Range<Slot>> {
     let d = get().filter(|d| !d.is_primary() && d.serial.size == core::mem::size_of::<serial::Ring>() as u64)?;
     ring_frames(alloc, devmem, d.serial)
-}
-
-/// TEMP stub until the shim's flag lands.
-pub fn cores_unverified() -> bool {
-    false
 }

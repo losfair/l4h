@@ -141,14 +141,17 @@ elif firmware != "uefi":
         curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
             --retry 3 -o "$work/$arg" "$url/$arg"
     done
-    # manifest.json lists each artifact's SHA-256 and size; releases before
-    # it have SHA256SUMS alone.
+    # manifest.json lists each artifact's SHA-256 and size. A release whose
+    # SHA256SUMS lists it must have it, verified below: a failed download is
+    # fatal, not a fallback. Only releases before it, whose SHA256SUMS does
+    # not list it, go without.
     local -a manifest=()
-    if curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
-        --retry 3 -o "$work/manifest.json" "$url/manifest.json"; then
+    if grep -Eq '^[0-9a-f]{64}[[:space:]]+manifest\.json[[:space:]]*$' "$work/SHA256SUMS"; then
+        curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+            --retry 3 -o "$work/manifest.json" "$url/manifest.json" || {
+            echo 'l4h: cannot download manifest.json, which SHA256SUMS lists' >&2; return 1;
+        }
         manifest=(--manifest "$work/manifest.json")
-    else
-        rm -f -- "$work/manifest.json"
     fi
     # Verify before executing anything from the release. Extract only regular
     # files/directories beneath the package prefix; never trust archive paths.
@@ -169,7 +172,14 @@ with (work / name).open('rb') as stream:
         digest.update(block)
 if hashes != [digest.hexdigest()]:
     sys.exit('l4h: dom0 package checksum missing, duplicated or mismatched')
-if (work / 'manifest.json').exists():
+# A manifest.json SHA256SUMS lists must be there and match; one it does not
+# list (a release before it) must not be.
+listed = [parts[0] for parts in lines if len(parts) == 2 and parts[1] == 'manifest.json']
+if listed or (work / 'manifest.json').exists():
+    if len(listed) != 1 or not (work / 'manifest.json').is_file():
+        sys.exit('l4h: manifest.json missing, or its checksum missing or duplicated in SHA256SUMS')
+    if hashlib.sha256((work / 'manifest.json').read_bytes()).hexdigest() != listed[0]:
+        sys.exit('l4h: manifest.json checksum mismatched')
     import json
     try:
         manifest = json.loads((work / 'manifest.json').read_text())

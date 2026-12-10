@@ -5868,7 +5868,10 @@ injects these failures in a host built with `L4H_TEST_INJECT=1`;
     it too, so `tools/check-reproducible.sh` compares it). The installer
     verifies what it fetches against it (`--manifest`, or `manifest.json`
     in `--artifacts`) and `SHA256SUMS`, whichever it has, refusing a
-    downloaded manifest of another version; the x86_64 dom0 package's
+    downloaded manifest of another version. `tools/install.sh` fetches
+    `manifest.json` whenever `SHA256SUMS` lists it, failing if the download
+    fails or its digest differs; only a release whose `SHA256SUMS` does not
+    list it (one before it) is verified by `SHA256SUMS` alone; the x86_64 dom0 package's
     `install/install.py` is the installer and updater. Downstream image
     builders verify artifacts by it instead of a hash table of their own.
 - **Version.** Host builds use `L4H_VERSION` when set, otherwise `git
@@ -6128,9 +6131,14 @@ N` (UEFI only) writes a NUMA-aligned `l4h-mk.conf` that gives each other
 partition an NVMe controller and a NIC of its own, from its nodes where it
 can; their dom0s need their own `pN/` files. With at least as many NUMA
 nodes (with CPUs) as partitions, each partition takes a contiguous run of
-whole nodes (`node:0,1`), so that every node's CPUs are in one; with
-fewer, the shim's even shares. It refuses a split that would give a
-partition more than 64 CPUs, naming a `--partitions` that fits.
+whole nodes (`node:0,1`), so that every node's CPUs are in one: of the
+runs that keep every partition within 64 CPUs and 32 nodes
+(`split::MAX_NODES`), the one whose largest partition has the fewest CPUs
+(nodes of 32, 32 and 64 CPUs in two partitions are `node:0,1` and
+`node:2`), the earlier partitions smaller on a tie; with fewer, the
+shim's even shares. It refuses a split that would give a partition more
+than 64 CPUs or 32 nodes, naming a `--partitions` that fits, and more
+partitions than CPUs.
 
 **Configuration.** `/l4h/l4h-mk.conf`, `key = value` lines:
 
@@ -6173,13 +6181,30 @@ or buses between), the shim uses the first and warns that the buses only
 the others decode are left out, their functions in no partition. It never
 reads or writes configuration space outside its window's buses.
 
-**CPUs.** `pN.cpus` lists CPUs (a range, NUMA nodes or APIC IDs) or
-counts them; a partition without it gets an even share of what the
-others leave, in APIC ID order, the first such partitions one more each
-until none is left over. A partition has at most 64 CPUs: its seL4 is
+**CPUs.** `pN.cpus` lists CPUs (a range, NUMA nodes, at most 32, or APIC
+IDs) or counts them; a partition without it gets an even share of what
+the others leave, the boot CPU's core first, then in APIC ID order. CPUs
+go to partitions in whole physical cores: each partition's root learns
+its topology from CPUID on its own CPUs only (§7.3), so a partition
+holding one SMT thread of a core would take it for a whole core, and its
+vmmgr would lease it as one no other code runs on while the sibling ran
+another partition. The shim takes a CPU's core from its APIC ID without
+the thread bits, by the boot CPU's SMT width (CPUID 1F or 0B at the SMT
+level, else AMD's 8000_001E threads per core, as `l4h-task`'s topology
+reads them; `split::smt_shift`). Even shares are in cores, the first such
+partitions one core more each until none is left over; a count must be a
+whole number of cores from where it starts (`p1.cpus = 3` on two-thread
+cores is refused), and a list must name every thread of each core it
+names (`CPU x and its SMT sibling CPU y are in p0 and p1`). Without an
+SMT width the shim boots each CPU as its own core, warns that core
+ownership is unverified, and sets `FLAG_CORES_UNVERIFIED` in every
+descriptor (`partition::cores_unverified`): the partition's cores may be
+shared with another. It refuses a partition of no CPU (a list or count
+of none, or fewer cores left than partitions to share them). A partition has at most 64 CPUs: its seL4 is
 built with `KernelMaxNumNodes=64` and starts no more, so the shim (and
-`l4hctl mk-check`) refuses a partition listed, counted or shared beyond
-that (`split::MAX_CPUS`) rather than leave the rest halted in no
+`l4hctl mk-check`, with the same rules and cores from Linux's
+`/proc/cpuinfo` APIC IDs and sysfs package, die and core IDs) refuses a
+partition listed, counted or shared beyond that (`split::MAX_CPUS`) rather than leave the rest halted in no
 partition; a machine of more than 64 CPUs per partition needs more
 partitions or `pN.cpus`. Each partition's MADT lists only its own LAPIC/x2APIC entries,
 its first CPU first, so seL4 starts exactly those. Partition 0 keeps the
@@ -6190,8 +6215,9 @@ page out of user device memory (patch 0046, FL4) and know of it only from
 the MADT. Root programs every MSI (and IRTE) for
 the partition's first CPU (`partition::msi_dest`): the boot CPU in
 partition 0, the one with the lowest APIC ID in the others. MSI addresses
-and the IRTEs root writes have 8-bit destinations, so the shim refuses a
-partition whose first CPU has an APIC ID above 255.
+and the IRTEs root writes have 8-bit destinations, 0xff the xAPIC
+broadcast, so the shim and `l4hctl mk-check` refuse a partition whose
+first CPU has an APIC ID of 255 or more.
 
 **Memory.** seL4 x86_64 is linked at a physical address: kernel *k* is
 built for slot *k* at 16 MiB + *k* × 32 MiB (`L4H_KERNEL_SLOT`), where root's

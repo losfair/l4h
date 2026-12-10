@@ -47,6 +47,11 @@ pub const fn ap_boot_page(k: usize) -> u64 {
 /// `Descriptor::flags`: this is partition 0, which owns the machine-global
 /// devices (I/O APICs, serial port, RTC, reset, TPM, framebuffer).
 pub const FLAG_PRIMARY: u32 = 1;
+/// `Descriptor::flags`: the shim could not tell which CPUs are SMT
+/// siblings (no CPUID SMT width), so this partition's physical cores may
+/// be shared with another partition: its root must not promise a guest a
+/// core of its own.  Older roots ignore it.
+pub const FLAG_CORES_UNVERIFIED: u32 = 2;
 
 /// `Bar::flags`.
 pub const BAR_IO: u32 = 1;
@@ -231,6 +236,10 @@ impl Descriptor {
 
     pub fn is_primary(&self) -> bool {
         self.flags & FLAG_PRIMARY != 0
+    }
+
+    pub fn cores_unverified(&self) -> bool {
+        self.flags & FLAG_CORES_UNVERIFIED != 0
     }
 
     /// The descriptor in `bytes` (a boot module), if it is one this build

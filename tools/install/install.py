@@ -756,20 +756,47 @@ def configuration(plan):
 # KernelMaxNumNodes=64 (kernel/configs/l4h-x86_64.cmake); the shim refuses a
 # partition of more (boot/l4h-mkshim/src/split.rs MAX_CPUS).
 PARTITION_MAX_CPUS = 64
+# The most NUMA nodes one partition's node: list names (split.rs MAX_NODES).
+PARTITION_MAX_NODES = 32
 
 
 def cpu_groups(partitions, nodes):
     """Each partition's NUMA nodes, every node with CPUs in one partition:
-    contiguous runs, as even in count as they can be, partition 0 first.
+    contiguous runs, the split whose largest partition has the fewest CPUs,
+    of those the one with the fewest CPUs in partition 0, then 1, and so on.
     With fewer such nodes than partitions, none (the shim shares the CPUs
-    out evenly). None if a partition would have more CPUs than its kernel
-    starts."""
+    out evenly). None if no split keeps every partition within its kernel's
+    CPUs and the shim's nodes per list."""
     order = sorted(n for n, cpus in nodes.items() if cpus > 0)
     if len(order) < partitions:
         share = -(-sum(nodes.values()) // partitions)
         return [()] * partitions if share <= PARTITION_MAX_CPUS else None
-    groups = [tuple(order[k * len(order) // partitions:(k + 1) * len(order) // partitions]) for k in range(partitions)]
-    return groups if all(sum(nodes[n] for n in g) <= PARTITION_MAX_CPUS for g in groups) else None
+    sums = [0]
+    for n in order:
+        sums.append(sums[-1] + nodes[n])
+
+    def fits(i, j):
+        return j - i <= PARTITION_MAX_NODES and sums[j] - sums[i] <= PARTITION_MAX_CPUS
+
+    # best[k][i]: the fewest CPUs of the largest of k partitions made of
+    # order[i:], each a non-empty run that fits (None: no such split).
+    best = [[None] * (len(order) + 1) for _ in range(partitions + 1)]
+    best[0][len(order)] = 0
+    for k in range(1, partitions + 1):
+        for i in range(len(order)):
+            options = [max(sums[j] - sums[i], best[k - 1][j]) for j in range(i + 1, len(order) + 1)
+                       if fits(i, j) and best[k - 1][j] is not None]
+            best[k][i] = min(options) if options else None
+    largest = best[partitions][0]
+    if largest is None:
+        return None
+    groups, i = [], 0
+    for k in range(partitions, 0, -1):
+        j = next(j for j in range(i + 1, len(order) + 1)
+                 if fits(i, j) and sums[j] - sums[i] <= largest and best[k - 1][j] is not None and best[k - 1][j] <= largest)
+        groups.append(tuple(order[i:j]))
+        i = j
+    return groups
 
 
 def mk_configuration(partitions, nodes, devices, taken):
@@ -789,12 +816,16 @@ def mk_configuration(partitions, nodes, devices, taken):
     node and optionally group; taken: BDFs partition 0 uses (its boot disk
     and uplinks)."""
     need(2 <= partitions <= 8, "--partitions must be 2 to 8")
+    # No CPUs at all is a machine whose CPUs Linux does not show: the shim
+    # checks at boot.
+    need(not 0 < sum(nodes.values()) < partitions,
+         "--partitions {}: the machine has {} CPUs, and every partition needs one".format(partitions, sum(nodes.values())))
     groups = cpu_groups(partitions, nodes)
     if groups is None:
         fits = [p for p in range(partitions + 1, 9) if cpu_groups(p, nodes) is not None]
-        raise Incompatible("--partitions {}: a partition would have more than {} CPUs, which its kernel cannot start "
-                           "(NUMA node CPUs: {}); {}".format(
-                               partitions, PARTITION_MAX_CPUS,
+        raise Incompatible("--partitions {}: a partition would have more than {} CPUs, which its kernel cannot start, "
+                           "or more than {} NUMA nodes (NUMA node CPUs: {}); {}".format(
+                               partitions, PARTITION_MAX_CPUS, PARTITION_MAX_NODES,
                                ", ".join("{}: {}".format(n, c) for n, c in sorted(nodes.items())),
                                "try --partitions {}".format(fits[0]) if fits else
                                "write l4h-mk.conf by hand with CPU ranges (DESIGN.md §11.4)"))

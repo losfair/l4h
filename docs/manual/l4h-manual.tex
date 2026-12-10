@@ -568,7 +568,9 @@ dependencies with apt, dnf or yum: Python 3.9 or later, curl, efibootmgr
 \file{/boot/grub2}), util-linux and iproute2 (iproute on RPM
 distributions). It resolves the
 latest tagged release once, verifies downloads against that release's
-\file{SHA256SUMS} and \file{manifest.json}, and uses its installer and static initramfs. Releases
+\file{SHA256SUMS} and \file{manifest.json}: when \file{SHA256SUMS} lists \file{manifest.json}, a failed
+download of it or a digest mismatch stops the installation; only releases whose \file{SHA256SUMS} does
+not list it are verified by \file{SHA256SUMS} alone. It uses the release's installer and static initramfs. Releases
 from before this installer was added are rejected. No compiler is needed.
 An explicit \texttt{--release TAG} pins the release. Checksums protect
 download integrity; their authenticity relies on HTTPS and the GitHub
@@ -649,6 +651,10 @@ The installer chooses \texttt{fl4}: the FL4 application on UEFI
 (Section~\ref{sec:esp}) or FL4's kernel and root task on BIOS
 (Section~\ref{sec:bios}). FL4 detects CPU features and Meltdown at boot.
 \texttt{--partitions} uses seL4, since FL4 has no multikernel support.
+Partitions get whole physical cores, never one SMT thread of a core
+whose sibling is in another partition; each partition gets whole NUMA
+nodes when there are at least as many nodes as partitions, at most 64
+CPUs and 32 nodes each.
 For seL4 the installer chooses
 \texttt{skim-xapic-nopcid} when Meltdown isolation is needed. Otherwise
 it chooses generic when PCID, INVPCID and x2APIC are available, or

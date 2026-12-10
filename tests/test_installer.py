@@ -4,6 +4,7 @@ import copy
 import importlib.util
 import io
 import json
+import re
 import os
 from pathlib import Path
 import shutil
@@ -337,6 +338,32 @@ class MultikernelConfig(unittest.TestCase):
         with self.assertRaisesRegex(installer.Incompatible, "more than 64 CPUs"):
             installer.mk_configuration(2, {0: 129}, self.devices([0, 1]), {"00:04.0", "00:05.0"})
 
+    def test_feasible_node_splits_are_found(self):
+        # Cutting by node count would give 32 and 96: by CPUs, 64 and 64.
+        text = installer.mk_configuration(2, {0: 32, 1: 32, 2: 64}, self.devices(range(3)), {"00:04.0", "00:05.0"})
+        self.assertIn("p0.cpus = node:0,1\n", text)
+        self.assertIn("p1.cpus = node:2\n", text)
+        self.assertEqual(installer.cpu_groups(2, {0: 64, 1: 32, 2: 32}), [(0,), (1, 2)])
+        self.assertEqual(installer.cpu_groups(3, {0: 8, 1: 8, 2: 48, 3: 8}), [(0, 1), (2,), (3,)])
+        # The largest partition as small as it can be: 24 + 24 rather than 8 + 40.
+        self.assertEqual(installer.cpu_groups(2, {0: 8, 1: 16, 2: 16, 3: 8}), [(0, 1), (2, 3)])
+
+    def test_a_partition_has_at_most_32_nodes(self):
+        # The shim's node: lists name at most 32 nodes (split::MAX_NODES).
+        nodes = {n: 1 for n in range(66)}
+        self.assertIsNone(installer.cpu_groups(2, nodes))
+        with self.assertRaisesRegex(installer.Incompatible, "more than 32 NUMA nodes.*try --partitions 3"):
+            installer.mk_configuration(2, nodes, self.devices(range(3)), {"00:04.0", "00:05.0"})
+        groups = installer.cpu_groups(3, nodes)
+        self.assertEqual([len(g) for g in groups], [22, 22, 22])
+        self.assertEqual([len(g) for g in installer.cpu_groups(2, {n: 1 for n in range(64)})], [32, 32])
+
+    def test_no_partition_is_empty(self):
+        with self.assertRaisesRegex(installer.Incompatible, "--partitions 3: the machine has 2 CPUs"):
+            installer.mk_configuration(3, {0: 2}, self.devices(range(3)), {"00:04.0", "00:05.0"})
+        with self.assertRaisesRegex(installer.Incompatible, "the machine has 1 CPUs"):
+            installer.mk_configuration(2, {0: 1, 1: 0}, self.devices(range(2)), {"00:04.0", "00:05.0"})
+
     def test_needs_a_disk_and_nic_each(self):
         with self.assertRaisesRegex(installer.Incompatible, "no NVMe controller left for partition 1"):
             installer.mk_configuration(2, {0: 4}, [self.nic("00:05.0", 0)], set())
@@ -510,25 +537,53 @@ class ReleaseManifest(unittest.TestCase):
         with tarfile.open(archive, "w:xz") as tar:
             info = tarfile.TarInfo("l4h-dom0-x86_64/install/install.py")
             tar.addfile(info, io.BytesIO(b""))
-        (self.release / "SHA256SUMS").write_text(installer.digest(archive) + "  " + archive.name + "\n")
-        for kind in ("good", "no-manifest", "bad", "missing"):
+        sums = installer.digest(archive) + "  " + archive.name + "\n"
+        manifest = self.release / "manifest.json"
+        for kind in ("good", "no-manifest", "bad", "missing", "unlisted", "absent", "tampered", "twice"):
             with self.subTest(kind=kind):
-                manifest = self.release / "manifest.json"
                 manifest.unlink(missing_ok=True)
                 shutil.rmtree(self.release / "l4h-dom0-x86_64", ignore_errors=True)
+                (self.release / "SHA256SUMS").write_text(sums)
                 if kind != "no-manifest":
-                    text = self.generate().stdout
-                    data = json.loads(text)
+                    manifest.unlink(missing_ok=True)
+                    data = json.loads(self.generate().stdout)
                     if kind == "bad":
                         data["architectures"]["x86_64"][archive.name]["sha256"] = "0" * 64
                     if kind == "missing":
                         del data["architectures"]["x86_64"][archive.name]
                     manifest.write_text(json.dumps(data))
+                    line = installer.digest(manifest) + "  manifest.json\n"
+                    if kind == "tampered":
+                        manifest.write_text(json.dumps(data) + " ")
+                    if kind != "unlisted":
+                        (self.release / "SHA256SUMS").write_text(sums + line * (2 if kind == "twice" else 1))
+                    if kind == "absent":
+                        manifest.unlink()
                 result = subprocess.run([sys.executable, "-c", bootstrap, str(self.release)], capture_output=True, text=True)
                 if kind in ("good", "no-manifest"):
                     self.assertEqual(result.returncode, 0, result.stderr)
-                else:
+                elif kind in ("bad", "missing"):
                     self.assertIn("mismatched in manifest.json", result.stderr)
+                elif kind == "tampered":
+                    self.assertIn("manifest.json checksum mismatched", result.stderr)
+                else:
+                    self.assertIn("manifest.json missing, or its checksum missing or duplicated", result.stderr)
+
+    def test_bootstrap_fetches_a_listed_manifest(self):
+        # The script downloads manifest.json exactly when SHA256SUMS lists
+        # it, and a failed download then stops it.
+        script = (ROOT / "tools/install.sh").read_text()
+        pattern = re.search(r"grep -Eq '([^']*)' \"\$work/SHA256SUMS\"", script).group(1)
+        branch = script.split(pattern, 1)[1].split("\n    fi\n", 1)[0]
+        self.assertIn('"$url/manifest.json" || {', branch)
+        self.assertIn("return 1", branch)
+        self.assertNotIn("else", branch)
+        for sums, listed in (("%s  manifest.json\n" % ("a" * 64), True), ("%s  l4h.efi\n" % ("a" * 64), False),
+                             ("%s  manifest.json.sig\n" % ("a" * 64), False), ("%s  x/manifest.json\n" % ("a" * 64), False)):
+            with self.subTest(sums=sums):
+                path = self.release / "SHA256SUMS.test"
+                path.write_text("%s  other\n" % ("b" * 64) + sums)
+                self.assertEqual(subprocess.run(["grep", "-Eq", pattern, str(path)]).returncode == 0, listed)
 
 
 class UpdateChecks:

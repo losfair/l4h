@@ -4,7 +4,8 @@
 //! ```text
 //! partitions = 2               # 1..8
 //! p0.cpus = node:0             # or: node:0,2 (nodes), 4 (a count), 0-15 (CPU
-//!                              # numbers), apic:0,2,4; at most split::MAX_CPUS
+//!                              # numbers), apic:0,2,4; at most split::MAX_CPUS,
+//!                              # in whole physical cores (split.rs)
 //! p0.mem  = 60G                # or M; partition 0 takes the rest by default
 //! p1.pci  = 0000:80:04.0, 0000:80:05.0
 //! link.p0-p1 = 1               # a virtual wire between the two netds, or
