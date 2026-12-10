@@ -639,8 +639,28 @@ pub const VM_VSPACES_MAX: usize = 512;
 pub const VM_CREATE_HVM: u64 = 1 << 0;
 /// CTL_VM_START args[5] of an HVM guest: none are defined yet.
 pub const HVM_BOOT_FLAGS: u64 = 0;
+/// SMT policies (DESIGN.md §7.2): how vCPUs share physical cores with
+/// other VMs'.  The node's is l4h.conf's `smt_policy` (CTL_HOST_INFO
+/// data[16..24]); a VM may ask for its own at CTL_VM_CREATE.
+/// SMT_SHARED: every thread runs vCPUs, a VM's taking both siblings of a
+/// core together first.
+pub const SMT_SHARED: u64 = 0;
+/// Only each core's first thread runs vCPUs and VMMs (node only).
+pub const SMT_NO_SHARING: u64 = 1;
+/// Whole cores leased to the VM, one vCPU each (latency).
+pub const SMT_EXCLUSIVE: u64 = 2;
+/// Whole cores leased to the VM, two vCPUs each on the siblings (density).
+pub const SMT_EXCLUSIVE_PAIRED: u64 = 3;
+/// CTL_VM_CREATE args[5]: the VM's own SMT policy, SMT_* + 1 at this
+/// shift (0: the node's); SMT_NO_SHARING is refused (EINVAL), and a lease
+/// that finds too few free whole cores fails with ENOSPC.
+pub const VM_CREATE_SMT_SHIFT: u32 = 1;
+pub const VM_CREATE_SMT: u64 = 7 << VM_CREATE_SMT_SHIFT;
 /// CtlVm::flags.
 pub const VM_FLAG_HVM: u32 = 1 << 0;
+/// CtlVm::flags: the VM's effective SMT policy (SMT_*) at this shift.
+pub const VM_FLAG_SMT_SHIFT: u32 = 1;
+pub const VM_FLAG_SMT: u32 = 3 << VM_FLAG_SMT_SHIFT;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]

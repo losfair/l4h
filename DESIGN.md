@@ -1849,14 +1849,52 @@ seL4 does no load balancing, so `l4h-vmmgr` runs a balancer every 100 ms.
   idle cores before siblings; without the flag each vCPU is its own core.
   HVM guests get the same from l4h-hvm's CPUID, local APIC IDs and MADT
   (§5.11).
-- **Initial placement** (`policy::place`) fills one thread of every
-  physical core with the new guest before a second, choosing among equal
-  depths the core least loaded relative to its threads (each vCPU of a
-  guest not stopped weighs one, a VMM two), ties rotated per guest; within
-  the core, a CPU without this guest's vCPUs, then the least loaded.
+- **SMT policies** (`policy::Smt`). SMT siblings share caches, buffers and
+  execution ports, so what one thread runs can be observed from its
+  sibling. The node's policy is l4h.conf's `smt_policy` (reported by
+  `CTL_HOST_INFO` and `l4hctl info`); a VM may ask for its own at creation
+  (`CTL_VM_CREATE` `args[5]` `VM_CREATE_SMT`, `l4hctl create --smt`; its
+  effective policy is in `CtlVm::flags`). dom0 always shares.
+  - `shared`, the default: every thread runs vCPUs, overcommitted, and a
+    guest's vCPUs take the siblings of one physical core together before
+    another core (*sibling packing*), so its vCores are whole cores and
+    two guests share a core only where one has an odd vCPU or the host is
+    overcommitted. The topology the guest sees is the true one (vCores).
+  - `no-smt-sharing` (node only): only the first thread of each physical
+    core runs vCPUs, HVM monitors and VMMs; the siblings stay idle. A
+    VM's lease on such a node is a latency lease.
+  - `exclusive-core` / `exclusive-core-paired`: the VM leases whole free
+    physical cores (no thread with a vCPU or VMM of anyone, never CPU 0's
+    core, where root, logd, vmmgr and the services run), one vCPU each with
+    the sibling idle (latency), or two on the siblings (density). Creation
+    fails with `ENOSPC` when too few are free, taking nothing. No other
+    guest is placed, balanced or has its monitor on a leased core while
+    the VM lives; its own HVM monitor stays on its cores (an idle sibling
+    of a latency lease). Its vCPUs are not moved: no other tenant shares
+    their cores, so a move gains them nothing and would need a second
+    free core reserved first.
+- **Initial placement** (`policy::place`, among `policy::candidates`)
+  fills the allowed threads of one physical core with the new guest's
+  vCPUs before the next, choosing the core least loaded relative to its
+  threads (each vCPU of a guest not stopped weighs one, a VMM two), ties
+  rotated per guest; within the core, a CPU without this guest's vCPUs,
+  then the least loaded. Only with more vCPUs than allowed threads do
+  they stack, evenly. The vCPUs are then numbered as x86 firmware numbers
+  CPUs, the first thread of every vCore before the second threads, so a
+  guest that does not know its topology, and fills its low vCPUs first,
+  spreads over cores before it pairs siblings.
 - **Balancing.** Each period vmmgr reads `SchedContext_Consumed` for both
-  SCs of every vCPU, over the measured interval (root work can delay a
-  period).
+  SCs of every vCPU of a running guest (and every VMM that can run), over
+  the measured interval (root work can delay a period). Reading a context
+  whose thread runs on another CPU stalls that CPU, a synchronous IPI
+  waited for under the kernel lock, which on a 128-CPU host came to
+  thousands a second: vmmgr instead moves its own SC (`SLOT_SELF_SC`)
+  to each CPU where a context used at least half of the last period
+  (`policy::batch_cpus`), reads that CPU's contexts there, and returns to
+  CPU 0, flushing its TLB bitmap; each such CPU is interrupted once, without
+  anyone waiting. A CPU it cannot move to is read from afar. Moves only
+  take a vCPU to CPUs its guest's policy allows, and a host where nothing
+  may move skips the search.
   - A vCPU is *busy* if it wanted at least half of its fair share among
     the vCPUs active on its core, which still counts a starved vCPU on a
     crowded core. What it wanted is what it used plus what it waited for

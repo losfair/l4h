@@ -58,6 +58,8 @@ pub mod slot {
     pub const VSPACE: Slot<cap_type::VSpace> = Slot::from_index(host::SLOT_VSPACE as usize);
     pub const TCB: Slot<cap_type::Tcb> = Slot::from_index(host::SLOT_TCB as usize);
     pub const NTFN: Slot<cap_type::Notification> = Slot::from_index(host::SLOT_NTFN as usize);
+    /// Its own scheduling context (sched::read_consumption).
+    pub const SELF_SC: Slot<cap_type::SchedContext> = Slot::from_index(host::vmmgr::SLOT_SELF_SC as usize);
 }
 
 pub const CNODE_SLOTS: usize = 1 << proto::CNODE_BITS;
@@ -96,6 +98,13 @@ pub struct HostInfo {
     pub clock_anchor: [u64; 2],
     /// New guests so far, to stagger their placement.
     placement: core::cell::Cell<usize>,
+    /// The node's SMT policy (VmmgrConfig::smt_policy), which a guest
+    /// follows unless it asks for its own (sched::Smt::effective).
+    pub smt: sched::Smt,
+    /// The CPUs guests may run on under it (sched::policy::usable).
+    pub usable: u128,
+    /// CPUs whose cores no guest leases: where the host's services run.
+    pub reserved: u128,
 }
 
 impl HostInfo {
@@ -297,7 +306,9 @@ impl Vmmgr {
         }
         let id = (0..MAX_GUESTS).find(|&i| self.guest(i).is_none()).ok_or(ctl::ENOSPC)?;
         self.alloc.slots.track(id);
-        let cores = sched::place(self, cfg.vcpus, self.info.stagger());
+        let smt = sched::Smt::effective(self.info.smt, cfg.smt);
+        let cores = sched::place(self, cfg.vcpus, self.info.stagger(), smt).ok_or(ctl::ENOSPC)
+            .inspect_err(|_| info!("l4h-vmmgr: cannot create guest '{}': too few free whole cores for {:?}", cfg.name, smt))?;
         let g = self.asids.transaction(|asids| {
             match guest::create(id, cfg, &mut self.alloc, asids, &self.info, kernel, &cores) {
                 Ok(mut g) => {
@@ -312,6 +323,7 @@ impl Vmmgr {
         match g {
             Ok((mut g, used_asids)) => {
                 g.asids = used_asids;
+                g.smt = smt;
                 self.guests[id] = Some(g);
                 Ok(id)
             }
@@ -349,7 +361,9 @@ impl Vmmgr {
         }
         let id = (0..MAX_GUESTS).find(|&i| self.guest(i).is_none()).ok_or(ctl::ENOSPC)?;
         self.alloc.slots.track(id);
-        let cores = sched::place(self, cfg.vcpus, self.info.stagger());
+        let smt = sched::Smt::effective(self.info.smt, cfg.smt);
+        let cores = sched::place(self, cfg.vcpus, self.info.stagger(), smt).ok_or(ctl::ENOSPC)
+            .inspect_err(|_| info!("l4h-vmmgr: cannot create guest '{}': too few free whole cores for {:?}", cfg.name, smt))?;
         let g = self.asids.transaction(|asids| {
             hvm::create(id, cfg, &mut self.alloc, asids, &self.info, &cores)
         });
@@ -357,6 +371,7 @@ impl Vmmgr {
         match g {
             Ok((mut g, used_asids)) => {
                 g.asids = used_asids;
+                g.smt = smt;
                 self.guests[id] = Some(g);
                 Ok(id)
             }
@@ -723,7 +738,11 @@ fn main(info: &'static Info) -> ! {
         timeslice_us: cfg.timeslice_us,
         clock_anchor: [0; 2],
         placement: core::cell::Cell::new(0),
+        smt: sched::Smt::Shared,
+        usable: 0,
+        reserved: 0,
     };
+    let info = sched::host_policy(info, cfg.smt_policy);
     let modules = kimage::Modules::new(cfg.modules_radix as usize, cfg.modules_pages as usize);
     let kernel = module(&cfg.kernel).and_then(|k| {
         kimage::Kernel::parse(k, &modules)
@@ -777,6 +796,8 @@ pub fn boot_dom0(h: &mut Vmmgr) {
         ram_base,
         dom0: true,
         hvm: false,
+        // Never a lease: dom0 must come up on any host.
+        smt: Some(sched::Smt::Shared),
     };
     let Ok(id) = h.create_guest(&cfg) else {
         l4h_rt::log!("l4h-vmmgr: cannot create dom0; the serial monitor's restart-dom0 tries again");

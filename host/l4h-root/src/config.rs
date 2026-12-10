@@ -165,6 +165,21 @@ pub struct Config {
     pub nic_bind: [Option<(u32, &'static str)>; l4h_host::net::MAX_UPLINKS],
     /// Restarts of a NIC's driver within an hour, then it stays stopped.
     pub nic_max_restarts: usize,
+    /// How guests share SMT siblings (DESIGN.md §7.2), abi::SMT_*:
+    /// `smt_policy = shared` (the default), `no-smt-sharing`,
+    /// `exclusive-core` or `exclusive-core-paired`.
+    pub smt_policy: u64,
+}
+
+/// The abi::SMT_* of a `smt_policy` value.
+pub fn smt_policy(value: &str) -> Option<u64> {
+    match value {
+        "shared" => Some(l4h_abi::SMT_SHARED),
+        "no-smt-sharing" => Some(l4h_abi::SMT_NO_SHARING),
+        "exclusive-core" => Some(l4h_abi::SMT_EXCLUSIVE),
+        "exclusive-core-paired" => Some(l4h_abi::SMT_EXCLUSIVE_PAIRED),
+        _ => None,
+    }
 }
 
 impl Config {
@@ -205,6 +220,7 @@ impl Config {
             nic_auto: parse_usize(option_env!("L4H_NIC_AUTO"), 1) != 0,
             nic_bind: [None; l4h_host::net::MAX_UPLINKS],
             nic_max_restarts: parse_usize(option_env!("L4H_NIC_MAX_RESTARTS"), 5),
+            smt_policy: l4h_abi::SMT_SHARED,
         };
         let Some(text) = text else { return c };
         let Ok(text) = core::str::from_utf8(text) else {
@@ -304,6 +320,7 @@ impl Config {
             "watchdog_secs" => num(&mut self.watchdog_secs),
             "nic_auto" => flag(&mut self.nic_auto),
             "nic_max_restarts" => num(&mut self.nic_max_restarts),
+            "smt_policy" => smt_policy(value).map(|p| self.smt_policy = p).is_some(),
             "nic_bind" => {
                 let Some((b, d)) = value.split_once(char::is_whitespace) else { return false };
                 let (Some(b), d) = (try_parse_bdf(b), d.trim()) else { return false };

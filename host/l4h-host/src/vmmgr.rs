@@ -40,7 +40,11 @@ pub const SLOT_CTL_DATA: u64 = 20;
 /// GICv2 GICV frames (`VmmgrConfig::has_gicv_frames`): SLOT_GICV_FRAMES +
 /// i, i < l4h_abi::GICV_PAGES, for the guests' L4H_SLOT_GICV.
 pub const SLOT_GICV_FRAMES: u64 = 21;
-const _: () = assert!(SLOT_GICV_FRAMES + l4h_abi::GICV_PAGES as u64 <= SLOT_XCHG);
+/// vmmgr's own scheduling context, with which its balancer moves itself
+/// to a CPU to read the contexts there without stalling it (sched.rs,
+/// read_consumption).
+pub const SLOT_SELF_SC: u64 = SLOT_GICV_FRAMES + l4h_abi::GICV_PAGES as u64;
+const _: () = assert!(SLOT_SELF_SC < SLOT_XCHG);
 /// Exchange slots: SLOT_XCHG + i.
 pub const SLOT_XCHG: u64 = 32;
 pub const XCHG_SLOTS: usize = 32;
@@ -283,6 +287,8 @@ pub struct VmmgrConfig {
     pub has_gicv_frames: u64,
     /// dom0's process VSpaces; 0: vmmgr's default.
     pub dom0_vspaces: u64,
+    /// The node's SMT policy, l4h_abi::SMT_* (l4h.conf `smt_policy`).
+    pub smt_policy: u64,
 }
 const _: () = assert!(crate::CONFIG_OFFSET + core::mem::size_of::<VmmgrConfig>() <= crate::INFO_SIZE);
 

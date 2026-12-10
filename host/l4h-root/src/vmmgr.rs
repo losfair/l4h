@@ -252,6 +252,7 @@ pub fn spawn(h: &mut Host, modules: &Modules, plan: &Dom0Plan) -> Vmmgr {
         cfg.dom0_vcpus = h.cfg.dom0_vcpus.min(h.info.cores).max(1) as u64;
         cfg.dom0_io_pool = plan.io_pool as u64;
         cfg.dom0_vspaces = h.cfg.dom0_vspaces as u64;
+        cfg.smt_policy = h.cfg.smt_policy;
         cfg.dom0_disks = plan.disks.len() as u64;
         cfg.dom0_disk[..plan.disks.len()].copy_from_slice(&plan.disks);
         cfg.dom0_nics = plan.nics.len() as u64;
@@ -298,6 +299,9 @@ pub fn spawn(h: &mut Host, modules: &Modules, plan: &Dom0Plan) -> Vmmgr {
     for core in 0..h.info.cores {
         comp.give(proto::SLOT_SCHED_CONTROL + core as u64, h.info.sched_control(core), CapRights::all());
     }
+    // Its own context: it holds every CPU's SchedControl already, and
+    // moves itself to read guests' contexts where they run.
+    comp.give(proto::SLOT_SELF_SC, comp.sc, CapRights::all());
     for (i, &pool) in pools.iter().enumerate() {
         comp.give(proto::SLOT_ASID_POOL + i as u64, pool, CapRights::all());
     }
