@@ -568,7 +568,7 @@ dependencies with apt, dnf or yum: Python 3.9 or later, curl, efibootmgr
 \file{/boot/grub2}), util-linux and iproute2 (iproute on RPM
 distributions). It resolves the
 latest tagged release once, verifies downloads against that release's
-\file{SHA256SUMS}, and uses its installer and static initramfs. Releases
+\file{SHA256SUMS} and \file{manifest.json}, and uses its installer and static initramfs. Releases
 from before this installer was added are rejected. No compiler is needed.
 An explicit \texttt{--release TAG} pins the release. Checksums protect
 download integrity; their authenticity relies on HTTPS and the GitHub
@@ -886,6 +886,10 @@ Each tagged release on GitHub carries, for x86\_64:
         and the FL4 source commit in \file{fl4-revision};
   \item \file{l4h-attest.py}, which verifies attestation reports
         (Section~\ref{sec:attest});
+  \item \file{manifest.json}: every artifact, per architecture, with its
+        kind, SHA-256 and size, which the installer verifies downloads
+        against (\texttt{--manifest}, or the one in
+        \texttt{--artifacts});
   \item \file{SHA256SUMS}.
 \end{itemize}
 

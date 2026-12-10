@@ -141,6 +141,15 @@ elif firmware != "uefi":
         curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
             --retry 3 -o "$work/$arg" "$url/$arg"
     done
+    # manifest.json lists each artifact's SHA-256 and size; releases before
+    # it have SHA256SUMS alone.
+    local -a manifest=()
+    if curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+        --retry 3 -o "$work/manifest.json" "$url/manifest.json"; then
+        manifest=(--manifest "$work/manifest.json")
+    else
+        rm -f -- "$work/manifest.json"
+    fi
     # Verify before executing anything from the release. Extract only regular
     # files/directories beneath the package prefix; never trust archive paths.
     python3 - "$work" <<'PY'
@@ -160,6 +169,16 @@ with (work / name).open('rb') as stream:
         digest.update(block)
 if hashes != [digest.hexdigest()]:
     sys.exit('l4h: dom0 package checksum missing, duplicated or mismatched')
+if (work / 'manifest.json').exists():
+    import json
+    try:
+        manifest = json.loads((work / 'manifest.json').read_text())
+        entries = [files[name] for files in manifest['architectures'].values() if name in files]
+    except (ValueError, KeyError, TypeError, AttributeError):
+        sys.exit('l4h: unreadable manifest.json')
+    if (len(entries) != 1 or not isinstance(entries[0], dict) or entries[0].get('sha256') != digest.hexdigest()
+            or entries[0].get('size') != (work / name).stat().st_size):
+        sys.exit('l4h: dom0 package missing, duplicated or mismatched in manifest.json')
 with tarfile.open(work / name, 'r:xz') as archive:
     seen = set()
     for item in archive:
@@ -182,7 +201,7 @@ PY
         echo "l4h: $release predates the Linux installer; choose a newer release" >&2; return 1;
     }
     python3 "$work/l4h-dom0-x86_64/install/install.py" \
-        --release "$release" --checksums "$work/SHA256SUMS" "${args[@]}"
+        --release "$release" --checksums "$work/SHA256SUMS" "${manifest[@]}" "${args[@]}"
     rm -rf -- "$work"
     trap - EXIT
 }

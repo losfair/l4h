@@ -389,6 +389,148 @@ class MultikernelConfig(unittest.TestCase):
             self.assertIn("p1.pci = 0000:00:06.0, 0000:00:08.0\n", preflight.multikernel(plan))
 
 
+class ReleaseManifest(unittest.TestCase):
+    """manifest.json: written by tools/release-manifest.py, verified by release_file."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.release = self.root / "release"
+        self.release.mkdir()
+        for name in ("l4h-generic.efi", "l4h-fl4.efi", "l4h-fl4-aarch64.efi", "l4h-bios-x86_64.tar.xz",
+                     "l4h-dom0-x86_64.tar.xz", "l4h-dom0-aarch64.tar.xz", "l4h-debug-x86_64.tar.xz",
+                     "l4h-debug-fl4-aarch64.tar.xz", "l4h-attest.py", "l4h-manual.pdf"):
+            (self.release / name).write_bytes(name.encode() * 3)
+
+    def generate(self, version="vtest", epoch="1700000000"):
+        result = subprocess.run([sys.executable, str(ROOT / "tools/release-manifest.py"), str(self.release), version],
+                                capture_output=True, text=True, env=dict(os.environ, SOURCE_DATE_EPOCH=epoch))
+        return result
+
+    def manifest(self, **kw):
+        result = self.generate(**kw)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        path = self.root / "manifest.json"
+        path.write_text(result.stdout)
+        return path
+
+    def fetch(self, name, manifest=None, checksums=None, artifacts=True):
+        args = installer.arguments(["--release", "vtest"])
+        args.manifest, args.checksums = manifest, checksums
+        args.artifacts = self.release if artifacts else None
+        dest = self.root / ("got-" + name)
+        dest.unlink(missing_ok=True)
+        installer.release_file(args, name, dest)
+        return dest.read_bytes()
+
+    def test_generated_per_architecture_and_deterministic(self):
+        first = self.generate().stdout
+        self.assertEqual(first, self.generate().stdout)
+        data = json.loads(first)
+        self.assertEqual(first, json.dumps(data, indent=2, sort_keys=True) + "\n")
+        self.assertEqual((data["schema"], data["version"], data["source_date_epoch"]), (1, "vtest", 1700000000))
+        self.assertEqual(sorted(data["architectures"]), ["aarch64", "any", "x86_64"])
+        efi = data["architectures"]["x86_64"]["l4h-generic.efi"]
+        self.assertEqual(efi, dict(kind="efi", variant="generic", size=len(b"l4h-generic.efi") * 3,
+                                   sha256=installer.digest(self.release / "l4h-generic.efi")))
+        self.assertEqual(data["architectures"]["aarch64"]["l4h-fl4-aarch64.efi"]["variant"], "fl4")
+        self.assertEqual(data["architectures"]["aarch64"]["l4h-debug-fl4-aarch64.tar.xz"]["kind"], "debug")
+        self.assertEqual(data["architectures"]["x86_64"]["l4h-bios-x86_64.tar.xz"]["kind"], "bios")
+        self.assertEqual(data["architectures"]["x86_64"]["l4h-dom0-x86_64.tar.xz"]["kind"], "dom0")
+        self.assertEqual(data["architectures"]["any"]["l4h-manual.pdf"]["kind"], "manual")
+        # Other files are not artifacts; an unknown artifact is refused.
+        (self.release / "SHA256SUMS").write_text("")
+        self.assertEqual(self.generate().stdout, first)
+        (self.release / "l4h-new.efi").write_bytes(b"?")
+        self.assertIn("unknown artifact l4h-new.efi", self.generate().stderr)
+        (self.release / "l4h-new.efi").unlink()
+        self.assertNotEqual(self.generate(epoch="").returncode, 0)
+
+    def test_good_hash(self):
+        manifest = self.manifest()
+        self.assertEqual(self.fetch("l4h-generic.efi", manifest), b"l4h-generic.efi" * 3)
+        # Downloaded from the release's tag.
+        with patch.object(installer, "run", side_effect=lambda *a: shutil.copyfile(
+                self.release / "l4h-fl4.efi", a[a.index("--output") + 1])) as run:
+            self.assertEqual(self.fetch("l4h-fl4.efi", manifest, artifacts=False), b"l4h-fl4.efi" * 3)
+        self.assertTrue(run.call_args[0][-1].endswith("/releases/download/vtest/l4h-fl4.efi"))
+        # With SHA256SUMS too, when they agree.
+        sums = self.root / "SHA256SUMS"
+        sums.write_text(installer.digest(self.release / "l4h-generic.efi") + "  l4h-generic.efi\n")
+        self.assertEqual(self.fetch("l4h-generic.efi", manifest, sums), b"l4h-generic.efi" * 3)
+
+    def test_bad_hash(self):
+        manifest = self.manifest()
+        (self.release / "l4h-generic.efi").write_bytes(b"l4h-generic.efX" * 3)
+        with self.assertRaisesRegex(installer.Incompatible, "l4h-generic.efi: download checksum mismatch"):
+            self.fetch("l4h-generic.efi", manifest)
+        (self.release / "l4h-generic.efi").write_bytes(b"l4h-generic.efi" * 4)
+        with self.assertRaisesRegex(installer.Incompatible, "download size mismatch"):
+            self.fetch("l4h-generic.efi", manifest)
+        manifest = self.manifest()
+        sums = self.root / "SHA256SUMS"
+        sums.write_text("0" * 64 + "  l4h-generic.efi\n")
+        with self.assertRaisesRegex(installer.Incompatible, "disagree"):
+            self.fetch("l4h-generic.efi", manifest, sums)
+        data = json.loads(manifest.read_text())
+        data["architectures"]["x86_64"]["l4h-generic.efi"]["sha256"] = "XYZ"
+        manifest.write_text(json.dumps(data))
+        with self.assertRaisesRegex(installer.Incompatible, "invalid manifest entry"):
+            self.fetch("l4h-generic.efi", manifest)
+
+    def test_missing_entry(self):
+        manifest = self.manifest()
+        (self.release / "l4h-xapic-nopcid.efi").write_bytes(b"x")
+        with self.assertRaisesRegex(installer.Incompatible, "missing/duplicate manifest entry for l4h-xapic-nopcid.efi"):
+            self.fetch("l4h-xapic-nopcid.efi", manifest)
+        data = json.loads(manifest.read_text())
+        data["architectures"]["aarch64"]["l4h-generic.efi"] = data["architectures"]["x86_64"]["l4h-generic.efi"]
+        manifest.write_text(json.dumps(data))
+        with self.assertRaisesRegex(installer.Incompatible, "missing/duplicate manifest entry"):
+            self.fetch("l4h-generic.efi", manifest)
+        with self.assertRaisesRegex(installer.Incompatible, "no manifest.json or SHA256SUMS"):
+            self.fetch("l4h-generic.efi")
+        manifest.write_text(json.dumps(dict(schema=2, architectures={})))
+        with self.assertRaisesRegex(installer.Incompatible, "unknown format"):
+            self.fetch("l4h-generic.efi", manifest)
+
+    def test_downloaded_manifest_is_the_tags(self):
+        manifest = self.manifest(version="vother")
+        with patch.object(installer, "run") as run:
+            with self.assertRaisesRegex(installer.Incompatible, "manifest.json is for vother, not vtest"):
+                self.fetch("l4h-generic.efi", manifest, artifacts=False)
+        run.assert_not_called()
+        # A local artifact directory may be a build of its own name.
+        self.assertEqual(self.fetch("l4h-generic.efi", manifest), b"l4h-generic.efi" * 3)
+
+    def test_bootstrap_checks_the_dom0_package(self):
+        bootstrap = (ROOT / "tools/install.sh").read_text().split("<<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
+        archive = self.release / "l4h-dom0-x86_64.tar.xz"
+        with tarfile.open(archive, "w:xz") as tar:
+            info = tarfile.TarInfo("l4h-dom0-x86_64/install/install.py")
+            tar.addfile(info, io.BytesIO(b""))
+        (self.release / "SHA256SUMS").write_text(installer.digest(archive) + "  " + archive.name + "\n")
+        for kind in ("good", "no-manifest", "bad", "missing"):
+            with self.subTest(kind=kind):
+                manifest = self.release / "manifest.json"
+                manifest.unlink(missing_ok=True)
+                shutil.rmtree(self.release / "l4h-dom0-x86_64", ignore_errors=True)
+                if kind != "no-manifest":
+                    text = self.generate().stdout
+                    data = json.loads(text)
+                    if kind == "bad":
+                        data["architectures"]["x86_64"][archive.name]["sha256"] = "0" * 64
+                    if kind == "missing":
+                        del data["architectures"]["x86_64"][archive.name]
+                    manifest.write_text(json.dumps(data))
+                result = subprocess.run([sys.executable, "-c", bootstrap, str(self.release)], capture_output=True, text=True)
+                if kind in ("good", "no-manifest"):
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                else:
+                    self.assertIn("mismatched in manifest.json", result.stderr)
+
+
 class UpdateChecks:
     """The same update contract on both firmware layouts."""
 

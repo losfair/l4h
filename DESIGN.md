@@ -5703,7 +5703,18 @@ injects these failures in a host built with `L4H_TEST_INJECT=1`;
     `vmlinux`, plus `l4h-hvm.elf` on aarch64), with the source commit in
     `fl4-revision`;
   - `l4h-attest.py`, the attestation verifier (§10.2);
-  - `l4h-manual.pdf`, the user manual.
+  - `l4h-manual.pdf`, the user manual;
+  - `manifest.json` (`tools/release-manifest.py`): every artifact above,
+    grouped by architecture (`x86_64`, `aarch64`, `any`), with its kind
+    (`efi`, `bios`, `dom0`, `debug`, `attest-verifier`, `manual`), kernel
+    variant where it has one, SHA-256 and size, and the release's version
+    and `SOURCE_DATE_EPOCH` (sorted keys, no other time; `SHA256SUMS` lists
+    it too, so `tools/check-reproducible.sh` compares it). The installer
+    verifies what it fetches against it (`--manifest`, or `manifest.json`
+    in `--artifacts`) and `SHA256SUMS`, whichever it has, refusing a
+    downloaded manifest of another version; the x86_64 dom0 package's
+    `install/install.py` is the installer and updater. Downstream image
+    builders verify artifacts by it instead of a hash table of their own.
 - **Version.** Host builds use `L4H_VERSION` when set, otherwise `git
   describe --tags --match 'v*' --always --dirty`, or `unknown` without Git
   metadata; release builds set it to the tag. `l4hctl version` appends the
