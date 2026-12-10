@@ -169,4 +169,11 @@ fn smt_width_from_cpuid() {
     no_topoext[2].1[2] = 0;
     assert_eq!(smt_shift(cpuid(&no_topoext)), None);
     assert_eq!(smt_shift(cpuid(&[vendor(0x16, INTEL)])), None);
+    // A hybrid CPU (07H EDX[15]): its E-cores may have another width than
+    // the boot CPU's P-core, whatever 1F says here.
+    let hybrid = [vendor(0x20, INTEL), (7, [0, 0, 0, 1 << 15]), (0x1f, [1, 2, 0x100, 0]), (0xb, [1, 2, 0x100, 0])];
+    assert_eq!(smt_shift(cpuid(&hybrid)), None);
+    let mut uniform = hybrid;
+    uniform[1].1[3] = 0;
+    assert_eq!(smt_shift(cpuid(&uniform)), Some(1));
 }

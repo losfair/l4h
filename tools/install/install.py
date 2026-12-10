@@ -82,6 +82,33 @@ def cpu_count(cpulist):
     return count
 
 
+def cpu_numbers(cpulist):
+    """The CPU numbers of a sysfs list such as 0-15,32-47."""
+    numbers = []
+    for part in cpulist.strip().split(","):
+        if part:
+            first, _, last = part.partition("-")
+            numbers.extend(range(int(first), int(last or first) + 1))
+    return numbers
+
+
+def cpu_topology(cpuinfo, node_lists):
+    """Each CPU Linux shows, as a dict of its APIC ID, physical core
+    (package, core id: its SMT siblings share it) and NUMA node, from
+    /proc/cpuinfo and each node's sysfs cpulist (`node_lists`: node ->
+    list). A CPU without a core id is its own core."""
+    node_of = {cpu: node for node, text in node_lists.items() for cpu in cpu_numbers(text)}
+    cpus = []
+    for block in re.split(r"\n\s*\n", cpuinfo):
+        fields = dict((k.strip(), v.strip()) for k, _, v in (line.partition(":") for line in block.splitlines()) if k.strip())
+        if "processor" not in fields or "apicid" not in fields:
+            continue
+        number = int(fields["processor"])
+        core = (fields.get("physical id"), fields.get("core id")) if "core id" in fields else ("cpu", number)
+        cpus.append(dict(apic=int(fields["apicid"]), core=core, node=node_of.get(number, 0)))
+    return cpus
+
+
 def boot_state(text):
     def field(name):
         match = re.search(r"^" + name + r":\s*([0-9A-Fa-f,]+)$", text, re.M)
@@ -558,11 +585,16 @@ class Preflight:
         mk_configuration takes them."""
         need(plan["firmware"] == "uefi", "--partitions needs UEFI: the BIOS release has no multikernel boot")
         # Each NUMA node's CPUs (a memory-only node has none).
-        nodes = {int(p.name[4:]): cpu_count((p / "cpulist").read_text() if (p / "cpulist").is_file() else "")
-                 for p in self.path("/sys/devices/system/node").glob("node[0-9]*")}
+        node_lists = {int(p.name[4:]): (p / "cpulist").read_text() if (p / "cpulist").is_file() else ""
+                      for p in self.path("/sys/devices/system/node").glob("node[0-9]*")}
+        nodes = {n: cpu_count(text) for n, text in node_lists.items()}
+        cpuinfo = self.path("/proc/cpuinfo")
+        cpuinfo = cpuinfo.read_text() if cpuinfo.is_file() else ""
         if not nodes:
-            cpuinfo = self.path("/proc/cpuinfo")
-            nodes = {0: len(re.findall(r"^processor\s*:", cpuinfo.read_text(), re.M)) if cpuinfo.is_file() else 0}
+            nodes = {0: len(re.findall(r"^processor\s*:", cpuinfo, re.M))}
+        # Each CPU's APIC ID and physical core, for the checks the shim
+        # makes on whole cores and first CPUs.
+        cpus = cpu_topology(cpuinfo, node_lists) or None
         devices, groups = [], {}
         for p in sorted(self.path("/sys/bus/pci/devices").glob("0000:*")):
             cls = int((p / "class").read_text().strip(), 16)
@@ -578,7 +610,7 @@ class Preflight:
         for d in devices:
             d["group"] = groups[d["group"]]
         taken = {plan["boot_disk"]} | {n["bdf"] for n in plan["uplinks"]}
-        return mk_configuration(self.args.partitions, nodes, devices, taken)
+        return mk_configuration(self.args.partitions, nodes, devices, taken, cpus)
 
     def update(self):
         """Update an existing deployment without reinterpreting dom0 as its host."""
@@ -799,7 +831,42 @@ def cpu_groups(partitions, nodes):
     return groups
 
 
-def mk_configuration(partitions, nodes, devices, taken):
+# The APIC ID a partition's first CPU, which takes its devices' MSIs,
+# may have: an 8-bit MSI destination, 0xff being the broadcast (as
+# boot/l4h-mkshim and l4hctl mk-check check).
+PARTITION_MAX_FIRST_APIC = 254
+
+
+def partition_cpus(partitions, groups, cpus):
+    """Each partition's CPUs (dicts as cpu_topology makes them) as the shim
+    will give them: a partition with nodes, their CPUs; without (the even
+    split), whole physical cores in APIC ID order, the boot CPU's (the
+    lowest APIC ID's) first, the first partitions one core more each until
+    none is left over. Raises Incompatible for a split that leaves a
+    partition no core."""
+    by_apic = sorted(cpus, key=lambda c: c["apic"])
+    if any(groups):
+        return [[c for c in by_apic if c["node"] in g] for g in groups]
+    cores = []
+    for c in by_apic:
+        same = next((core for core in cores if core[0]["core"] == c["core"]), None)
+        if same is None:
+            cores.append([c])
+        else:
+            same.append(c)
+    if len(cores) < partitions:
+        raise Incompatible("--partitions {}: the machine has {} physical cores, and the shim gives every partition "
+                           "whole cores".format(partitions, len(cores)))
+    share, extra = divmod(len(cores), partitions)
+    out, i = [], 0
+    for k in range(partitions):
+        n = share + (1 if k < extra else 0)
+        out.append([c for core in cores[i:i + n] for c in core])
+        i += n
+    return out
+
+
+def mk_configuration(partitions, nodes, devices, taken, cpus=None):
     """l4h-mk.conf for --partitions (DESIGN.md §11.4): partition 0 keeps the
     installed system; each other partition gets one NVMe controller and one
     NIC of its own, from its NUMA nodes where it has them, and every
@@ -814,7 +881,10 @@ def mk_configuration(partitions, nodes, devices, taken):
 
     nodes: NUMA node number -> its CPU count; devices: dicts with bdf, cls,
     node and optionally group; taken: BDFs partition 0 uses (its boot disk
-    and uplinks)."""
+    and uplinks); cpus: each CPU's APIC ID, physical core and node
+    (cpu_topology), if known, to check what the shim will: whole cores for
+    an even split, at most PARTITION_MAX_CPUS each, and each partition's
+    first CPU an APIC ID an MSI can name."""
     need(2 <= partitions <= 8, "--partitions must be 2 to 8")
     # No CPUs at all is a machine whose CPUs Linux does not show: the shim
     # checks at boot.
@@ -829,6 +899,16 @@ def mk_configuration(partitions, nodes, devices, taken):
                                ", ".join("{}: {}".format(n, c) for n, c in sorted(nodes.items())),
                                "try --partitions {}".format(fits[0]) if fits else
                                "write l4h-mk.conf by hand with CPU ranges (DESIGN.md §11.4)"))
+    if cpus:
+        for k, part in enumerate(partition_cpus(partitions, groups, cpus)):
+            need(part, "--partitions {}: partition {} would have no CPU".format(partitions, k))
+            need(len(part) <= PARTITION_MAX_CPUS,
+                 "--partitions {}: partition {} would have {} CPUs in whole cores, more than its kernel starts ({})".format(
+                     partitions, k, len(part), PARTITION_MAX_CPUS))
+            first = min(c["apic"] for c in part)
+            need(first <= PARTITION_MAX_FIRST_APIC,
+                 "--partitions {}: partition {}'s first CPU has APIC ID {}, but device interrupts reach APIC IDs "
+                 "up to {} only".format(partitions, k, first, PARTITION_MAX_FIRST_APIC))
     free = [d for d in sorted(devices, key=lambda d: d["bdf"])
             if d["bdf"] not in taken and set(d.get("group", ())) <= {d["bdf"]}]
     lines = ["# Generated by the L4H Linux installer (--partitions {}).".format(partitions),

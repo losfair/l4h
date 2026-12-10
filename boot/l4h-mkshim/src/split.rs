@@ -47,10 +47,15 @@ impl Nodes {
 /// number the threads of one physical core.  Read as root reads it
 /// (host/l4h-task/src/topology.rs): CPUID leaf 1F, else 0B, at the SMT
 /// level (EAX[4:0]); else, on AMD Zen and later, 8000_001E's threads per
-/// core.  None if CPUID does not say: which CPUs are siblings is then
-/// unknown.  `cpuid(leaf, subleaf)` is [EAX, EBX, ECX, EDX].
+/// core.  None if CPUID does not say, or on a hybrid CPU (CPUID 07H
+/// EDX[15]), whose other kind of core may have another SMT width than the
+/// one this runs on: which CPUs are siblings is then unknown.
+/// `cpuid(leaf, subleaf)` is [EAX, EBX, ECX, EDX].
 pub fn smt_shift(cpuid: impl Fn(u32, u32) -> [u32; 4]) -> Option<u32> {
     let vendor = cpuid(0, 0);
+    if vendor[0] >= 7 && cpuid(7, 0)[3] & 1 << 15 != 0 {
+        return None;
+    }
     for leaf in [0x1f, 0x0b] {
         if vendor[0] >= leaf {
             let [eax, ebx, ecx, _] = cpuid(leaf, 0);

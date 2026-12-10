@@ -927,10 +927,10 @@ enum l4h_vm_state {
 #define L4H_SMT_EXCLUSIVE		2u	/* leased whole cores, one vCPU each */
 #define L4H_SMT_EXCLUSIVE_PAIRED	3u	/* leased whole cores, two vCPUs each */
 /* L4H_CTL_VM_CREATE args[5]: the VM's own SMT policy, L4H_SMT_* + 1 at
- * this shift (0: the node's); L4H_SMT_NO_SHARING is refused (-EINVAL), a
- * lease on a host whose CPU topology is unverified fails with -ENODEV (the
- * node then shares cores whatever its smt_policy), and one that finds too
- * few free whole cores fails with -ENOSPC. */
+ * this shift (0: the node's); L4H_SMT_NO_SHARING is refused (-EINVAL); on
+ * a host whose CPU topology is unverified any VM whose policy, its own or
+ * the node's, is not L4H_SMT_SHARED fails with -ENODEV; and a lease that
+ * finds too few free whole cores fails with -ENOSPC. */
 #define L4H_VM_CREATE_SMT_SHIFT	1
 #define L4H_VM_CREATE_SMT	(7u << L4H_VM_CREATE_SMT_SHIFT)
 /* struct l4h_ctl_vm flags. */
