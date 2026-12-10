@@ -141,18 +141,6 @@ elif firmware != "uefi":
         curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
             --retry 3 -o "$work/$arg" "$url/$arg"
     done
-    # manifest.json lists each artifact's SHA-256 and size. A release whose
-    # SHA256SUMS lists it must have it, verified below: a failed download is
-    # fatal, not a fallback. Only releases before it, whose SHA256SUMS does
-    # not list it, go without.
-    local -a manifest=()
-    if grep -Eq '^[0-9a-f]{64}[[:space:]]+manifest\.json[[:space:]]*$' "$work/SHA256SUMS"; then
-        curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
-            --retry 3 -o "$work/manifest.json" "$url/manifest.json" || {
-            echo 'l4h: cannot download manifest.json, which SHA256SUMS lists' >&2; return 1;
-        }
-        manifest=(--manifest "$work/manifest.json")
-    fi
     # Verify before executing anything from the release. Extract only regular
     # files/directories beneath the package prefix; never trust archive paths.
     python3 - "$work" <<'PY'
@@ -172,23 +160,6 @@ with (work / name).open('rb') as stream:
         digest.update(block)
 if hashes != [digest.hexdigest()]:
     sys.exit('l4h: dom0 package checksum missing, duplicated or mismatched')
-# A manifest.json SHA256SUMS lists must be there and match; one it does not
-# list (a release before it) must not be.
-listed = [parts[0] for parts in lines if len(parts) == 2 and parts[1] == 'manifest.json']
-if listed or (work / 'manifest.json').exists():
-    if len(listed) != 1 or not (work / 'manifest.json').is_file():
-        sys.exit('l4h: manifest.json missing, or its checksum missing or duplicated in SHA256SUMS')
-    if hashlib.sha256((work / 'manifest.json').read_bytes()).hexdigest() != listed[0]:
-        sys.exit('l4h: manifest.json checksum mismatched')
-    import json
-    try:
-        manifest = json.loads((work / 'manifest.json').read_text())
-        entries = [files[name] for files in manifest['architectures'].values() if name in files]
-    except (ValueError, KeyError, TypeError, AttributeError):
-        sys.exit('l4h: unreadable manifest.json')
-    if (len(entries) != 1 or not isinstance(entries[0], dict) or entries[0].get('sha256') != digest.hexdigest()
-            or entries[0].get('size') != (work / name).stat().st_size):
-        sys.exit('l4h: dom0 package missing, duplicated or mismatched in manifest.json')
 with tarfile.open(work / name, 'r:xz') as archive:
     seen = set()
     for item in archive:
@@ -211,7 +182,7 @@ PY
         echo "l4h: $release predates the Linux installer; choose a newer release" >&2; return 1;
     }
     python3 "$work/l4h-dom0-x86_64/install/install.py" \
-        --release "$release" --checksums "$work/SHA256SUMS" "${manifest[@]}" "${args[@]}"
+        --release "$release" --checksums "$work/SHA256SUMS" "${args[@]}"
     rm -rf -- "$work"
     trap - EXIT
 }

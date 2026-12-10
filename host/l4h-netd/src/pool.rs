@@ -163,6 +163,12 @@ impl Pool {
         BACKLOGS + (self.chunks - CHUNKS) / RESERVED
     }
 
+    /// Whether the pool has reserves for `ports` guest ports' backlogs and
+    /// every uplink's: netd adds a port only if so.
+    pub fn has_room_for(&self, ports: usize) -> bool {
+        ports + net::MAX_UPLINKS <= self.backlogs()
+    }
+
     /// Root has mapped `steps` steps of chunks (net::pool_grow_va): add
     /// those not added yet to the free list, each a reserve more.  The
     /// steps are root's word, bounded here; the pool never shrinks.

@@ -9,6 +9,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use l4hctl::*;
 
 mod mkcheck;
+mod split;
 
 struct CreateOpts {
     name: String,
@@ -163,9 +164,13 @@ const USAGE: &str = "usage: l4hctl <command>
                                where `create --hvm` loads these files in a
                                VM of MB: the addresses in its launch digest
                                (tools/l4h-attest.py measure --hvm)
-  mk-check [L4H-MK.CONF]       check a multikernel split against this
+  mk-check [--xapic] [L4H-MK.CONF]
+                               check a multikernel split against this
                                machine, from native Linux (default
-                               /boot/efi/l4h/l4h-mk.conf)
+                               /boot/efi/l4h/l4h-mk.conf); --xapic for the
+                               xAPIC kernel variants
+  mk-check --cpus              the machine's CPUs as the split counts them
+                               (MADT order, APIC ID, SRAT domain, Linux node)
   rtc-set [UNIX_SECONDS]       set the machine RTC in UTC (default: dom0's
                                current time, e.g. after NTP synchronizes)
   dashboard-title [TITLE]      text of the title bar on the host's screen

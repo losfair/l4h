@@ -10,7 +10,7 @@ use l4h_host::fixed::{ArrayVec, Scratch};
 use l4h_host::{GUEST_EXTRA_REFILLS, errno::{EIO, EINVAL, ENOENT, Errno}};
 
 use crate::guest::{Guest, State, Vcpu};
-use crate::{HostInfo, Vmmgr};
+use crate::{HostInfo, MAX_GUESTS, Vmmgr};
 
 #[path = "sched/budget.rs"]
 pub mod budget;
@@ -19,25 +19,22 @@ mod policy;
 pub use policy::Smt;
 use crate::topology;
 
+/// Each policy's abi::SMT_* value, the one table both directions read.
+const SMT_ABI: [(u64, Smt); 4] = [
+    (l4h_abi::SMT_SHARED, Smt::Shared),
+    (l4h_abi::SMT_NO_SHARING, Smt::NoSharing),
+    (l4h_abi::SMT_EXCLUSIVE, Smt::Exclusive { paired: false }),
+    (l4h_abi::SMT_EXCLUSIVE_PAIRED, Smt::Exclusive { paired: true }),
+];
+
 /// The policy of an abi::SMT_* value.
 pub fn smt_of(v: u64) -> Option<Smt> {
-    match v {
-        l4h_abi::SMT_SHARED => Some(Smt::Shared),
-        l4h_abi::SMT_NO_SHARING => Some(Smt::NoSharing),
-        l4h_abi::SMT_EXCLUSIVE => Some(Smt::Exclusive { paired: false }),
-        l4h_abi::SMT_EXCLUSIVE_PAIRED => Some(Smt::Exclusive { paired: true }),
-        _ => None,
-    }
+    SMT_ABI.iter().find(|&&(a, _)| a == v).map(|&(_, s)| s)
 }
 
 /// The abi::SMT_* value of a policy.
 pub fn smt_abi(s: Smt) -> u64 {
-    match s {
-        Smt::Shared => l4h_abi::SMT_SHARED,
-        Smt::NoSharing => l4h_abi::SMT_NO_SHARING,
-        Smt::Exclusive { paired: false } => l4h_abi::SMT_EXCLUSIVE,
-        Smt::Exclusive { paired: true } => l4h_abi::SMT_EXCLUSIVE_PAIRED,
-    }
+    SMT_ABI.iter().find(|&&(_, p)| p == s).map(|&(a, _)| a).expect("every policy has an ABI value")
 }
 
 /// `info` with the node's SMT policy (VmmgrConfig::smt_policy, abi::SMT_*;
@@ -61,11 +58,8 @@ pub fn host_policy(mut info: HostInfo, raw: u64, host_cpus: u128) -> HostInfo {
             shared with another partition): guests under it will be refused", info.smt);
     }
     let service = policy::whole_cores(&info.topology, info.service_cpus);
+    // Root keeps at most half the cores for services (service.rs).
     info.usable = policy::usable(&info.topology, info.smt) & !service;
-    if info.usable == 0 {
-        // Never happens (root reserves at most half the cores): fail open.
-        info.usable = policy::usable(&info.topology, info.smt);
-    }
     info.reserved = policy::whole_cores(&info.topology, 1 | host_cpus) | service;
     info
 }
@@ -91,131 +85,6 @@ pub fn smt_for(info: &HostInfo, own: Option<Smt>, dom0: bool) -> Result<Smt, Err
 pub const BALANCE_MS: u64 = 100;
 /// A vCPU that moved stays put for this many periods.
 const COOLDOWN: u32 = 10;
-
-/// The CPU vmmgr runs on (root spawns it on CPU 0), and returns to after
-/// reading contexts elsewhere.
-const HOME: usize = 0;
-
-/// Read what the contexts of every running guest's vCPUs, and of every
-/// VMM that can run, consumed since they were last read, into
-/// Vcpu::consumed and Guest::vmm_consumed.
-///
-/// Reading a context whose thread runs on another CPU stalls that CPU
-/// (a synchronous IPI, under the kernel lock, and a VM exit for a vCPU in
-/// guest mode): on a large host, one or two per CPU and balancer period.
-/// Where a context likely runs (policy::batch_cpus), vmmgr instead moves
-/// its own context there, reads that CPU's contexts locally, and goes on
-/// to the next, then home: each move interrupts its CPU once without
-/// anyone waiting for it, and one TLB-bitmap flush of vmmgr's VSpace at
-/// the end reaches the CPUs visited in one parallel round, instead of a
-/// round trip each, one after the other, under the kernel lock.
-/// The contexts are grouped by CPU once (counting sort into CONTEXTS), so
-/// the reads take one pass over the contexts and one over the CPUs.
-/// Fail-open: a CPU it cannot go to is read from afar.  If it cannot get
-/// home it says so (STRANDED), and the next period tries to go home first,
-/// before any visit, and again after them if that failed too.
-fn read_consumption(h: &mut Vmmgr) {
-    let contexts = h.guests.iter().flatten().flat_map(|g| {
-        let vmm = g.vmm_limits.filter(|_| active(g)).map(|(core, _)| (core, g.vmm_usage));
-        let vcpus = g.vcpus.iter().filter(move |_| g.state == State::Running).map(|v| (v.core, v.usage));
-        vmm.into_iter().chain(vcpus)
-    });
-    let visit = policy::batch_cpus(contexts, HOME) & cpu_mask(h.info.cores);
-    let own = crate::slot::SELF_SC.cap();
-    let go = |info: &HostInfo, cpu: usize| info.sched_control(cpu)
-        .sched_control_configure_flags(own, info.timeslice_us, info.timeslice_us, 0, 0, 0);
-    CONTEXTS.with(|(ctx, start)| {
-        group_by_cpu(h, ctx, start);
-        let bucket = |cpu: usize| start[cpu] as usize..start[cpu + 1] as usize;
-        let mut done = 0u128;
-        // Left away by the last period: home before anything else.
-        let mut away = false;
-        if STRANDED.load(core::sync::atomic::Ordering::Relaxed) {
-            match go(&h.info, HOME) {
-                Ok(()) => {
-                    STRANDED.store(false, core::sync::atomic::Ordering::Relaxed);
-                    crate::vspace::flush_tlb_bitmap(crate::slot::VSPACE.cap());
-                }
-                Err(_) => away = true,
-            }
-        }
-        for cpu in (0..h.info.cores).filter(|&c| visit & 1 << c != 0) {
-            if go(&h.info, cpu).is_err() { continue; }
-            away = true;
-            read_contexts(h, &ctx[bucket(cpu)]);
-            done |= 1 << cpu;
-        }
-        if away {
-            let home = go(&h.info, HOME);
-            if let Err(e) = home {
-                l4h_rt::log!("l4h-vmmgr: balancer: cannot return to CPU {}: {:?}", HOME, e);
-            }
-            STRANDED.store(home.is_err(), core::sync::atomic::Ordering::Relaxed);
-            // Its VSpace ran on those CPUs: unmaps need not interrupt them.
-            crate::vspace::flush_tlb_bitmap(crate::slot::VSPACE.cap());
-        }
-        for cpu in (0..topology::MAX_CPUS).filter(|&c| done & 1 << c == 0) {
-            read_contexts(h, &ctx[bucket(cpu)]);
-        }
-    });
-}
-
-/// vmmgr could not return to HOME after reading elsewhere (read_consumption).
-static STRANDED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-
-/// A context read_consumption reads: guest `guest`'s vCPU `vcpu` (both of
-/// its contexts), or its VMM's (VMM_CONTEXT).
-#[derive(Clone, Copy)]
-struct Context { guest: u8, vcpu: u8 }
-const VMM_CONTEXT: u8 = u8::MAX;
-const MAX_CONTEXTS: usize = crate::MAX_GUESTS * (l4h_abi::MAX_VCPUS + 1);
-const _: () = assert!(crate::MAX_GUESTS <= u8::MAX as usize && l4h_abi::MAX_VCPUS < VMM_CONTEXT as usize);
-/// The contexts by CPU: CPU c's are [start[c], start[c + 1]).  Too large
-/// for the stack, as SAMPLES.
-static CONTEXTS: Scratch<([Context; MAX_CONTEXTS], [u32; topology::MAX_CPUS + 1])> =
-    Scratch::new(([Context { guest: 0, vcpu: 0 }; MAX_CONTEXTS], [0; topology::MAX_CPUS + 1]));
-
-/// Fill `ctx` and `start` with the contexts to read (those of running
-/// guests' vCPUs, and of VMMs that can run), grouped by CPU.
-fn group_by_cpu(h: &Vmmgr, ctx: &mut [Context; MAX_CONTEXTS], start: &mut [u32; topology::MAX_CPUS + 1]) {
-    let each = |f: &mut dyn FnMut(usize, Context)| {
-        for g in h.guests.iter().flatten() {
-            if active(g) {
-                f(g.vmm_limits.expect("VMM limits").0, Context { guest: g.id as u8, vcpu: VMM_CONTEXT });
-            }
-            if g.state != State::Running { continue; }
-            for (v, vcpu) in g.vcpus.iter().enumerate() {
-                f(vcpu.core, Context { guest: g.id as u8, vcpu: v as u8 });
-            }
-        }
-    };
-    let mut next = [0u32; topology::MAX_CPUS + 1];
-    each(&mut |cpu, _| next[cpu + 1] += 1);
-    for c in 0..topology::MAX_CPUS {
-        next[c + 1] += next[c];
-    }
-    *start = next;
-    each(&mut |cpu, c| {
-        ctx[next[cpu] as usize] = c;
-        next[cpu] += 1;
-    });
-}
-
-/// Read `contexts` into Vcpu::consumed and Guest::vmm_consumed.
-fn read_contexts(h: &mut Vmmgr, contexts: &[Context]) {
-    for c in contexts {
-        let Some(g) = h.guests[c.guest as usize].as_mut() else { continue };
-        if c.vcpu == VMM_CONTEXT {
-            g.vmm_consumed = g.vmm.as_ref().map_or(0, |vmm| consumed(vmm.sc));
-        } else if let Some(v) = g.vcpus.get_mut(c.vcpu as usize) {
-            v.consumed = [consumed(v.sc_k), v.sc_u.map_or(0, consumed)];
-        }
-    }
-}
-
-fn cpu_mask(cores: usize) -> u128 {
-    if cores >= 128 { u128::MAX } else { (1u128 << cores) - 1 }
-}
 
 pub fn consumed(sc: sel4::cap::SchedContext) -> u64 {
     let r = sel4::with_ipc_buffer_mut(|ipc| ipc.inner_mut().seL4_SchedContext_Consumed(sc.bits()));
@@ -636,10 +505,10 @@ pub fn set_cap(h: &mut Vmmgr, gid: usize, cap_pct: u32) -> Result<(), Errno> {
     Ok(())
 }
 
-const _: () = assert!(crate::MAX_GUESTS <= policy::MAX_GUESTS);
 const _: () = assert!(crate::MAX_GUESTS <= u128::BITS as usize);
-// policy::swap_moves keeps a guest's moved vCPUs in a u128.
-const _: () = assert!(l4h_abi::MAX_VCPUS <= u128::BITS as usize);
+// policy::place numbers every vCPU of a guest (it truncated at 64 when
+// abi::MAX_VCPUS grew past it), and swap_moves keeps them in a u128.
+const _: () = assert!(l4h_abi::MAX_VCPUS <= policy::MAX_VCPUS);
 const _: () = assert!(sel4::sel4_cfg_usize!(MAX_NUM_NODES) <= topology::MAX_CPUS);
 
 /// The balancer's samples, one per vCPU: too large for root's stack
@@ -690,7 +559,6 @@ pub fn balance(h: &mut Vmmgr, elapsed_us: u64, now: u64) {
         return;
     }
     let tsc_mhz = (h.info.tsc_hz / 1_000_000).max(1);
-    read_consumption(h);
     let backgrounds = counts(h);
     let mut vmm_used = [0; crate::MAX_GUESTS];
     let mut vmm_before = [None; crate::MAX_GUESTS];
@@ -700,7 +568,7 @@ pub fn balance(h: &mut Vmmgr, elapsed_us: u64, now: u64) {
     // PV kernels' use of each CPU (SC_K), which crowds a VMM beside an HVM
     // vCPU as other VMMs do (BoostGuard below).
     let mut core_pvk = [0u64; topology::MAX_CPUS];
-    let mut may = [0u128; policy::MAX_GUESTS];
+    let mut may = [0u128; MAX_GUESTS];
     let leases = policy::whole_cores(&h.info.topology, leased(h, None));
     for g in h.guests.iter().flatten() {
         may[g.id] = allowed(h, g, if g.smt.exclusive() { 0 } else { leases });
@@ -708,8 +576,8 @@ pub fn balance(h: &mut Vmmgr, elapsed_us: u64, now: u64) {
     let migration = SAMPLES.with(|sample| {
         sample.clear();
         for g in h.guests.iter_mut().flatten() {
-            // read_consumption read only the VMMs that can run.
-            let cv = if active(g) { core::mem::take(&mut g.vmm_consumed) } else { 0 };
+            // Only a VMM that can run has run since its last read.
+            let cv = if active(g) { g.vmm.as_ref().map_or(0, |vmm| consumed(vmm.sc)) } else { 0 };
             vmm_used[g.id] = cv;
             vmm_before[g.id] = g.vmm_limits.map(|(_, p)| p);
             if active(g) {
@@ -732,7 +600,7 @@ pub fn balance(h: &mut Vmmgr, elapsed_us: u64, now: u64) {
                 let page = g.event_page(v);
                 let has_vmm = v == 0 && active(g);
                 let old = if has_vmm { g.vmm_limits.expect("VMM limits").1 } else { plan(&h.info, g, v, false, 0) };
-                let [ck, cu] = core::mem::take(&mut g.vcpus[v].consumed);
+                let (ck, cu) = (consumed(g.vcpus[v].sc_k), g.vcpus[v].sc_u.map_or(0, consumed));
                 let c = ck + cu;
                 if g.vcpus[v].sc_u.is_some() {
                     core_pvk[g.vcpus[v].core] += ck;
@@ -921,8 +789,10 @@ fn publish_capacity(h: &mut Vmmgr, elapsed_us: u64, vmm_used: &[u64; crate::MAX_
     let topology = &h.info.topology;
     let mut total_cpu = [0u64; topology::MAX_CPUS];
     let mut total_phys = [0u64; topology::MAX_CPUS];
-    SAMPLES.with(|sample| {
+    // Each guest's samples (balance pushes them guest by guest).
+    let spans = SAMPLES.with(|sample| {
         for s in sample.iter() { total_cpu[s.cpu] += s.used; }
+        policy::spans(sample)
     });
     for g in h.guests.iter().flatten().filter(|g| active(g)) {
         total_cpu[g.vmm_limits.expect("VMM limits").0] += vmm_used[g.id];
@@ -931,8 +801,9 @@ fn publish_capacity(h: &mut Vmmgr, elapsed_us: u64, vmm_used: &[u64; crate::MAX_
     for g in h.guests.iter_mut().flatten().filter(|g| g.state == State::Running) {
         let mut own_cpu = [0u64; topology::MAX_CPUS];
         let mut own_phys = [0u64; topology::MAX_CPUS];
+        let (start, end) = spans[g.id];
         SAMPLES.with(|sample| {
-            for s in sample.iter().filter(|s| s.guest == g.id) { own_cpu[s.cpu] += s.used; }
+            for s in &sample[start as usize..end as usize] { own_cpu[s.cpu] += s.used; }
         });
         if active(g) { own_cpu[g.vmm_limits.expect("VMM limits").0] += vmm_used[g.id]; }
         for (c, &t) in own_cpu.iter().enumerate().take(h.info.cores) { own_phys[topology.core(c)] += t; }

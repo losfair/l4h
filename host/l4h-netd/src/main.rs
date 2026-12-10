@@ -21,6 +21,7 @@
 mod ipfilter;
 mod link;
 mod pool;
+mod publish;
 mod steer;
 mod turns;
 mod uplink;
@@ -238,6 +239,8 @@ struct Netd {
     /// AddUplinks of each, which root reads to know a published state is
     /// the current channel's.
     uplink_gen: [u32; net::MAX_UPLINKS],
+    /// Each uplink's status as netd last published it (`uplink_status`).
+    published_uplinks: [(u64, net::LinkState); net::MAX_UPLINKS],
     links: [Option<link::Link>; net::MAX_LINKS],
     fdb: Fdb,
     /// Endpoints and steering rules.
@@ -719,28 +722,45 @@ impl Netd {
         }
     }
 
-    /// Publish the counters root reports (net::Published).
-    fn publish(&self, to: &net::Published) {
-        for (n, (u, w)) in self.uplinks.iter().zip(&to.uplinks).enumerate() {
-            let state = match u.as_ref().map(|u| u.state) {
-                None => net::UPLINK_NONE,
-                Some(uplink::State::Waiting) => net::UPLINK_WAITING,
-                Some(uplink::State::Up) => net::UPLINK_UP,
-                Some(uplink::State::Refused) => net::UPLINK_REFUSED,
-                Some(uplink::State::Broken) => net::UPLINK_BROKEN,
-            };
-            let generation = self.uplink_gen[n] as u64 & 0xff_ffff;
+    /// Uplink `n`'s state word as net::Published has it (UPLINK_* |
+    /// generation << 8), and its link.
+    fn uplink_status(&self, n: usize) -> (u64, net::LinkState) {
+        let u = self.uplinks[n].as_ref();
+        let state = match u.map(|u| u.state) {
+            None => net::UPLINK_NONE,
+            Some(uplink::State::Waiting) => net::UPLINK_WAITING,
+            Some(uplink::State::Up) => net::UPLINK_UP,
+            Some(uplink::State::Refused) => net::UPLINK_REFUSED,
+            Some(uplink::State::Broken) => net::UPLINK_BROKEN,
+        };
+        let generation = self.uplink_gen[n] as u64 & 0xff_ffff;
+        (state | generation << 8, u.map_or(net::LinkState::DOWN, |u| u.link()))
+    }
+
+    /// Whether an uplink's status is not what `publish` last wrote: root
+    /// acts on it (an offer to check, a channel to restart), so it is
+    /// published without waiting for publish::due's interval.
+    fn uplinks_changed(&self) -> bool {
+        (0..net::MAX_UPLINKS).any(|n| self.uplink_status(n) != self.published_uplinks[n])
+    }
+
+    /// Publish the counters root reports and the uplinks' status
+    /// (net::Published), when publish::due says.
+    fn publish(&mut self, to: &net::Published) {
+        for (n, w) in to.uplinks.iter().enumerate() {
+            let (state, link) = self.uplink_status(n);
             // The offer's words before the state that says they are this
             // channel's (root reads the state first, with Acquire).
-            if let Some(u) = u {
+            if let Some(u) = self.uplinks[n].as_ref() {
                 let mac = u.offer.mac6().iter().fold(0u64, |m, &b| (m << 8) | b as u64);
                 w[net::UPLINK_MAC].store(mac | (u.offer.mac_mode as u64) << 48, Ordering::Relaxed);
-                w[net::UPLINK_LINK].store(u.link().0 as u64, Ordering::Relaxed);
+                w[net::UPLINK_LINK].store(link.0 as u64, Ordering::Relaxed);
                 w[net::UPLINK_RX].store(u.rx_frames, Ordering::Relaxed);
                 w[net::UPLINK_TX].store(u.tx_frames, Ordering::Relaxed);
                 w[net::UPLINK_DROPS].store(u.drops, Ordering::Relaxed);
             }
-            w[net::UPLINK_STATE].store(state | generation << 8, Ordering::Release);
+            w[net::UPLINK_STATE].store(state, Ordering::Release);
+            self.published_uplinks[n] = (state, link);
         }
         for (p, c) in self.ports.iter().zip(&to.ports) {
             let v = p.as_ref().map_or([0; 3], |p| [p.rx_frames, p.tx_frames, p.drops]);
@@ -818,7 +838,7 @@ impl net::call::Server for Commands<'_> {
         d.remove_port(i);
         // Every backlog keeps its reserve (pool.rs): no port the pool has
         // none for, which root's growing it prevents.
-        if d.ports.iter().flatten().count() + net::MAX_UPLINKS >= d.pool.backlogs() {
+        if !d.pool.has_room_for(d.ports.iter().flatten().count() + 1) {
             return Err(EINVAL);
         }
         let chan = net::port_va(i) as *mut net::Port;
@@ -975,6 +995,7 @@ fn main(info: &'static Info) -> ! {
         uplinks: [const { None }; net::MAX_UPLINKS],
         uplink_switch: [None; net::MAX_UPLINKS],
         uplink_gen: [0; net::MAX_UPLINKS],
+        published_uplinks: [(net::UPLINK_NONE, net::LinkState::DOWN); net::MAX_UPLINKS],
         links: [const { None }; net::MAX_LINKS],
         fdb: Fdb {
             slots: unsafe { &mut *addr_of_mut!(FDB_SLOTS_MEM) },
@@ -1003,6 +1024,8 @@ fn main(info: &'static Info) -> ! {
     // ports it served, so that ports with only backlogs do not skew who
     // transmits first.
     let (mut tx_cursor, mut rx_cursor) = (0usize, 0usize);
+    // When netd last published (publish::due).
+    let mut published_at = rdtsc();
     let mut badge = ntfn.wait().1;
     loop {
         // Port kicks (their groups' bits: each port's kick word, cleared
@@ -1060,13 +1083,10 @@ fn main(info: &'static Info) -> ! {
             d.publish_links();
         }
         d.signal_clients();
-        d.publish(published);
         // Root's commands (host::mailbox), even if their signal was
         // coalesced.  Root reads the answers' count only: they are done.
         let mut cmds = Commands { d: &mut d, added: net::PortSet::EMPTY, added_uplinks: 0 };
-        if l4h_rt::mailbox::serve(|label, args, out| net::call::serve(&mut cmds, label, args, net::Sender::Root, out)) {
-            l4h_rt::mailbox::signal();
-        }
+        let answered = l4h_rt::mailbox::serve(|label, args, out| net::call::serve(&mut cmds, label, args, net::Sender::Root, out));
         let added = cmds.added;
         // A new channel's nicd may have written its offer already.
         deferred_rx |= cmds.added_uplinks;
@@ -1076,11 +1096,18 @@ fn main(info: &'static Info) -> ! {
         deferred_tx |= added;
         // With slots or uplink frames deferred, poll for notifications
         // (badge zero when idle) and come back for the rest.
-        badge = if !deferred_tx.is_empty() || deferred_rx != 0 || !d.deferred_ports.is_empty() {
-            ntfn.poll().1
-        } else {
-            ntfn.wait().1
-        };
+        let waiting = deferred_tx.is_empty() && deferred_rx == 0 && d.deferred_ports.is_empty();
+        // Only an uplink's turn changes its status.
+        let uplinks = (signalled || rx != 0) && d.uplinks_changed();
+        let now = rdtsc();
+        if publish::due(publish::Pass { waiting, commands: answered, uplinks }, now.wrapping_sub(published_at), d.tsc_hz) {
+            d.publish(published);
+            published_at = now;
+        }
+        if answered {
+            l4h_rt::mailbox::signal();
+        }
+        badge = if waiting { ntfn.wait().1 } else { ntfn.poll().1 };
     }
 }
 

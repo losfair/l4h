@@ -85,7 +85,7 @@ static LOG: host::log::Ring = host::log::Ring::new();
 static SERIAL: host::serial::Ring = host::serial::Ring::new();
 /// Partition 0's other writers' serial lanes (unused in a secondary).
 static SERIAL_LANES: host::serial::Lanes = host::serial::Lanes::new();
-pub const MAX_GUESTS: usize = 128;
+pub use host::memd::MAX_GUESTS;
 /// What root made for vmmgr's guests, by id.
 static GUESTS: StaticCell<[Option<RootGuest>; MAX_GUESTS]> = StaticCell::new([const { None }; MAX_GUESTS]);
 static OPS: StaticCell<vmmgr::Ops> = StaticCell::new([const { None }; l4h_host::vmmgr::MAX_PENDING]);

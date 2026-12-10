@@ -9,8 +9,11 @@ mod topology;
 mod budget;
 
 use policy::{Action, Sample, Smt, choose, swap_moves};
+/// The host's guests (l4h_host::memd::MAX_GUESTS), which policy.rs takes
+/// from the module that builds it.
+const MAX_GUESTS: usize = 128;
 /// Every guest may use every CPU (policy::choose's `allowed`).
-const ALL: [u128; policy::MAX_GUESTS] = [u128::MAX; policy::MAX_GUESTS];
+const ALL: [u128; MAX_GUESTS] = [u128::MAX; MAX_GUESTS];
 /// No VMM load on any CPU (policy::choose's `vmm_load`).
 const NO_VMM: [u64; topology::MAX_CPUS] = [0; topology::MAX_CPUS];
 use topology::Topology;
@@ -186,7 +189,7 @@ fn apply(t: &Topology, s: &mut [Sample], a: Action) -> Vec<(usize, usize)> {
 }
 
 /// `apply`, each guest's moves within its `allowed` CPUs.
-fn apply_in(t: &Topology, s: &mut [Sample], a: Action, allowed: &[u128; policy::MAX_GUESTS]) -> Vec<(usize, usize)> {
+fn apply_in(t: &Topology, s: &mut [Sample], a: Action, allowed: &[u128; MAX_GUESTS]) -> Vec<(usize, usize)> {
     let mut moves = Vec::new();
     match a {
         Action::IntraCore { guest, vcpu, dst, .. } => moves.push((guest, vcpu, dst)),
@@ -272,8 +275,8 @@ fn equivalent_destinations_prefer_moving_a_vcore_to_swapping_it() {
     let t = Topology::from_ids(&[0, 0, 1, 1, 2, 2]);
     // Only guest 0 may move; trading places with its idle vCore on core 1
     // would gain as much as taking the empty core 2.
-    let mut s = vcores(&t, vec![vcpu(0, 0, 0, PERIOD), vcpu(1, 0, 1, PERIOD), vcpu(0, 1, 2, 0)]);
-    s[1].movable = false;
+    let mut s = vcores(&t, vec![vcpu(0, 0, 0, PERIOD), vcpu(0, 1, 2, 0), vcpu(1, 0, 1, PERIOD)]);
+    s[2].movable = false;
     assert_eq!(choose(&t, &s, PERIOD, &NO_VMM, &ALL), Some(Action::VcoreSwap { guest: 0, ps: 0, pd: 4 }));
     assert_eq!(step(&t, &s), Some((0, 4)));
 }
@@ -353,10 +356,10 @@ fn a_busy_vcore_trades_places_with_the_guests_idle_one_as_a_whole() {
     // busy vCPU, and an idle vCore on core 2. Core 4 runs two busy vCPUs
     // of guest 2, so core 2 is the only gain.
     let t = Topology::from_ids(&[0, 0, 1, 1, 2, 2]);
-    let s = vec![vcpu(0, 0, 0, PERIOD / 2), vcpu(0, 1, 1, PERIOD / 2), vcpu(1, 0, 0, PERIOD / 2),
-        vcpu(0, 2, 2, 0), vcpu(0, 3, 3, 0), vcpu(2, 0, 4, PERIOD), vcpu(2, 1, 5, PERIOD)];
+    let s = vec![vcpu(0, 0, 0, PERIOD / 2), vcpu(0, 1, 1, PERIOD / 2), vcpu(0, 2, 2, 0), vcpu(0, 3, 3, 0),
+        vcpu(1, 0, 0, PERIOD / 2), vcpu(2, 0, 4, PERIOD), vcpu(2, 1, 5, PERIOD)];
     let mut s = vcores(&t, s);
-    s[2].movable = false;
+    s[4].movable = false;
     assert_eq!(choose(&t, &s, PERIOD, &NO_VMM, &ALL), Some(Action::VcoreSwap { guest: 0, ps: 0, pd: 2 }));
     let moved = apply(&t, &mut s, Action::VcoreSwap { guest: 0, ps: 0, pd: 2 });
     // All four vCPUs move; the busy ones each alone on a CPU of core 2,
@@ -789,7 +792,7 @@ fn strict_node_keeps_every_sibling_idle() {
         assert_eq!(t.core(v.cpu), v.cpu, "vCPU on a sibling: {}", v.cpu);
     }
     // The balancer keeps them there however busy they are.
-    let allowed = [policy::usable(&t, Smt::NoSharing); policy::MAX_GUESTS];
+    let allowed = [policy::usable(&t, Smt::NoSharing); MAX_GUESTS];
     let mut s = s;
     for step in 0..200 {
         let mut active = [0u64; topology::MAX_CPUS];
@@ -859,7 +862,7 @@ fn balancer_never_breaks_a_lease() {
     let (mut s, placed) = place_all(&t, Smt::Shared, &sizes, reserved);
     let leases: u128 = s.iter().filter(|v| placed[v.guest].is_some_and(Smt::exclusive)).fold(0, |m, v| m | 1 << v.cpu);
     let fence = policy::whole_cores(&t, leases);
-    let mut allowed = [0u128; policy::MAX_GUESTS];
+    let mut allowed = [0u128; MAX_GUESTS];
     for (g, p) in placed.iter().enumerate() {
         allowed[g] = if p.is_some_and(Smt::exclusive) { 0 } else { 0xffff & !fence };
     }
@@ -891,22 +894,36 @@ fn no_legal_move_means_no_search() {
     let t = Topology::from_ids(&[0, 0, 1, 1]);
     let s = [vcpu(0, 0, 0, PERIOD), vcpu(1, 0, 0, PERIOD)];
     assert!(choose(&t, &s, PERIOD, &NO_VMM, &ALL).is_some());
-    assert_eq!(choose(&t, &s, PERIOD, &NO_VMM, &[0; policy::MAX_GUESTS]), None);
+    assert_eq!(choose(&t, &s, PERIOD, &NO_VMM, &[0; MAX_GUESTS]), None);
     let pinned: Vec<_> = s.iter().map(|v| Sample { movable: false, ..*v }).collect();
     assert_eq!(choose(&t, &pinned, PERIOD, &NO_VMM, &ALL), None);
     // Only CPU 1 allowed: the intra-core move there, never to core 2.
-    let mut only = [0b10u128; policy::MAX_GUESTS];
+    let mut only = [0b10u128; MAX_GUESTS];
     only[0] = 0b11;
     assert!(matches!(choose(&t, &s, PERIOD, &NO_VMM, &only), Some(Action::IntraCore { dst: 1, .. })));
 }
 
+
 #[test]
-fn balancer_reads_busy_cpus_where_they_run() {
-    // (CPU, permille used): CPU 0 is home; 1 has a busy vCPU, 2 only idle
-    // ones, 3 a busy VMM and an idle vCPU, 200 is out of range.
-    let contexts = [(0, 1000), (1, 900), (2, 10), (2, 499), (3, 500), (3, 0), (200, 1000)];
-    assert_eq!(policy::batch_cpus(contexts.into_iter(), 0), 0b1010);
-    assert_eq!(policy::batch_cpus(contexts.into_iter(), 1), 0b1001);
-    assert_eq!(policy::batch_cpus([(127, 1000)].into_iter(), 0), 1 << 127);
-    assert_eq!(policy::batch_cpus(core::iter::empty(), 0), 0);
+fn a_128_vcpu_guest_covers_every_core_with_its_first_64_vcpus() {
+    // 64 cores of 2 threads, siblings numbered as Linux (CPU c and c + 64)
+    // or adjacent (2k and 2k + 1).  policy::place numbered only 64 vCPUs
+    // while abi::MAX_VCPUS is 128, so vCPUs 0..63 took 32 cores' siblings.
+    let split: Vec<u32> = (0..128).map(|c| c % 64).collect();
+    let adjacent: Vec<u32> = (0..128).map(|c| c / 2).collect();
+    for ids in [split, adjacent] {
+        let t = Topology::from_ids(&ids);
+        let load = [0usize; topology::MAX_CPUS];
+        let mut out = vec![(usize::MAX, usize::MAX); 128];
+        assert!(policy::place(&t, &load, 0, policy::usable(&t, Smt::Shared), Smt::Shared, &mut out));
+        let first: std::collections::BTreeSet<usize> = out[..64].iter().map(|&(cpu, _)| t.core(cpu)).collect();
+        assert_eq!(first.len(), 64, "vCPUs 0..63 on {} cores", first.len());
+        let cpus: std::collections::BTreeSet<usize> = out.iter().map(|&(cpu, _)| cpu).collect();
+        assert_eq!(cpus.len(), 128);
+        // First threads of vCores 0..63, then their second threads.
+        for v in 0..64 {
+            assert_eq!((out[v].1, out[v + 64].1), (v, v), "vCPU {v}");
+            assert!(t.same_core(out[v].0, out[v + 64].0));
+        }
+    }
 }

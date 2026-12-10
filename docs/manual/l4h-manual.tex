@@ -568,9 +568,7 @@ dependencies with apt, dnf or yum: Python 3.9 or later, curl, efibootmgr
 \file{/boot/grub2}), util-linux and iproute2 (iproute on RPM
 distributions). It resolves the
 latest tagged release once, verifies downloads against that release's
-\file{SHA256SUMS} and \file{manifest.json}: when \file{SHA256SUMS} lists \file{manifest.json}, a failed
-download of it or a digest mismatch stops the installation; only releases whose \file{SHA256SUMS} does
-not list it are verified by \file{SHA256SUMS} alone. It uses the release's installer and static initramfs. Releases
+\file{SHA256SUMS} (which also lists \file{manifest.json}), and uses its installer and static initramfs. Releases
 from before this installer was added are rejected. No compiler is needed.
 An explicit \texttt{--release TAG} pins the release. Checksums protect
 download integrity; their authenticity relies on HTTPS and the GitHub
@@ -585,8 +583,10 @@ be installed. The checks cover:
   \item 64-bit UEFI with writable efivarfs and Secure Boot disabled, or
         BIOS with the distribution's GRUB (below); and ACPI;
   \item Intel or AMD CPUs with the release's required features
-        (including FSGSBASE, XSAVEOPT, AVX and 1 GiB pages), and APIC IDs
-        below 256. With an seL4 variant, Meltdown-affected CPUs, or CPUs
+        (including FSGSBASE, XSAVEOPT, AVX and 1 GiB pages). APIC IDs
+        must be below 256 for FL4 and at most 254 for the xAPIC variants
+        (\texttt{xapic-nopcid}, \texttt{skim-xapic-nopcid}); the generic
+        (x2APIC) variant takes any. With an seL4 variant, Meltdown-affected CPUs, or CPUs
         whose immunity cannot be established, use
         \texttt{skim-xapic-nopcid}. VMX/SVM and an IOMMU are not required;
   \item at least 768 MiB usable RAM (normally 1 GiB installed). By default
@@ -653,8 +653,12 @@ The installer chooses \texttt{fl4}: the FL4 application on UEFI
 \texttt{--partitions} uses seL4, since FL4 has no multikernel support.
 Partitions get whole physical cores, never one SMT thread of a core
 whose sibling is in another partition; each partition gets whole NUMA
-nodes when there are at least as many nodes as partitions, at most 64
-CPUs and 32 nodes each.
+nodes when there are at least as many nodes as partitions, within the
+CPUs its kernel starts (64) and 32 nodes each. The installer counts every
+CPU the firmware enables, including those Linux keeps offline (as with
+\texttt{nosmt}), since the partitions boot them all, and has the release's
+own \cmd{l4hctl mk-check} check the generated \file{l4h-mk.conf} (with
+\texttt{--check} too) before writing anything.
 For seL4 the installer chooses
 \texttt{skim-xapic-nopcid} when Meltdown isolation is needed. Otherwise
 it chooses generic when PCID, INVPCID and x2APIC are available, or

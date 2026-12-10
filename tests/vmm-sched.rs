@@ -13,10 +13,7 @@ use std::collections::BTreeMap;
 mod kernel {
     pub mod cap {
         #[derive(Clone, Copy)] pub struct SchedContext(pub u64);
-        impl SchedContext {
-            pub fn bits(self) -> u64 { self.0 }
-            pub fn from_bits(bits: u64) -> Self { SchedContext(bits) }
-        }
+        impl SchedContext { pub fn bits(self) -> u64 { self.0 } }
         #[derive(Clone, Copy)] pub struct Tcb(pub u64);
         impl Tcb {
             pub fn tcb_set_mc_priority(&self, authority: Self, priority: u64) -> Result<(), ()> {
@@ -44,14 +41,6 @@ mod kernel {
                 refills: u64, _: u64, _: u64) -> Result<(), ()> {
                 assert!(budget > 0 && budget <= period);
                 crate::MODEL.with_borrow_mut(|m| {
-                    // vmmgr's own context: it moves itself to read others
-                    // (sched::read_consumption).
-                    if sc.0 == crate::slot::SELF_SC_BITS {
-                        if m.fail_hop == Some(self.0) { return Err(()); }
-                        m.hops.push(self.0);
-                        m.here = self.0;
-                        return Ok(());
-                    }
                     m.calls.push(sc.0);
                     m.operations.push(('c', sc.0));
                     if m.fail_config == Some(sc.0) { return Err(()); }
@@ -67,12 +56,8 @@ mod kernel {
         pub fn inner_mut(&mut self) -> &mut Self { self }
         #[allow(non_snake_case)]
         pub fn seL4_SchedContext_Consumed(&mut self, sc: u64) -> Consumed {
-            crate::MODEL.with_borrow_mut(|m| {
-                // Where it was read: here, or from afar, which stalls.
-                let cpu = m.limits.get(&sc).map_or(0, |l| l.0);
-                m.reads.push((sc, m.here, cpu));
-                Consumed { error: 0, consumed: m.used.remove(&sc).unwrap_or(0) }
-            })
+            crate::MODEL.with_borrow_mut(|m| Consumed { error: 0,
+                consumed: m.used.remove(&sc).unwrap_or(0) })
         }
     }
     pub fn with_ipc_buffer_mut<T>(f: impl FnOnce(&mut Buffer) -> T) -> T { f(&mut Buffer) }
@@ -90,29 +75,14 @@ struct Model {
     fail_config: Option<u64>,
     suspended: Vec<u64>,
     operations: Vec<(char, u64)>,
-    /// The CPUs vmmgr moved its own context to, in order, the one it is on,
-    /// one it cannot move to, and each read as (context, where vmmgr was,
-    /// the context's CPU).
-    hops: Vec<usize>,
-    here: usize,
-    fail_hop: Option<usize>,
-    reads: Vec<(u64, usize, usize)>,
 }
 thread_local! { static MODEL: RefCell<Model> = RefCell::new(Model { limits: BTreeMap::new(), used: BTreeMap::new(), calls: Vec::new(),
-    priorities: BTreeMap::new(), priority_calls: Vec::new(), fail_priority: None, fail_config: None, suspended: Vec::new(), operations: Vec::new(),
-    hops: Vec::new(), here: 0, fail_hop: None, reads: Vec::new() }); }
+    priorities: BTreeMap::new(), priority_calls: Vec::new(), fail_priority: None, fail_config: None, suspended: Vec::new(), operations: Vec::new() }); }
 mod slot {
     pub struct Slot;
     pub const TCB: Slot = Slot;
     impl Slot { pub fn cap(&self) -> crate::cap::Tcb { crate::cap::Tcb(0) } }
-    pub const VSPACE: Slot = Slot;
-    /// vmmgr's own context: a number no guest's context has here.
-    pub const SELF_SC_BITS: u64 = 1 << 40;
-    pub struct SelfSc;
-    pub const SELF_SC: SelfSc = SelfSc;
-    impl SelfSc { pub fn cap(&self) -> crate::cap::SchedContext { crate::cap::SchedContext(SELF_SC_BITS) } }
 }
-mod vspace { pub fn flush_tlb_bitmap(_: crate::cap::Tcb) {} }
 struct HostInfo { timeslice_us: u64, tsc_hz: u64, cores: usize, topology: topology::Topology, smt: sched::Smt, usable: u128,
     reserved: u128, service_cpus: u128 }
 impl HostInfo { fn sched_control(&self, core: usize) -> sel4::cap::SchedControl { sel4::cap::SchedControl(core) } }
@@ -122,7 +92,7 @@ mod guest {
     pub struct Vcpu {
         pub sc_k: sel4::cap::SchedContext, pub sc_u: Option<sel4::cap::SchedContext>,
         pub core: usize, pub vcore: usize, pub host_cap: u32, pub cooldown: u32, pub usage: u32, pub k_share: u32,
-        pub kernel_divisor: u16, pub wall_ticks: u64, pub run_ticks: u64, pub steal_ns: u64, pub consumed: [u64; 2],
+        pub kernel_divisor: u16, pub wall_ticks: u64, pub run_ticks: u64, pub steal_ns: u64,
     }
     pub struct Component { pub sc: sel4::cap::SchedContext, pub tcb: sel4::cap::Tcb }
     pub struct Event { pub idle_ticks: u64, pub steal_ns: u64, pub host_cap: u64, pub idle_since: u64, pub io_flags: u64, pub idle_seq: u64 }
@@ -130,7 +100,7 @@ mod guest {
     pub struct Guest {
         pub id: usize, pub vmm: Option<Component>, pub state: State, pub cpu_cap_pct: u32,
         pub vcpus: Vec<Vcpu>, pub vmm_limits: Option<(usize, sched::budget::Plan)>,
-        pub vmm_share: u32, pub vmm_usage: u32, pub vmm_consumed: u64, pub smt: sched::Smt, pub vmm_boosted: bool,
+        pub vmm_share: u32, pub vmm_usage: u32, pub smt: sched::Smt, pub vmm_boosted: bool,
         pub vmm_guard: sched::budget::BoostGuard, pub vmm_limited: bool, pub events: Vec<Box<Event>>,
         /// An HVM guest (its monitor's MCP is l4h_host::hvm::MCP).
         pub hvm: Option<()>,
@@ -154,8 +124,7 @@ struct Vmmgr { info: HostInfo, guests: Vec<Option<Guest>> }
 impl Vmmgr { fn guest(&self, id: usize) -> Option<&Guest> { self.guests.get(id)?.as_ref() } }
 fn manager() -> Vmmgr {
     MODEL.with_borrow_mut(|m| { m.limits.clear(); m.used.clear(); m.calls.clear(); m.priorities.clear();
-        m.priority_calls.clear(); m.fail_priority = None; m.fail_config = None; m.suspended.clear(); m.operations.clear();
-        m.hops.clear(); m.here = 0; m.fail_hop = None; m.reads.clear(); });
+        m.priority_calls.clear(); m.fail_priority = None; m.fail_config = None; m.suspended.clear(); m.operations.clear(); });
     Vmmgr { info: HostInfo { timeslice_us: 5000, tsc_hz: 1_000_000, cores: 1, topology: topology::Topology::flat(1),
         smt: sched::Smt::Shared, usable: u128::MAX, reserved: 1, service_cpus: 0 },
         guests: (0..MAX_GUESTS).map(|_| None).collect() }
@@ -164,8 +133,8 @@ fn create(id: usize, core: usize, cap: u32, vcpus: usize) -> Guest {
     Guest { id, vmm: None, state: State::Created, cpu_cap_pct: cap,
         vcpus: (0..vcpus).map(|v| Vcpu { sc_k: sel4::cap::SchedContext((id * 10 + v * 2 + 1) as u64),
             sc_u: Some(sel4::cap::SchedContext((id * 10 + v * 2 + 2) as u64)), core, vcore: v, host_cap: 1024, cooldown: 0,
-            usage: 0, k_share: 500, kernel_divisor: 0, wall_ticks: 0, run_ticks: 0, steal_ns: 0, consumed: [0; 2] }).collect(),
-        vmm_limits: None, vmm_share: sched::budget::VMM_SHARE_INIT, vmm_usage: 0, vmm_consumed: 0, smt: sched::Smt::Shared,
+            usage: 0, k_share: 500, kernel_divisor: 0, wall_ticks: 0, run_ticks: 0, steal_ns: 0 }).collect(),
+        vmm_limits: None, vmm_share: sched::budget::VMM_SHARE_INIT, vmm_usage: 0, smt: sched::Smt::Shared,
         vmm_boosted: true,
         vmm_guard: Default::default(), vmm_limited: false,
         events: (0..vcpus).map(|_| Box::new(Event { idle_ticks: 0, steal_ns: 0, host_cap: 1024, idle_since: 0, io_flags: 0, idle_seq: 0 })).collect(), hvm: None }
@@ -1304,51 +1273,6 @@ fn a_vmm_arriving_beside_an_hvm_vcpu_tightens_its_pv_neighbours_first() {
 }
 
 #[test]
-fn busy_cpus_are_read_where_they_run_and_vmmgr_returns_home() {
-    let mut h = manager();
-    h.info.cores = 3;
-    h.info.topology = topology::Topology::flat(3);
-    spawn(&mut h, 0, 1, 0, 1);
-    spawn(&mut h, 1, 2, 0, 1);
-    // The first period: nothing is known to run, so everything is read
-    // from CPU 0.
-    MODEL.with_borrow_mut(|m| m.used.extend([(1, 90_000), (2, 0), (11, 1_000), (12, 0)]));
-    sched::balance(&mut h, 100_000, 0);
-    MODEL.with_borrow(|m| {
-        assert!(m.hops.is_empty());
-        assert!(m.reads.iter().all(|&(_, here, _)| here == 0));
-    });
-    assert_eq!(h.guest(0).unwrap().vcpus[0].usage, 900);
-    // Guest 0's vCPU was busy on CPU 1: its contexts are read there, the
-    // idle guest's from home, and vmmgr ends at home.
-    MODEL.with_borrow_mut(|m| { m.reads.clear(); m.used.extend([(1, 90_000), (11, 1_000)]); });
-    sched::balance(&mut h, 100_000, 0);
-    MODEL.with_borrow(|m| {
-        assert_eq!(m.hops, [1, 0]);
-        assert_eq!(m.here, 0);
-        for &(sc, here, cpu) in &m.reads {
-            match sc {
-                // Guest 0's vCPU and its VMM, both on CPU 1.
-                1 | 2 | 9 => assert_eq!((here, cpu), (1, 1), "guest 0's context {sc}"),
-                _ => assert_eq!(here, 0, "context {sc} on CPU {cpu}"),
-            }
-        }
-        assert!(m.reads.iter().any(|r| r.0 == 1) && m.reads.iter().any(|r| r.0 == 11));
-    });
-    assert_eq!(h.guest(0).unwrap().vcpus[0].usage, 900);
-    assert_eq!(h.guest(1).unwrap().vcpus[0].usage, 10);
-    // A CPU it cannot go to is read from afar, nothing lost.
-    MODEL.with_borrow_mut(|m| { m.hops.clear(); m.reads.clear(); m.fail_hop = Some(1); m.used.extend([(1, 80_000)]); });
-    sched::balance(&mut h, 100_000, 0);
-    MODEL.with_borrow(|m| {
-        assert!(m.hops.is_empty(), "{:?}", m.hops);
-        assert!(m.reads.iter().all(|&(_, here, _)| here == 0));
-    });
-    assert_eq!(h.guest(0).unwrap().vcpus[0].usage, 800);
-    assert_limits(&h);
-}
-
-#[test]
 fn whole_core_policies_need_a_verified_topology() {
     let info = |topology: topology::Topology| HostInfo { timeslice_us: 5000, tsc_hz: 1_000_000, cores: 4, topology,
         smt: sched::Smt::Shared, usable: 0, reserved: 0, service_cpus: 0 };
@@ -1381,24 +1305,44 @@ fn whole_core_policies_need_a_verified_topology() {
     assert!(!passed.verified() && passed.with_verified(true).verified());
 }
 
+#[path = "../host/l4h-root/src/service.rs"]
+mod service;
+
 #[test]
-fn a_stranded_vmmgr_goes_home_before_anything_else() {
+fn service_cpus_take_their_whole_core_from_guests() {
+    // 32 cores of 2 threads, CPU c and c + 32 siblings: root's automatic
+    // choice (service.rs) is 4 service CPUs, which vmmgr gets as
+    // VmmgrConfig::service_cpus.
+    let ids: Vec<u32> = (0..64).map(|c| c % 32).collect();
+    let t = topology::Topology::from_ids(&ids).with_verified(true);
+    let mask = service::select(t.physical(), service::auto_count(64), |_| true);
+    assert_eq!(mask, 0b1111 << 28);
+    let siblings = mask | mask << 32;
     let mut h = manager();
-    h.info.cores = 3;
-    h.info.topology = topology::Topology::flat(3);
-    spawn(&mut h, 0, 1, 0, 1);
-    MODEL.with_borrow_mut(|m| m.used.extend([(1, 90_000)]));
-    sched::balance(&mut h, 100_000, 0);
-    // Busy on CPU 1: vmmgr goes there, and cannot get back.
-    MODEL.with_borrow_mut(|m| { m.hops.clear(); m.fail_hop = Some(0); m.used.extend([(1, 90_000)]); });
-    sched::balance(&mut h, 100_000, 0);
-    MODEL.with_borrow(|m| assert_eq!((m.hops.as_slice(), m.here), ([1].as_slice(), 1)));
-    // Next period: home first, then the visit, then home.
-    MODEL.with_borrow_mut(|m| { m.hops.clear(); m.fail_hop = None; m.used.extend([(1, 90_000)]); });
-    sched::balance(&mut h, 100_000, 0);
-    MODEL.with_borrow(|m| assert_eq!((m.hops.as_slice(), m.here), ([0, 1, 0].as_slice(), 0)));
-    // Home again: no extra trip.
-    MODEL.with_borrow_mut(|m| { m.hops.clear(); m.used.extend([(1, 90_000)]); });
-    sched::balance(&mut h, 100_000, 0);
-    MODEL.with_borrow(|m| assert_eq!(m.hops, [1, 0]));
+    h.info.cores = 64;
+    h.info.topology = t;
+    h.info.service_cpus = mask;
+    h.info = sched::host_policy(h.info, l4h_abi::SMT_SHARED, 0);
+    // The 4 service CPUs take 8 logical CPUs from guests: their siblings
+    // run no guest either, and no lease takes their cores.
+    assert_eq!(h.info.usable & siblings, 0);
+    assert_eq!(h.info.usable.count_ones(), 56);
+    assert_eq!(h.info.reserved & siblings, siblings);
+    // Every thread guests may use; a lease neither CPU 0's core: 27 cores.
+    for (smt, n) in [(sched::Smt::Shared, 56), (sched::Smt::Exclusive { paired: true }, 54),
+        (sched::Smt::Exclusive { paired: false }, 27)] {
+        assert!(sched::place(&h, n + 1, 0, smt).is_none() || smt == sched::Smt::Shared);
+        let cores = sched::place(&h, n, 0, smt);
+        let cores = cores.unwrap_or_else(|| panic!("{smt:?}: no placement"));
+        assert!(cores.iter().all(|&(cpu, _)| siblings & 1 << cpu == 0), "{smt:?}: {cores:?}");
+    }
+}
+
+#[test]
+fn every_smt_policy_round_trips_through_the_abi() {
+    for s in [sched::Smt::Shared, sched::Smt::NoSharing, sched::Smt::Exclusive { paired: false },
+        sched::Smt::Exclusive { paired: true }] {
+        assert_eq!(sched::smt_of(sched::smt_abi(s)), Some(s));
+    }
+    assert_eq!(sched::smt_of(4), None);
 }

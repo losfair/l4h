@@ -216,7 +216,7 @@ mod sched {
     pub fn smt_for(info: &super::HostInfo, own: Option<Smt>, _dom0: bool) -> Result<Smt, l4h_host::errno::Errno> {
         Ok(Smt::effective(info.smt, own))
     }
-    pub fn place(_: &Vmmgr, vcpus: usize, _: usize, _: Smt) -> Option<Vec<(usize, usize)>> {
+    pub fn place(_: &Vmmgr, vcpus: usize, _: usize, _: Smt) -> Option<l4h_host::fixed::ArrayVec<(usize, usize), { l4h_abi::MAX_VCPUS }>> {
         Some((0..vcpus).map(|i| (i, i)).collect())
     }
 }

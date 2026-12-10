@@ -67,9 +67,13 @@ const _: () = assert!(core::mem::offset_of!(Port, tx_slots) == 320 && core::mem:
 /// signalled for (`take_kicks`).  At most 256: root's generated MACs hold
 /// the port in a byte.
 pub const MAX_PORTS: usize = 256;
-pub const PORT_GROUP: usize = 64;
+/// A signal costs netd a take of each kick word of the group, raised or
+/// not: groups of 8 keep one busy port's wakeup to 8 takes.  The 32 bits
+/// they need fit below the uplinks' (badges::netd); groups of 4 would need
+/// 64.  A group is not a word of PortSet.
+pub const PORT_GROUP: usize = 8;
 pub const PORT_GROUPS: usize = MAX_PORTS / PORT_GROUP;
-const _: () = assert!(MAX_PORTS.is_multiple_of(PORT_GROUP) && MAX_PORTS <= 256 && PORT_GROUP == u64::BITS as usize);
+const _: () = assert!(MAX_PORTS.is_multiple_of(PORT_GROUP) && MAX_PORTS <= 256 && PORT_GROUPS <= 32);
 /// Uplinks: channels to nicds.  Any of them signals badges::netd::UPLINK,
 /// and netd looks at them all.
 pub const MAX_UPLINKS: usize = 16;
@@ -269,12 +273,14 @@ pub const UPLINK_TX: usize = 4;
 pub const UPLINK_DROPS: usize = 5;
 
 /// A set of ports, a bit each: netd's ports to serve, root's ports netd
-/// has not let go of yet.
+/// has not let go of yet.  Port p is bit p % 64 of word p / 64, whatever
+/// its kick group.
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
-pub struct PortSet(pub [u64; PORT_GROUPS]);
+pub struct PortSet(pub [u64; MAX_PORTS / 64]);
+const _: () = assert!(MAX_PORTS.is_multiple_of(64));
 
 impl PortSet {
-    pub const EMPTY: PortSet = PortSet([0; PORT_GROUPS]);
+    pub const EMPTY: PortSet = PortSet([0; MAX_PORTS / 64]);
 
     pub const fn has(&self, p: usize) -> bool {
         p < MAX_PORTS && self.0[p / 64] & 1 << (p % 64) != 0
@@ -375,12 +381,13 @@ pub const KICK_TAKE: core::sync::atomic::Ordering = core::sync::atomic::Ordering
 /// must not touch) and add the ports whose word was raised to `into`.  A
 /// word is cleared before the port is served, so a kick that comes while
 /// netd serves it raises the word again and signals, and is not lost.
-/// Bounded: a word per port of the groups, whatever the clients write.
+/// Bounded: a word per port of the groups, whatever the clients write;
+/// bits past PORT_GROUPS are ignored.
 pub fn take_kicks<'a>(groups: u64, kick: impl Fn(usize) -> Option<&'a core::sync::atomic::AtomicU32>, into: &mut PortSet) {
-    for g in 0..PORT_GROUPS {
-        if groups & 1 << g == 0 {
-            continue;
-        }
+    let mut m = groups & ((1 << PORT_GROUPS) - 1);
+    while m != 0 {
+        let g = m.trailing_zeros() as usize;
+        m &= m - 1;
         for p in g * PORT_GROUP..(g + 1) * PORT_GROUP {
             if kick(p).is_some_and(take_kick) {
                 into.add(p);

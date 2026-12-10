@@ -58,16 +58,13 @@ pub mod slot {
     pub const VSPACE: Slot<cap_type::VSpace> = Slot::from_index(host::SLOT_VSPACE as usize);
     pub const TCB: Slot<cap_type::Tcb> = Slot::from_index(host::SLOT_TCB as usize);
     pub const NTFN: Slot<cap_type::Notification> = Slot::from_index(host::SLOT_NTFN as usize);
-    /// Its own scheduling context (sched::read_consumption).
-    pub const SELF_SC: Slot<cap_type::SchedContext> = Slot::from_index(host::vmmgr::SLOT_SELF_SC as usize);
 }
 
 pub const CNODE_SLOTS: usize = 1 << proto::CNODE_BITS;
 static SLOT_STORAGE: StaticCell<mem::SlotStorage<{ CNODE_SLOTS / 64 }, CNODE_SLOTS>> =
     StaticCell::new(mem::SlotStorage::new());
 static ALLOC_STORAGE: StaticCell<mem::AllocStorage> = StaticCell::new(mem::AllocStorage::new());
-pub const MAX_GUESTS: usize = 128;
-const _: () = assert!(MAX_GUESTS <= host::memd::MAX_GUESTS);
+pub use host::memd::MAX_GUESTS;
 /// The guests, by id: too large for a stack.
 static GUESTS: StaticCell<[Option<Guest>; MAX_GUESTS]> = StaticCell::new([const { None }; MAX_GUESTS]);
 /// Memory and CNode slots kept back from guest requests.
@@ -301,6 +298,18 @@ impl Vmmgr {
         proto::default_vspaces(vcpus, self.guest_asids(), self.asids.available(), free)
     }
 
+    /// A new guest's SMT policy (sched::smt_for) and its vCPUs' CPUs and
+    /// vCores (sched::place); refused if the topology cannot keep the
+    /// policy or too few whole cores are free for a lease.
+    fn place(&self, cfg: &GuestConfig) -> Result<(sched::Smt, ArrayVec<(usize, usize), { abi::MAX_VCPUS }>), Errno> {
+        let smt = sched::smt_for(&self.info, cfg.smt, cfg.dom0)
+            .inspect_err(|_| info!("l4h-vmmgr: cannot create guest '{}': CPU topology unverified, no {:?} placement",
+                cfg.name, sched::Smt::effective(self.info.smt, cfg.smt)))?;
+        let cores = sched::place(self, cfg.vcpus, self.info.stagger(), smt).ok_or(ctl::ENOSPC)
+            .inspect_err(|_| info!("l4h-vmmgr: cannot create guest '{}': too few free whole cores for {:?}", cfg.name, smt))?;
+        Ok((smt, cores))
+    }
+
     pub fn create_guest(&mut self, cfg: &GuestConfig) -> Result<usize, Errno> {
         if cfg.hvm {
             return self.create_hvm(cfg);
@@ -325,11 +334,7 @@ impl Vmmgr {
         let id = (0..MAX_GUESTS).find(|&i| self.guest(i).is_none()).ok_or(ctl::ENOSPC)?;
         // Placed before slot tracking starts: a refused lease returns here
         // with nothing to give back.
-        let smt = sched::smt_for(&self.info, cfg.smt, cfg.dom0)
-            .inspect_err(|_| info!("l4h-vmmgr: cannot create guest '{}': CPU topology unverified, no {:?} placement",
-                cfg.name, sched::Smt::effective(self.info.smt, cfg.smt)))?;
-        let cores = sched::place(self, cfg.vcpus, self.info.stagger(), smt).ok_or(ctl::ENOSPC)
-            .inspect_err(|_| info!("l4h-vmmgr: cannot create guest '{}': too few free whole cores for {:?}", cfg.name, smt))?;
+        let (smt, cores) = self.place(cfg)?;
         self.alloc.slots.track(id);
         let g = self.asids.transaction(|asids| {
             match guest::create(id, cfg, &mut self.alloc, asids, &self.info, kernel, &cores) {
@@ -384,11 +389,7 @@ impl Vmmgr {
         let id = (0..MAX_GUESTS).find(|&i| self.guest(i).is_none()).ok_or(ctl::ENOSPC)?;
         // Placed before slot tracking starts: a refused lease returns here
         // with nothing to give back.
-        let smt = sched::smt_for(&self.info, cfg.smt, cfg.dom0)
-            .inspect_err(|_| info!("l4h-vmmgr: cannot create guest '{}': CPU topology unverified, no {:?} placement",
-                cfg.name, sched::Smt::effective(self.info.smt, cfg.smt)))?;
-        let cores = sched::place(self, cfg.vcpus, self.info.stagger(), smt).ok_or(ctl::ENOSPC)
-            .inspect_err(|_| info!("l4h-vmmgr: cannot create guest '{}': too few free whole cores for {:?}", cfg.name, smt))?;
+        let (smt, cores) = self.place(cfg)?;
         self.alloc.slots.track(id);
         let g = self.asids.transaction(|asids| {
             hvm::create(id, cfg, &mut self.alloc, asids, &self.info, &cores)

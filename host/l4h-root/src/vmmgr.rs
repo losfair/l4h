@@ -303,9 +303,6 @@ pub fn spawn(h: &mut Host, modules: &Modules, plan: &Dom0Plan) -> Vmmgr {
     for core in 0..h.info.cores {
         comp.give(proto::SLOT_SCHED_CONTROL + core as u64, h.info.sched_control(core), CapRights::all());
     }
-    // Its own context: it holds every CPU's SchedControl already, and
-    // moves itself to read guests' contexts where they run.
-    comp.give(proto::SLOT_SELF_SC, comp.sc, CapRights::all());
     for (i, &pool) in pools.iter().enumerate() {
         comp.give(proto::SLOT_ASID_POOL + i as u64, pool, CapRights::all());
     }

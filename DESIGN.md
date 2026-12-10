@@ -1898,16 +1898,9 @@ seL4 does no load balancing, so `l4h-vmmgr` runs a balancer every 100 ms.
   spreads over cores before it pairs siblings.
 - **Balancing.** Each period vmmgr reads `SchedContext_Consumed` for both
   SCs of every vCPU of a running guest (and every VMM that can run), over
-  the measured interval (root work can delay a period). Reading a context
-  whose thread runs on another CPU stalls that CPU, a synchronous IPI
-  waited for under the kernel lock, which on a 128-CPU host came to
-  thousands a second: vmmgr instead moves its own SC (`SLOT_SELF_SC`)
-  to each CPU where a context used at least half of the last period
-  (`policy::batch_cpus`), reads that CPU's contexts there, and returns to
-  CPU 0, flushing its TLB bitmap: each such CPU is interrupted once by the
-  move, without anyone waiting, and once more by the flush, which reaches
-  them all in one parallel round rather than one round trip each in turn
-  under the kernel lock. A CPU it cannot move to is read from afar. Moves only
+  the measured interval (root work can delay a period), from CPU 0. The
+  vCPUs of a guest that is not running and VMMs that cannot run have not
+  run since their last read and are not read at all. Moves only
   take a vCPU to CPUs its guest's policy allows, and a host where nothing
   may move skips the search.
   - A vCPU is *busy* if it wanted at least half of its fair share among
@@ -2110,9 +2103,13 @@ there. Instead root reserves a few *service CPUs* (`service.rs`):
   below 8 CPUs, every QEMU test but the one below included, keep it by
   default.
 - **Which.** The first thread of each of the last physical cores (the
-  topology of §7.3), one per core, never CPU 0's core. On x86 only, and
+  topology of §7.3), one per core, never CPU 0's core. A service CPU takes
+  its whole core: the driver runs on the chosen thread, its SMT siblings
+  run neither another driver nor any guest (see Guests), so on an SMT2
+  host 4 service CPUs take 8 logical CPUs from guests. On x86 only, and
   only CPUs whose APIC ID root read through CPUID on that CPU during the
-  topology visit and that is below 256: VT-d's IRTEs are in xAPIC format
+  topology visit and that is at most 254 (0xff is the xAPIC broadcast,
+  `service::MAX_MSI_APIC`): VT-d's IRTEs are in xAPIC format
   (no EIME), AMD-Vi's in the 32-bit format (no XTEn/GA) and unremapped
   MSIs carry 8 destination bits. A host without CPUID topology (flat)
   gets none.
@@ -3007,8 +3004,8 @@ firewalling belong in a VM.
   The shared counts wrap as `u32`; each producer and consumer also keeps
   its slot privately (`l4h_host::spsc`), advancing modulo the ring size.
   A counter wrap therefore preserves unread entries in the 24-slot rings.
-- **Port kicks.** netd's notification has one badge bit per group of 64
-  ports (`badges::netd::PORT`, bits 0-3; the uplinks' bit 48, the links'
+- **Port kicks.** netd's notification has one badge bit per group of 8
+  ports (`badges::netd::PORT`, bits 0-31; the uplinks' bit 48, the links'
   52-58 and root's 62 are unchanged), not one per port, which had held
   the ports to 48. A client (the VMM, or l4h-hvm) raises the kick word in
   its own port page (`net::kick_port`, an atomic swap after the ring
@@ -3021,13 +3018,27 @@ firewalling belong in a VM.
   it will (it is taken after the signal that raised it), so the client's
   skipped signal is safe and saves a syscall per batch. A word is only a
   hint: netd still checks the rings as before, a client writes only its
-  own port's word, and a signal costs netd at most one look at each of
-  the group's 64 words. AddPort clears the word (a kick from before netd
-  served the port is served as one). The passes over the kicked ports
+  own port's word, and a signal costs netd one swap of each of the
+  group's 8 words: a busy port among idle ones costs 9 atomic
+  read-modify-writes a wakeup (the notification's and 8), where groups
+  of 64 cost 65; groups of 4 would need 64 badge bits, past the
+  uplinks'. A group is not a word of `PortSet`, which keeps a bit per
+  port in four 64-bit words. AddPort clears the word (a kick from before
+  netd served the port is served as one). The passes over the kicked ports
   still start where the last pass's first served port left off
   (`turns.rs`), over all 256, so high-numbered ports take their turns
   first as low ones do. `tests/net-ports.rs` checks the interleavings,
-  concurrent clients in every group and the fairness of passes.
+  concurrent clients in every group, the 9 read-modify-writes and the
+  fairness of passes.
+- **Publishing.** netd's counters (a word per port, uplink and rule,
+  over a thousand) are only reported by root, so netd does not write
+  `net::Published` on every pass of its loop: it publishes before it
+  waits for its notification, after it served root's commands (before it
+  signals root), and otherwise once 10 ms of `host::ticks` have passed
+  since it last did (`publish.rs`). An uplink's state, generation or
+  link, which root acts on, is published on the pass that changed it. A
+  netd kept busy thus publishes 100 times a second; an idle one has
+  published all it counted.
 - **Offloads.** Checksum and TSO metadata pass through in the virtio-net
   header. netd validates flags, checksum offsets and GSO type, including
   that a GSO frame is TCP over IPv4/IPv6 and that no checksum starts in
@@ -5869,10 +5880,9 @@ injects these failures in a host built with `L4H_TEST_INJECT=1`;
     it too, so `tools/check-reproducible.sh` compares it). The installer
     verifies what it fetches against it (`--manifest`, or `manifest.json`
     in `--artifacts`) and `SHA256SUMS`, whichever it has, refusing a
-    downloaded manifest of another version. `tools/install.sh` fetches
-    `manifest.json` whenever `SHA256SUMS` lists it, failing if the download
-    fails or its digest differs; only a release whose `SHA256SUMS` does not
-    list it (one before it) is verified by `SHA256SUMS` alone; the x86_64 dom0 package's
+    downloaded manifest of another version. `tools/install.sh` verifies
+    against `SHA256SUMS` alone, which already covers `manifest.json`, so
+    releases with and without it install alike; the x86_64 dom0 package's
     `install/install.py` is the installer and updater. Downstream image
     builders verify artifacts by it instead of a hash table of their own.
 - **Version.** Host builds use `L4H_VERSION` when set, otherwise `git
@@ -6133,17 +6143,22 @@ partition an NVMe controller and a NIC of its own, from its nodes where it
 can; their dom0s need their own `pN/` files. With at least as many NUMA
 nodes (with CPUs) as partitions, each partition takes a contiguous run of
 whole nodes (`node:0,1`), so that every node's CPUs are in one: of the
-runs that keep every partition within 64 CPUs and 32 nodes
-(`split::MAX_NODES`), the one whose largest partition has the fewest CPUs
-(nodes of 32, 32 and 64 CPUs in two partitions are `node:0,1` and
+runs that keep every partition within `split::MAX_CPUS` CPUs and
+`split::MAX_NODES` nodes, the one whose largest partition has the fewest
+CPUs (nodes of 32, 32 and 64 CPUs in two partitions are `node:0,1` and
 `node:2`), the earlier partitions smaller on a tie; with fewer, the
 shim's even shares. It refuses a split that would give a partition more
-than 64 CPUs or 32 nodes, naming a `--partitions` that fits, and more
-partitions than CPUs. From Linux's `/proc/cpuinfo` (APIC IDs, physical
-and core ids) it also checks what the shim will: an even split in whole
-physical cores (refused with fewer cores than partitions, or a partition
-past 64 CPUs once whole), and each partition's first CPU at APIC ID 254
-or below.
+CPUs or nodes than that, naming a `--partitions` that fits, and more
+partitions than CPUs. It counts the CPUs as the shim does, from the
+release's own `l4hctl mk-check --cpus`: every CPU the MADT enables, by
+SRAT proximity domain (the namespace of `node:`), with the limits, so
+that a CPU Linux keeps offline (`nosmt`) is counted, as the shim will
+boot it. Linux's node numbers are its own: a PCI device's `numa_node`
+reaches a domain through the APIC IDs of Linux's CPUs on that node. It
+then has the same `mk-check` check the generated file (`--xapic` for
+the xAPIC variants), with `--check` and again before writing anything,
+and refuses with its words: the rules of the split itself (whole cores,
+the boot CPU, APIC IDs) are the shim's alone.
 
 **Configuration.** `/l4h/l4h-mk.conf`, `key = value` lines:
 
@@ -6208,13 +6223,23 @@ that core ownership is unverified. Only a shim that read the width sets
 partition without it, from such a shim or an older one, is taken by root
 to share cores with another (`partition::cores_unverified`), and its
 vmmgr refuses whole-core SMT policies (§7.3). It refuses a partition of no CPU (a list or count
-of none, or fewer cores left than partitions to share them). A partition has at most 64 CPUs: its seL4 is
-built with `KernelMaxNumNodes=64` and starts no more, so the shim (and
-`l4hctl mk-check`, with the same rules and cores from Linux's
-`/proc/cpuinfo` APIC IDs and sysfs package, die and core IDs) refuses a
-partition listed, counted or shared beyond that (`split::MAX_CPUS`) rather than leave the rest halted in no
-partition; a machine of more than 64 CPUs per partition needs more
-partitions or `pN.cpus`. Each partition's MADT lists only its own LAPIC/x2APIC entries,
+of none, or fewer cores left than partitions to share them). A partition
+has at most `split::MAX_CPUS` CPUs: its seL4 starts no more than
+`KernelMaxNumNodes` (64), which `split.rs` reads from
+`kernel/configs/l4h-x86_64.cmake` as it compiles, so the shim refuses a
+partition listed, counted or shared beyond that rather than leave the
+rest halted in no partition; a machine of more CPUs per partition needs
+more partitions or `pN.cpus`.
+
+The split is one source, `tools/l4hctl/src/split.rs` (`split::split`:
+lists, cores, counts and shares, the boot CPU, first CPUs, APIC IDs),
+BSD-2-Clause and `core` only: the shim includes it by path, and
+`l4hctl mk-check` applies it from native Linux to the MADT and SRAT
+`/sys/firmware/acpi/tables` shows, with the SMT width from CPUID on the
+CPU it runs on and Linux's CPU 0 as the boot CPU (the CPU the firmware
+started, as at the shim's boot). Where Linux does not show CPU 0's APIC
+ID, `mk-check` lays the split out as if the MADT's first CPU booted but
+leaves where the boot CPU lands to the shim, saying so. Each partition's MADT lists only its own LAPIC/x2APIC entries,
 its first CPU first, so seL4 starts exactly those. Partition 0 keeps the
 interrupt source overrides and the PCAT_COMPAT flag; the others have none
 and use MSI/MSI-X only. Every partition keeps the I/O APIC entries: the
@@ -6225,7 +6250,14 @@ the partition's first CPU (`partition::msi_dest`): the boot CPU in
 partition 0, the one with the lowest APIC ID in the others. MSI addresses
 and the IRTEs root writes have 8-bit destinations, 0xff the xAPIC
 broadcast, so the shim and `l4hctl mk-check` refuse a partition whose
-first CPU has an APIC ID of 255 or more.
+first CPU has an APIC ID of 255 or more (`split::MAX_MSI_APIC`). Its other
+CPUs may have any APIC ID under the generic (x2APIC) kernels; seL4 built
+for xAPIC (the xapic-nopcid and skim-xapic-nopcid variants) sends its
+INIT/STARTUP IPIs with the 8-bit xAPIC destination, so it cannot start a
+CPU whose ID needs more (the MADT lists those in x2APIC entries) and
+starts none above 254 (`split::MAX_XAPIC_APIC`). The shim boots every
+variant's kernels and does not know which it has: `mk-check --xapic` and
+the installer refuse such a CPU in any partition for those variants.
 
 **Memory.** seL4 x86_64 is linked at a physical address: kernel *k* is
 built for slot *k* at 16 MiB + *k* × 32 MiB (`L4H_KERNEL_SLOT`), where root's

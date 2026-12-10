@@ -10,13 +10,13 @@
 use super::topology::{MAX_CPUS, Topology};
 
 /// vCPUs a guest has at most (abi::MAX_VCPUS; sched.rs checks it).
-pub const MAX_VCPUS: usize = 64;
+pub const MAX_VCPUS: usize = 128;
 
-/// Guests a sample may name (`Sample::guest` is below it); sched.rs checks
-/// it against the host's limit.
-pub const MAX_GUESTS: usize = 128;
+/// Guests a sample may name (`Sample::guest` is below it): the host's
+/// (l4h_host::memd::MAX_GUESTS), from the module that builds this one.
+use super::MAX_GUESTS;
 // A guest's CPUs, its vCPUs and the guests are bitmasks of a u128 each.
-const _: () = assert!(MAX_CPUS <= 128 && MAX_GUESTS <= 128);
+const _: () = assert!(MAX_CPUS <= 128 && MAX_GUESTS <= 128 && MAX_VCPUS <= 128);
 
 const ACTIVE_PCT: u64 = 2;
 const LIGHT_PCT: u64 = 50;
@@ -35,7 +35,7 @@ fn vmm_busy(used: u64, elapsed_us: u64) -> bool {
 
 pub struct Sample {
     pub guest: usize,
-    /// Below 64.
+    /// Below MAX_VCPUS (swap_moves keeps a guest's moved vCPUs in a u128).
     pub vcpu: usize,
     pub vcore: usize,
     pub cpu: usize,
@@ -217,6 +217,46 @@ pub fn place(topology: &Topology, load: &[usize; MAX_CPUS], stagger: usize, allo
     true
 }
 
+/// Each physical core's CPUs (bit c: CPU c), by its first CPU: as many
+/// threads as the topology gives it, none assumed.
+pub fn siblings(topology: &Topology) -> [u128; MAX_CPUS] {
+    let mut s = [0u128; MAX_CPUS];
+    for c in 0..topology.physical().len() {
+        s[topology.core(c)] |= 1 << c;
+    }
+    s
+}
+
+/// The CPUs of `mask`, in ascending order.
+fn each(mut mask: u128) -> impl Iterator<Item = usize> {
+    core::iter::from_fn(move || {
+        if mask == 0 {
+            return None;
+        }
+        let c = mask.trailing_zeros() as usize;
+        mask &= mask - 1;
+        Some(c)
+    })
+}
+
+/// Each guest's samples, `sample[start..end]`, in a sample list that keeps
+/// a guest's samples together, as the balancer pushes them (guest by
+/// guest); (0, 0) for a guest without.
+pub fn spans(sample: &[Sample]) -> [(u32, u32); MAX_GUESTS] {
+    let mut spans = [(0u32, 0u32); MAX_GUESTS];
+    let mut i = 0;
+    while i < sample.len() {
+        let g = sample[i].guest;
+        let start = i;
+        while i < sample.len() && sample[i].guest == g {
+            i += 1;
+        }
+        debug_assert!(spans[g] == (0, 0), "guest {g}'s samples are not together");
+        spans[g] = (start as u32, i as u32);
+    }
+    spans
+}
+
 /// Reduce contention between physical cores first, then between their
 /// logical CPUs, without breaking up a vCore. Each step strictly reduces
 /// the sum of squared busy counts per physical core, else per logical CPU,
@@ -225,7 +265,8 @@ pub fn place(topology: &Topology, load: &[usize; MAX_CPUS], stagger: usize, allo
 /// say): it is load there, and a busy unit that stays (vmm_busy).
 /// `allowed`: the CPUs each guest may run on (its policy's, Smt); a move
 /// only ever takes a vCPU to one of them, and a guest with none to go to
-/// (a leased core's vCPUs are not movable) is not looked at.
+/// (a leased core's vCPUs are not movable) is not looked at.  A guest's
+/// samples are together in `sample` (spans).
 pub fn choose(topology: &Topology, sample: &[Sample], elapsed_us: u64, vmm_load: &[u64; MAX_CPUS],
     allowed: &[u128; MAX_GUESTS]) -> Option<Action> {
     if elapsed_us == 0 {
@@ -236,6 +277,8 @@ pub fn choose(topology: &Topology, sample: &[Sample], elapsed_us: u64, vmm_load:
         return None;
     }
     let cpus = topology.physical().len();
+    let sib = siblings(topology);
+    let spans = spans(sample);
     let census = Census::new(sample, elapsed_us, vmm_load);
     let (load, is_busy) = (census.load, |s: &Sample| census.busy(s));
     let light = |c: usize| load[c] * 100 < elapsed_us * LIGHT_PCT;
@@ -265,6 +308,8 @@ pub fn choose(topology: &Topology, sample: &[Sample], elapsed_us: u64, vmm_load:
             physical_busy[p] += 1;
         }
     }
+    // The physical cores, by their first CPU.
+    let cores = (0..cpus).filter(|&c| topology.core(c) == c).fold(0u128, |m, c| m | 1 << c);
 
     // (physical gain, logical gain, no swap, fewer vCPUs moved, not onto
     // the guest's own CPU, no other guest on the destination core, idler
@@ -277,13 +322,10 @@ pub fn choose(topology: &Topology, sample: &[Sample], elapsed_us: u64, vmm_load:
         }
     };
 
-    for g in (0..MAX_GUESTS).filter(|&g| guests & 1 << g != 0 && allowed[g] != 0) {
-        let may = |c: usize| allowed[g] & 1 << c != 0;
+    for g in each(guests).filter(|&g| allowed[g] != 0) {
+        let may = allowed[g];
         // The CPUs of each physical core the guest may use.
-        let mut room = [0usize; MAX_CPUS];
-        for c in (0..cpus).filter(|&c| may(c)) {
-            room[topology.core(c)] += 1;
-        }
+        let room = |p: usize| (sib[p] & may).count_ones() as usize;
         // The guest's vCores, by physical core, and its busy vCPUs by CPU.
         let mut size = [0usize; MAX_CPUS];
         let mut vcore = [0usize; MAX_CPUS];
@@ -291,7 +333,8 @@ pub fn choose(topology: &Topology, sample: &[Sample], elapsed_us: u64, vmm_load:
         let mut g_load = [0u64; MAX_CPUS];
         let mut movable = [true; MAX_CPUS];
         let mut cpu_busy = [0i64; MAX_CPUS];
-        for s in sample.iter().filter(|s| s.guest == g) {
+        let (start, end) = spans[g];
+        for s in &sample[start as usize..end as usize] {
             let p = topology.core(s.cpu);
             if size[p] == 0 {
                 vcore[p] = s.vcore;
@@ -312,32 +355,32 @@ pub fn choose(topology: &Topology, sample: &[Sample], elapsed_us: u64, vmm_load:
             let mut b = busy;
             let mut old = 0;
             let mut lightly = false;
-            for c in (0..cpus).filter(|&c| on_either(topology, c, ps, pd)) {
+            for c in each(sib[ps] | sib[pd]) {
                 old += busy[c] * busy[c];
                 if topology.core(c) == ps && cpu_busy[c] > 0 && busy[c] >= 2 {
-                    lightly |= (0..cpus).any(|d| topology.core(d) == pd && may(d) && light(d));
+                    lightly |= each(sib[pd] & may).any(light);
                 }
                 b[c] -= cpu_busy[c];
             }
             for (from, to) in [(ps, pd), (pd, ps)] {
                 for _ in 0..g_busy[from] {
-                    let c = (0..cpus).filter(|&c| topology.core(c) == to && may(c)).min_by_key(|&c| b[c]).unwrap();
+                    let c = each(sib[to] & may).min_by_key(|&c| b[c]).unwrap();
                     b[c] += 1;
                 }
             }
-            let new: i64 = (0..cpus).filter(|&c| on_either(topology, c, ps, pd)).map(|c| b[c] * b[c]).sum();
+            let new: i64 = each(sib[ps] | sib[pd]).map(|c| b[c] * b[c]).sum();
             (old - new, lightly)
         };
-        for ps in (0..cpus).filter(|&p| topology.core(p) == p && g_busy[p] > 0 && movable[p]) {
-            for pd in (0..cpus).filter(|&p| topology.core(p) == p && p != ps && room[p] > 0) {
+        for ps in each(cores).filter(|&p| g_busy[p] > 0 && movable[p]) {
+            for pd in each(cores).filter(|&p| p != ps && room(p) > 0) {
                 if size[pd] > 0 && !movable[pd] {
                     continue;
                 }
                 // Hybrid CPUs (or a core the guest may use fewer threads
                 // of): a vCore wider than a narrower core would stack SMT
                 // siblings on one thread.
-                if (size[ps] > room[pd] && room[pd] < room[ps])
-                    || (size[pd] > room[ps] && room[ps] < room[pd]) {
+                if (size[ps] > room(pd) && room(pd) < room(ps))
+                    || (size[pd] > room(ps) && room(ps) < room(pd)) {
                     continue;
                 }
                 let delta = g_busy[ps] - g_busy[pd];
@@ -352,7 +395,7 @@ pub fn choose(topology: &Topology, sample: &[Sample], elapsed_us: u64, vmm_load:
                 if physical_gain == 0 && !(logical_gain > 0 || (logical_gain == 0 && lightly)) {
                     continue;
                 }
-                let min_dst = (0..cpus).filter(|&c| topology.core(c) == pd && may(c)).map(|c| load[c]).min().unwrap_or(0);
+                let min_dst = each(sib[pd] & may).map(|c| load[c]).min().unwrap_or(0);
                 consider(
                     (physical_gain, logical_gain, size[pd] == 0, usize::MAX - (size[ps] + size[pd]), true,
                         tenants[pd] & !(1 << g) == 0, u64::MAX - physical_load[pd], u64::MAX - min_dst, g_load[ps]),
@@ -365,7 +408,7 @@ pub fn choose(topology: &Topology, sample: &[Sample], elapsed_us: u64, vmm_load:
     for s in sample.iter().filter(|s| s.movable && is_busy(s)) {
         let src = s.cpu;
         let ps = topology.core(src);
-        for dst in (0..cpus).filter(|&c| c != src && topology.core(c) == ps && allowed[s.guest] & 1 << c != 0) {
+        for dst in each(sib[ps] & allowed[s.guest] & !(1 << src)) {
             let logical_gain = busy[src] - busy[dst] - 1;
             if logical_gain < 0 || (logical_gain == 0 && !(busy[src] >= 2 && light(dst))) {
                 continue;
@@ -386,8 +429,9 @@ pub fn choose(topology: &Topology, sample: &[Sample], elapsed_us: u64, vmm_load:
 /// to `ps` likewise.
 #[allow(clippy::too_many_arguments)]
 pub fn swap_moves(topology: &Topology, sample: &[Sample], elapsed_us: u64, vmm_load: &[u64; MAX_CPUS], guest: usize,
-    allowed: u128, ps: usize, pd: usize, mut each: impl FnMut(usize, usize)) {
+    allowed: u128, ps: usize, pd: usize, mut each_move: impl FnMut(usize, usize)) {
     let cpus = topology.physical().len();
+    let sib = siblings(topology);
     let census = Census::new(sample, elapsed_us, vmm_load);
     let mut cpu_load = [0u64; MAX_CPUS];
     let mut busy = [0u64; MAX_CPUS];
@@ -410,31 +454,12 @@ pub fn swap_moves(topology: &Topology, sample: &[Sample], elapsed_us: u64, vmm_l
             }
             let Some(s) = next else { break };
             moved |= 1 << s.vcpu;
-            let dst = (0..cpus).filter(|&c| topology.core(c) == to && allowed & 1 << c != 0)
-                .min_by_key(|&c| (busy[c], cpu_load[c])).unwrap();
+            let dst = each(sib[to] & allowed).min_by_key(|&c| (busy[c], cpu_load[c])).unwrap();
             cpu_load[dst] += s.used + 1;
             busy[dst] += u64::from(census.busy(s));
-            each(s.vcpu, dst);
+            each_move(s.vcpu, dst);
         }
     }
-}
-
-/// A context likely runs when it is read if it used this much of the
-/// last period.
-const LIKELY_RUNNING_PCT: u64 = 50;
-
-/// The CPUs, but `home`, worth going to to read scheduling contexts there,
-/// from each context's CPU and use last period (permille, a vCPU's for
-/// both of its contexts).  Reading a context whose thread runs on another
-/// CPU stalls that CPU: a synchronous IPI the reader waits for under the
-/// kernel lock, which every other CPU then waits for too, and a VM exit
-/// for a vCPU in guest mode.  Going there interrupts it once, without
-/// waiting; a CPU whose contexts are all idle is read from afar for free.
-/// So the CPUs where a context likely runs.
-pub fn batch_cpus(contexts: impl Iterator<Item = (usize, u32)>, home: usize) -> u128 {
-    contexts
-        .filter(|&(cpu, usage)| cpu < MAX_CPUS && cpu != home && u64::from(usage) * 100 >= LIKELY_RUNNING_PCT * 1000)
-        .fold(0, |m, (cpu, _)| m | 1 << cpu)
 }
 
 /// The capacity other guests leave a vCPU (abi::EventPage::host_cap),

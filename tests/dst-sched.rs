@@ -385,10 +385,10 @@ impl Sim {
     }
 
     /// sched::allowed: where the balancer may move each guest's vCPUs.
-    fn allowed(&self) -> [u128; policy::MAX_GUESTS] {
+    fn allowed(&self) -> [u128; MAX_GUESTS] {
         let usable = policy::usable(&self.topology, self.node_smt);
         let fence = policy::whole_cores(&self.topology, self.leased(None));
-        let mut may = [0u128; policy::MAX_GUESTS];
+        let mut may = [0u128; MAX_GUESTS];
         for g in self.guests.iter().flatten().filter(|g| g.active) {
             may[g.id] = if g.smt.exclusive() { 0 } else { usable & !fence };
         }
