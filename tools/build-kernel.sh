@@ -14,7 +14,7 @@
 # build/sel4-NAME instead, leaving the default build alone
 # (tools/build-efi.sh builds the shipped variants so).
 # L4H_KERNEL_SLOT=K (0-7) links the kernel for multikernel slot K, at
-# physical 16 MiB + K * 32 MiB (tools/build-mkshim.sh; DESIGN.md §11.4)
+# physical 16 MiB + K * 64 MiB (tools/build-mkshim.sh; DESIGN.md §11.4)
 # instead of the usual 1 MiB.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -30,7 +30,7 @@ source "$root/tools/prepare-kernel.sh"
 debug=ON
 [ "${L4H_RELEASE:-0}" = 1 ] && debug=OFF
 paddr=$((0x100000))
-[ -n "${L4H_KERNEL_SLOT:-}" ] && paddr=$((0x1000000 + L4H_KERNEL_SLOT * 0x2000000))
+[ -n "${L4H_KERNEL_SLOT:-}" ] && paddr=$((0x1000000 + L4H_KERNEL_SLOT * 0x4000000))
 config=$root/kernel/configs/l4h-x86_64.cmake
 # The config only seeds the cache: start afresh when it changed.
 [ "$config" -nt "$out/CMakeCache.txt" ] && rm -rf "$out"
