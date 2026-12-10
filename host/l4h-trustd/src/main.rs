@@ -1093,6 +1093,15 @@ fn main(info: &'static Info) -> ! {
             },
             None => {}
         }
+        // Those that do ask (exist, with a request not answered): only they
+        // make another wait.  The ids of a kick bit (or of a deferred guest
+        // since gone) that do not, asked later, kick again.
+        let contenders = trust::contenders(pending, |g| {
+            record(g).is_some_and(|r| {
+                let seq = unsafe { addr_of!((*page(page_of(g, &r))).seq).read_volatile() };
+                trust::new_request(seq, r.instance, answered[g].instance, answered[g].seq)
+            })
+        });
         while pending != 0 {
             // Round robin, from the guest after the last one served: no
             // guest id goes first for good (a low one could otherwise keep
@@ -1101,7 +1110,7 @@ fn main(info: &'static Info) -> ! {
                 .find(|&i| pending & 1 << i != 0) else { break };
             last_guest = id;
             pending &= !(1 << id);
-            let others_waiting = (pending | deferred) & !(1 << id) != 0;
+            let others_waiting = ((pending & contenders) | deferred) & !(1 << id) != 0;
             let Some(r) = record(id) else { continue };
             let p = page(page_of(id, &r));
             // A new guest's page has root's state: ours, before we answer.

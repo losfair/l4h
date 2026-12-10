@@ -829,8 +829,9 @@ impl net::call::Server for Commands<'_> {
             addr_of_mut!((*chan).rx_wanted).write_volatile(0);
             // A kick from before netd served the port (`main` serves it as
             // kicked): taken, or the client, seeing its word raised, would
-            // never signal again (net::kick_port).
-            (*chan).kick.store(0, Ordering::Release);
+            // never signal again (net::kick_port).  Taken as any other
+            // (Acquire): the service must see the ring the raise published.
+            net::take_kick(&(*chan).kick);
         }
         let uplink = flags & net::NETD_PORT_UPLINK != 0;
         d.ports[i] = Some(GuestPort {
