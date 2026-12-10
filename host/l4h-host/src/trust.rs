@@ -398,6 +398,29 @@ pub const fn kick_bit(guest: usize) -> usize {
 pub fn kicked_by(bit: usize) -> impl Iterator<Item = usize> {
     (bit..MAX_RECORDS).step_by(KICK_BITS)
 }
+/// Of `candidates` (bit g: guest g, as trustd collects them from kick
+/// bits), the guests that contend for trustd: those `waiting` says exist and
+/// have a request not yet answered.  A kick bit stands for every guest that
+/// shares it, so a candidate may be a guest that does not exist or did not
+/// ask: counted, it would make a TDX quote's holder give up the slot for
+/// nobody (trustd's others_waiting).
+pub fn contenders(candidates: u128, mut waiting: impl FnMut(usize) -> bool) -> u128 {
+    let mut c = 0;
+    for g in (0..MAX_RECORDS).filter(|&g| candidates & 1 << g != 0) {
+        if waiting(g) {
+            c |= 1 << g;
+        }
+    }
+    c
+}
+
+/// Whether guest `id`'s request `seq`, read from its page, is new: not the
+/// `answered` one (0, no request, for an `instance` other than the
+/// `answered_instance`: a new guest starts again from seq 1).
+pub const fn new_request(seq: u32, instance: u64, answered_instance: u64, answered: u32) -> bool {
+    seq != if instance == answered_instance { answered } else { 0 }
+}
+const _: () = assert!(MAX_RECORDS <= u128::BITS as usize);
 
 /// The instance guest `id` runs as, from the registry: 0 if none.
 ///

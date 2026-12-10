@@ -3,7 +3,8 @@
 //! per port and a notification bit per group of 64.  No kick is lost
 //! however the client's raise and netd's take interleave, netd takes only
 //! the ports whose own words were raised, and passes over more than 64
-//! ports still take turns going first (l4h-netd's turns.rs).  netd's frame
+//! ports still take turns going first (l4h-netd's turns.rs).  A port added
+//! after its client kicked sees what the kick published.  netd's frame
 //! pool has reserves for the ports root grew it for, no more.
 #![allow(dead_code)]
 extern crate self as l4h_rt;
@@ -253,6 +254,121 @@ fn concurrent_kicks_are_never_lost() {
     let total = CLIENTS as u64 * ROUNDS;
     assert!(signals.load(Ordering::Relaxed) <= total);
     eprintln!("{} signals for {} kicks", signals.load(Ordering::Relaxed), total);
+}
+
+/// A vector clock of the model below: what each of its two threads
+/// (0: the client, 1: netd) has done that the holder happens after.
+type Clock = [u32; 2];
+
+fn join(a: Clock, b: Clock) -> Clock {
+    [a[0].max(b[0]), a[1].max(b[1])]
+}
+
+/// How netd clears a port's kick word when root adds the port.
+#[derive(Clone, Copy, Debug)]
+enum Clear {
+    /// The clear before the fix: `store(0, Release)`.
+    Store,
+    /// A read-modify-write clear, as net::take_kick.
+    Swap(Ordering),
+}
+
+/// The happens-before of a port added while its client already transmits
+/// (C11's, by vector clocks; the hardware netd runs on is stronger, so
+/// threads cannot show the difference).  The client publishes its TX head
+/// (Release) and kicks (net::kick_port: a swap, AcqRel), signalling netd if
+/// the word was clear; root's adding the port clears the word (`clear`);
+/// netd serves the added port (loads the head, Acquire), and takes the
+/// kicks of a signal later (net::take_kicks), serving the port again if its
+/// word was raised.  Returns whether, in the interleaving where the client's
+/// two steps come at positions `client` of the four, either service is
+/// guaranteed to see the head: if neither is, the frames wait for a kick
+/// the client, its word raised, never sends.
+fn added_port_sees_tx(clear: Clear, client: [usize; 2]) -> bool {
+    let (mut c, mut n): (Clock, Clock) = ([0; 2], [0; 2]);
+    // The kick word: its value and the clock its release sequence carries.
+    let (mut word, mut word_clock) = (0u32, None::<Clock>);
+    let mut head_clock = None;
+    let (mut signal, mut seen) = (false, false);
+    let acquires = |o: Ordering| matches!(o, Ordering::Acquire | Ordering::AcqRel | Ordering::SeqCst);
+    let releases = |o: Ordering| matches!(o, Ordering::Release | Ordering::AcqRel | Ordering::SeqCst);
+    // The head store is visible to netd once it happens before the load.
+    let visible = |head: Option<Clock>, n: Clock| head.is_some_and(|h: Clock| h[0] <= n[0]);
+    let (mut cs, mut ns) = (0, 0);
+    for step in 0..4 {
+        if client.contains(&step) {
+            c[0] += 1;
+            if cs == 0 {
+                head_clock = Some(c);
+            } else {
+                // kick_port: AcqRel swap of 1, continuing the release sequence.
+                if let Some(w) = word_clock {
+                    c = join(c, w);
+                }
+                signal = net::kick_port(&AtomicU32::new(word));
+                word = 1;
+                word_clock = Some(word_clock.map_or(c, |w| join(w, c)));
+            }
+            cs += 1;
+        } else {
+            n[1] += 1;
+            if ns == 0 {
+                match clear {
+                    // A store reads nothing and starts a new release sequence.
+                    Clear::Store => word_clock = Some(n),
+                    Clear::Swap(o) => {
+                        if acquires(o) && word != 0 {
+                            n = join(n, word_clock.unwrap());
+                        }
+                        if releases(o) {
+                            word_clock = Some(word_clock.map_or(n, |w| join(w, n)));
+                        }
+                    }
+                }
+                word = 0;
+            } else {
+                seen |= visible(head_clock, n);
+            }
+            ns += 1;
+        }
+    }
+    // The signal's later take: the swap reads the client's raise, if the
+    // word still holds it, and the head it published with it.
+    if signal && word != 0 {
+        n = join(n, word_clock.unwrap());
+        seen |= visible(head_clock, n);
+    }
+    seen
+}
+
+/// A port's client may publish TX entries and kick before netd adds the
+/// port (root hands out its channel first).  Adding clears the word and
+/// serves the port as kicked; in every interleaving one of netd's services
+/// sees the entries, with the clear net::take_kick does (KICK_TAKE).  The
+/// Release store it replaces takes the raise without synchronizing with
+/// it: when the client kicked first, the added port's service may read the
+/// old head and the client, which signalled, finds a clear word at netd's
+/// take: the frames wait for the client's next kick.
+#[test]
+fn an_added_port_sees_the_tx_its_kick_published() {
+    let interleavings: Vec<[usize; 2]> = (0..4).flat_map(|a| (a + 1..4).map(move |b| [a, b])).collect();
+    assert_eq!(interleavings.len(), 6);
+    for &i in &interleavings {
+        assert!(added_port_sees_tx(Clear::Swap(net::KICK_TAKE), i), "KICK_TAKE, client at {i:?}");
+        assert!(added_port_sees_tx(Clear::Swap(Ordering::SeqCst), i));
+    }
+    let lost = |clear| interleavings.iter().filter(|&&i| !added_port_sees_tx(clear, i)).copied().collect::<Vec<_>>();
+    // Client first (head, kick), then the clear, then the service.
+    assert_eq!(lost(Clear::Store), [[0, 1]], "the old clear loses the kick before the port was added");
+    assert_eq!(lost(Clear::Swap(Ordering::Release)), [[0, 1]]);
+    assert_eq!(lost(Clear::Swap(Ordering::Relaxed)), [[0, 1]]);
+    assert!(lost(Clear::Swap(Ordering::Acquire)).is_empty());
+    // And on real atomics: the take returns the raise, and clears it.
+    let w = AtomicU32::new(0);
+    assert!(net::kick_port(&w));
+    assert!(net::take_kick(&w));
+    assert!(!net::take_kick(&w));
+    assert!(net::kick_port(&w), "cleared: the client's next kick signals");
 }
 
 /// The pool in netd's image keeps today's 16 MiB: reserves for 48 ports

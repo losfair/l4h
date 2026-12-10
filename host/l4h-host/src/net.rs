@@ -355,6 +355,20 @@ pub fn kick_port(kick: &core::sync::atomic::AtomicU32) -> bool {
     kick.swap(1, core::sync::atomic::Ordering::AcqRel) == 0
 }
 
+/// netd's take of one port's kick word: clear it, and whether it was
+/// raised.  The clear reads the word (KICK_TAKE, Acquire) so that a raise
+/// it takes synchronizes with it: the ring indices the client published
+/// before raising are then visible to netd's service of the port.  A plain
+/// store, even Release, would take the raise without that, and the service
+/// could see the old head while the client, its word raised, does not
+/// signal again.  `take_kicks` and netd's adding a port both use it.
+pub fn take_kick(kick: &core::sync::atomic::AtomicU32) -> bool {
+    kick.swap(0, KICK_TAKE) != 0
+}
+
+/// The ordering of `take_kick`'s clear (tests/net-ports.rs models it).
+pub const KICK_TAKE: core::sync::atomic::Ordering = core::sync::atomic::Ordering::AcqRel;
+
 /// netd's side, for the port groups signalled (`groups`, bit g: group g,
 /// as badges::netd::PORT): clear the kick word of each port of theirs that
 /// `kick` gives (the ports netd serves; None for others, whose memory it
@@ -368,7 +382,7 @@ pub fn take_kicks<'a>(groups: u64, kick: impl Fn(usize) -> Option<&'a core::sync
             continue;
         }
         for p in g * PORT_GROUP..(g + 1) * PORT_GROUP {
-            if kick(p).is_some_and(|k| k.swap(0, core::sync::atomic::Ordering::AcqRel) != 0) {
+            if kick(p).is_some_and(take_kick) {
                 into.add(p);
             }
         }
