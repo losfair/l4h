@@ -1866,15 +1866,19 @@ seL4 does no load balancing, so `l4h-vmmgr` runs a balancer every 100 ms.
     core runs vCPUs, HVM monitors and VMMs; the siblings stay idle. A
     VM's lease on such a node is a latency lease.
   - `exclusive-core` / `exclusive-core-paired`: the VM leases whole free
-    physical cores (no thread with a vCPU or VMM of anyone, never CPU 0's
-    core, where root, logd and vmmgr run, nor a service CPU's, §7.8), one vCPU each with
-    the sibling idle (latency), or two on the siblings (density). Creation
-    fails with `ENOSPC` when too few are free, taking nothing. No other
-    guest is placed, balanced or has its monitor on a leased core while
-    the VM lives; its own HVM monitor stays on its cores (an idle sibling
-    of a latency lease). Its vCPUs are not moved: no other tenant shares
-    their cores, so a move gains them nothing and would need a second
-    free core reserved first.
+    physical cores (no thread with a vCPU or VMM of anyone; never CPU 0's
+    core, where root, logd and vmmgr run, a service CPU's, §7.8, nor one
+    where root runs trustd or, without service CPUs, a nicd), one vCPU
+    each with the sibling idle (latency), or two on the siblings
+    (density). Creation fails with `ENOSPC` when too few are free, taking
+    nothing. No other guest is placed, balanced or has its monitor on a
+    leased core while the VM lives; its own HVM monitor stays on its cores
+    (an idle sibling of a latency lease). A lease is pinned: no other
+    tenant shares its cores, so a move gains it nothing, and pinning keeps
+    its safe occupancy with no window where a destination is half taken.
+    Host code still runs there briefly (the balancer's reads, interrupts
+    of the host's own), as on any core. Shared guests are not compacted
+    to free whole cores for later leases.
 - **Initial placement** (`policy::place`, among `policy::candidates`)
   fills the allowed threads of one physical core with the new guest's
   vCPUs before the next, choosing the core least loaded relative to its
@@ -1893,8 +1897,10 @@ seL4 does no load balancing, so `l4h-vmmgr` runs a balancer every 100 ms.
   thousands a second: vmmgr instead moves its own SC (`SLOT_SELF_SC`)
   to each CPU where a context used at least half of the last period
   (`policy::batch_cpus`), reads that CPU's contexts there, and returns to
-  CPU 0, flushing its TLB bitmap; each such CPU is interrupted once, without
-  anyone waiting. A CPU it cannot move to is read from afar. Moves only
+  CPU 0, flushing its TLB bitmap: each such CPU is interrupted once by the
+  move, without anyone waiting, and once more by the flush, which reaches
+  them all in one parallel round rather than one round trip each in turn
+  under the kernel lock. A CPU it cannot move to is read from afar. Moves only
   take a vCPU to CPUs its guest's policy allows, and a host where nothing
   may move skips the search.
   - A vCPU is *busy* if it wanted at least half of its fair share among
