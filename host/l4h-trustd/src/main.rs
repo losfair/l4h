@@ -1010,8 +1010,8 @@ fn main(info: &'static Info) -> ! {
     let mut served = [Served::default(); trust::MAX_PARTITIONS];
     let mut relayed = [trust::ActivateLimit::default(); trust::MAX_PARTITIONS];
     let mut out = [0u8; ANSWER_MAX];
-    // Guests whose requests wait for the relay, or TDX.
-    let mut deferred = 0u64;
+    // Guests whose requests wait for the relay, or TDX: bit g for guest g.
+    let mut deferred = 0u128;
     let status = unsafe { &*(trust::STATUS_VA as *const trust::Status) };
     // The guest last looked at (round robin).
     let mut last_guest = trust::MAX_RECORDS - 1;
@@ -1019,7 +1019,13 @@ fn main(info: &'static Info) -> ! {
         // Root's timer, while we wait for what has no kick of our own.
         status.wake.store((deferred != 0 || tdx.as_ref().is_some_and(|t| t.busy())) as u64, Ordering::Relaxed);
         let (_, kicked) = kick.wait();
-        let mut kicked = kicked | core::mem::take(&mut deferred);
+        // A kick bit stands for every guest that shares it (trust::kick_bit).
+        let mut pending = core::mem::take(&mut deferred);
+        for b in (0..trust::KICK_BITS).filter(|&b| kicked & host::badges::trustd_kick::GUEST.nth(b) != 0) {
+            for g in trust::kicked_by(b) {
+                pending |= 1 << g;
+            }
+        }
         // The TD's quote: the key's, or a guest's.
         match tdx.as_mut().and_then(|t| t.poll()) {
             Some(tdxrt::Event::Ready) => {
@@ -1046,7 +1052,7 @@ fn main(info: &'static Info) -> ! {
             }
             None => {}
         }
-        // RELAY_BADGE is also guest 63's kick: both are looked at.
+        // RELAY_BADGE is also guests 63's and 127's kick: all are looked at.
         match relay.as_mut() {
             Some(r) if r.primary() => {
                 if kicked & trust::RELAY_BADGE != 0 {
@@ -1087,16 +1093,15 @@ fn main(info: &'static Info) -> ! {
             },
             None => {}
         }
-        while kicked != 0 {
+        while pending != 0 {
             // Round robin, from the guest after the last one served: no
             // guest id goes first for good (a low one could otherwise keep
             // the TDX quote slot from the others).
-            let guest = host::badges::trustd_kick::GUEST;
             let Some(id) = (1..=trust::MAX_RECORDS).map(|k| (last_guest + k) % trust::MAX_RECORDS)
-                .find(|&i| kicked & guest.nth(i) != 0) else { break };
+                .find(|&i| pending & 1 << i != 0) else { break };
             last_guest = id;
-            kicked &= !guest.nth(id);
-            let others_waiting = (kicked | deferred) & !guest.nth(id) != 0;
+            pending &= !(1 << id);
+            let others_waiting = (pending | deferred) & !(1 << id) != 0;
             let Some(r) = record(id) else { continue };
             let p = page(page_of(id, &r));
             // A new guest's page has root's state: ours, before we answer.
@@ -1114,7 +1119,7 @@ fn main(info: &'static Info) -> ! {
                 relay.as_mut(), others_waiting, &mut out);
             match result {
                 Err(DEFER) => {
-                    deferred |= host::badges::trustd_kick::GUEST.nth(id);
+                    deferred |= 1 << id;
                     continue;
                 }
                 Err(PENDING) => continue,

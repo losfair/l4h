@@ -30,20 +30,23 @@ pub struct Untyped {
 /// Maximum objects retyped by one kernel invocation.
 pub const RETYPE_FAN_OUT: usize = sel4::sel4_cfg_usize!(RETYPE_FAN_OUT_LIMIT);
 
-/// Owner of the slots of global objects (`Slots::global`).
-pub const GLOBAL: u8 = u8::MAX;
+/// Owner of the slots of global objects (`Slots::global`).  Owners are
+/// u16: root's (vmmgr's guests, their zombies, the nicds) outnumber a u8
+/// at 128 guests.
+pub const GLOBAL: u16 = u16::MAX;
 
 /// Caller-owned storage for a task's CSpace bitmap and ownership table.
 /// Put this in static storage: the largest CSpaces do not fit on a stack.
 pub struct SlotStorage<const WORDS: usize, const SLOTS: usize> {
     free: [u64; WORDS],
-    owner: [u8; SLOTS],
+    owner: [u16; SLOTS],
 }
 
 impl<const WORDS: usize, const SLOTS: usize> SlotStorage<WORDS, SLOTS> {
     pub const fn new() -> Self {
         assert!(WORDS * 64 == SLOTS);
-        Self { free: [0; WORDS], owner: [GLOBAL; SLOTS] }
+        // Zero, so that it is .bss: Slots::new sets every owner.
+        Self { free: [0; WORDS], owner: [0; SLOTS] }
     }
 }
 
@@ -58,11 +61,11 @@ impl<const WORDS: usize, const SLOTS: usize> SlotStorage<WORDS, SLOTS> {
 pub struct Slots {
     cnode: cap::CNode,
     free: &'static mut [u64],
-    owners: &'static mut [u8],
+    owners: &'static mut [u16],
     count: usize,
     /// No slot below this is free.
     low: usize,
-    owner: u8,
+    owner: u16,
 }
 
 impl Slots {
@@ -190,7 +193,7 @@ impl Slots {
     pub fn track(&mut self, owner: usize) {
         assert!(self.owner == GLOBAL, "nested slot tracking");
         assert!(owner < GLOBAL as usize, "slot owner out of range");
-        self.owner = owner as u8;
+        self.owner = owner as u16;
     }
 
     pub fn untrack(&mut self) {
@@ -201,7 +204,7 @@ impl Slots {
     pub fn free_owned(&mut self, owner: usize) {
         assert!(owner < GLOBAL as usize, "slot owner out of range");
         for s in 0..self.owners.len() {
-            if self.owners[s] == owner as u8 && !self.is_free(s) {
+            if self.owners[s] == owner as u16 && !self.is_free(s) {
                 let _ = self.cnode.absolute_cptr(sel4::Cap::<sel4::cap_type::Null>::from_bits(s as u64)).delete();
                 self.free(s);
             }
@@ -213,8 +216,8 @@ impl Slots {
     pub fn reown(&mut self, from: usize, to: usize) {
         assert!(from < GLOBAL as usize && to < GLOBAL as usize, "slot owner out of range");
         for o in self.owners.iter_mut() {
-            if *o == from as u8 {
-                *o = to as u8;
+            if *o == from as u16 {
+                *o = to as u16;
             }
         }
     }

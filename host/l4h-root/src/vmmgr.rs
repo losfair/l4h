@@ -43,7 +43,7 @@ pub const IO_POOL_DEFAULT: usize = 4 << 20;
 
 /// Where root maps the pages it shares with vmmgr.
 const STATUS_VA: usize = crate::layout::VMMGR_PAGES.base;
-const RESULT_VA: usize = STATUS_VA + PAGE;
+const RESULT_VA: usize = STATUS_VA + proto::STATUS_PAGES * PAGE;
 /// dom0's control data area (the source of CTL_BLK_WRITE).
 pub const CTL_DATA_VA: usize = crate::layout::CTL_DATA.base;
 
@@ -340,14 +340,16 @@ pub fn spawn(h: &mut Host, modules: &Modules, plan: &Dom0Plan) -> Vmmgr {
         t.give_vmmgr(&comp, &mut h.alloc, &mut arena, &mut keep_slot);
     }
     h.memd.map_status(&comp, &mut h.alloc, &mut arena, keep_slot());
-    // The status page (vmmgr writes), the result page (root writes), both
+    // The status pages (vmmgr writes), the result page (root writes), all
     // host memory of root's.
-    for (root_va, va, rights) in [
-        (STATUS_VA, proto::STATUS_VA, CapRights::read_write()),
-        (RESULT_VA, proto::RESULT_VA, CapRights::read_only()),
-    ] {
+    let status = (0..proto::STATUS_PAGES).map(|p| (STATUS_VA + p * PAGE, proto::STATUS_VA + p * PAGE, true));
+    for (root_va, va, status) in status.chain([(RESULT_VA, proto::RESULT_VA, false)]) {
         let f = h.alloc.object_cap::<cap_type::Granule>(FRAME_BP);
-        let root_rights = if va == proto::STATUS_VA { CapRights::read_only() } else { CapRights::read_write() };
+        let (root_rights, rights) = if status {
+            (CapRights::read_only(), CapRights::read_write())
+        } else {
+            (CapRights::read_write(), CapRights::read_only())
+        };
         map_in_root(h, f, root_va, root_rights);
         comp.map_copy(&mut h.alloc, &mut arena, &abs_of(f), va, rights, VmAttributes::DEFAULT, keep_slot());
     }

@@ -359,7 +359,7 @@ pub struct CtlSync {
 /// data[16..24]: the node's SMT policy (SMT_*); data[24..32]: the most vNIC
 /// ports netd serves (0 on older hosts, which serve 48).
 pub const CTL_HOST_INFO: u32 = 1;
-/// args: ram, vcpus, vspaces (0 = default 64, else 64..=512; 0 for HVM), -, I/O pool,
+/// args: ram, vcpus, vspaces (0 = default 64, fewer while ASIDs are short; else 64..=512; 0 for HVM), -, I/O pool,
 /// flags (VM_CREATE_*) -> vals[0] = vm, vals[1] = lowest GPA for the initrd
 /// (0 for an HVM guest).
 pub const CTL_VM_CREATE: u32 = 2;

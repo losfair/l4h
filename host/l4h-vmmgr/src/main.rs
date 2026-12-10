@@ -66,7 +66,7 @@ pub const CNODE_SLOTS: usize = 1 << proto::CNODE_BITS;
 static SLOT_STORAGE: StaticCell<mem::SlotStorage<{ CNODE_SLOTS / 64 }, CNODE_SLOTS>> =
     StaticCell::new(mem::SlotStorage::new());
 static ALLOC_STORAGE: StaticCell<mem::AllocStorage> = StaticCell::new(mem::AllocStorage::new());
-pub const MAX_GUESTS: usize = 64;
+pub const MAX_GUESTS: usize = 128;
 const _: () = assert!(MAX_GUESTS <= host::memd::MAX_GUESTS);
 /// The guests, by id: too large for a stack.
 static GUESTS: StaticCell<[Option<Guest>; MAX_GUESTS]> = StaticCell::new([const { None }; MAX_GUESTS]);
@@ -287,6 +287,20 @@ impl Vmmgr {
         Ok(())
     }
 
+    /// ASIDs a PV guest takes besides its VSpace pool: its kernel VSpace,
+    /// its VMM's, and its high VSpaces and EPT roots where it has them.
+    fn guest_asids(&self) -> usize {
+        4 + guest::HIGH_VSPACES + if self.info.vtx { abi::MAX_EPT_ROOTS } else { 0 }
+    }
+
+    /// The VSpace pool of a PV guest created with the default one
+    /// (proto::default_vspaces): smaller than the default once ASIDs could
+    /// not give it to a guest in each free id.
+    pub fn default_vspaces(&self, vcpus: usize) -> usize {
+        let free = (0..MAX_GUESTS).filter(|&i| self.guest(i).is_none()).count();
+        proto::default_vspaces(vcpus, self.guest_asids(), self.asids.available(), free)
+    }
+
     pub fn create_guest(&mut self, cfg: &GuestConfig) -> Result<usize, Errno> {
         if cfg.hvm {
             return self.create_hvm(cfg);
@@ -301,7 +315,7 @@ impl Vmmgr {
             .and_then(|b| b.checked_add(plan.estimate))
             .and_then(|b| b.checked_add(guest::BLOCK))
             .ok_or(ctl::ENOMEM)?;
-        let needed_asids = cfg.vspaces + 4 + guest::HIGH_VSPACES + if self.info.vtx { abi::MAX_EPT_ROOTS } else { 0 };
+        let needed_asids = cfg.vspaces + self.guest_asids();
         if let Err(e) = self.check_afford(bytes, needed_asids, plan.slots) {
             if e == ctl::ENOSPC {
                 info!("l4h-vmmgr: cannot create guest '{}': out of ASIDs (need {}, available {})", cfg.name, needed_asids, self.asids.available());

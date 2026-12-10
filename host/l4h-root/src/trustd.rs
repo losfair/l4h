@@ -207,7 +207,8 @@ pub struct Trustd {
     /// trustd's status page (trust::Status), which root reads through its
     /// window.
     status: cap::Granule,
-    /// Guests signal it, badged with badges::trustd_kick::GUEST bit id.
+    /// Guests signal it, badged with badges::trustd_kick::GUEST bit
+    /// trust::kick_bit(id).
     kick: cap::Notification,
     /// The flags table: the flags server maps it writable, trustd, root and
     /// vmmgr read-only.
@@ -831,17 +832,20 @@ fn finish(
     #[cfg(target_arch = "x86_64")]
     hw: Option<Hw>,
 ) -> Option<Trustd> {
-    let registry = alloc.object_cap::<cap_type::Granule>(FRAME_BP);
-    alloc.global(|alloc| {
-        let copy = alloc.slots.alloc();
-        abs_of(sel4::init_thread::Slot::<cap_type::Null>::from_index(copy).cap())
-            .copy(&abs_of(registry), CapRights::all())
-            .expect("registry copy");
-        let f = sel4::init_thread::Slot::<cap_type::Granule>::from_index(copy).cap();
-        map_frame(&mut ObjCtx::global(alloc), sel4::init_thread::slot::VSPACE.cap(), f, REGISTRY_VA, CapRights::read_write(), VmAttributes::DEFAULT);
-    });
-    for c in [&comp, &flags_server] {
-        c.map_copy(alloc, &mut arena, &abs_of(registry), trust::REGISTRY_VA, CapRights::read_only(), VmAttributes::DEFAULT, keep());
+    for p in 0..trust::REGISTRY_PAGES {
+        let registry = alloc.object_cap::<cap_type::Granule>(FRAME_BP);
+        alloc.global(|alloc| {
+            let copy = alloc.slots.alloc();
+            abs_of(sel4::init_thread::Slot::<cap_type::Null>::from_index(copy).cap())
+                .copy(&abs_of(registry), CapRights::all())
+                .expect("registry copy");
+            let f = sel4::init_thread::Slot::<cap_type::Granule>::from_index(copy).cap();
+            map_frame(&mut ObjCtx::global(alloc), sel4::init_thread::slot::VSPACE.cap(), f, REGISTRY_VA + p * PAGE,
+                CapRights::read_write(), VmAttributes::DEFAULT);
+        });
+        for c in [&comp, &flags_server] {
+            c.map_copy(alloc, &mut arena, &abs_of(registry), trust::REGISTRY_VA + p * PAGE, CapRights::read_only(), VmAttributes::DEFAULT, keep());
+        }
     }
     let pages = core::array::from_fn(|g| {
         [false, true].map(|b| {
@@ -983,7 +987,7 @@ impl Trustd {
                 .write_volatile(if self.no_reports { abi::ATTEST_NO_REPORTS } else { 0 });
         });
         page.copy(&abs_of(p), CapRights::all()).expect("attestation page");
-        component::mint_edge(kick, &wiring::GUEST_TRUSTD, id, &self.kick_obj()).expect("attestation kick");
+        component::mint_edge(kick, &wiring::GUEST_TRUSTD, trust::kick_bit(id), &self.kick_obj()).expect("attestation kick");
         true
     }
 

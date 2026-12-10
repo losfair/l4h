@@ -85,7 +85,7 @@ static LOG: host::log::Ring = host::log::Ring::new();
 static SERIAL: host::serial::Ring = host::serial::Ring::new();
 /// Partition 0's other writers' serial lanes (unused in a secondary).
 static SERIAL_LANES: host::serial::Lanes = host::serial::Lanes::new();
-pub const MAX_GUESTS: usize = 64;
+pub const MAX_GUESTS: usize = 128;
 /// What root made for vmmgr's guests, by id.
 static GUESTS: StaticCell<[Option<RootGuest>; MAX_GUESTS]> = StaticCell::new([const { None }; MAX_GUESTS]);
 static OPS: StaticCell<vmmgr::Ops> = StaticCell::new([const { None }; l4h_host::vmmgr::MAX_PENDING]);
@@ -188,6 +188,12 @@ pub struct AsidPools {
 }
 
 const MAX_ASID_POOLS: usize = 1 << sel4::sys::seL4_NumASIDPoolsBits;
+// vmmgr can have every pool but root's boot pool, or enough for
+// MAX_GUESTS guests with the largest VSpace pools: l4h is never what
+// limits guests' ASIDs.
+const _: () = assert!(ASIDS_PER_POOL == l4h_host::vmmgr::ASIDS_PER_POOL);
+const _: () = assert!(MAX_ASID_POOLS - 1 <= l4h_host::vmmgr::MAX_ASID_POOLS
+    || l4h_host::vmmgr::MAX_ASID_POOLS * ASIDS_PER_POOL >= MAX_GUESTS * l4h_host::vmmgr::GUEST_MAX_ASIDS);
 
 const ASIDS_PER_POOL: usize = 1 << sel4::sys::seL4_ASIDPoolIndexBits;
 

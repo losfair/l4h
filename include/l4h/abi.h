@@ -564,7 +564,8 @@ enum l4h_ctl_op {
 	 * which serve 48). */
 	L4H_CTL_HOST_INFO = 1,
 	/* args: ram bytes (rounded up to 2 MiB), vcpus, vspaces (0 = default
-	 * L4H_VM_VSPACES_DEFAULT, else L4H_VM_VSPACES_DEFAULT..=L4H_VM_VSPACES_MAX;
+	 * L4H_VM_VSPACES_DEFAULT, or fewer, down to 8, while ASIDs are short; else
+	 * L4H_VM_VSPACES_DEFAULT..=L4H_VM_VSPACES_MAX; never below vcpus;
 	 * must be 0 for HVM), -, I/O pool bytes (0 = default, else a power of two
 	 * from 1 MiB to 256 MiB), flags (L4H_VM_CREATE_*); data: name -> vals[0] = vm,
 	 * vals[1] = lowest GPA for the initrd (the kernel lies below it; 0 for an HVM
