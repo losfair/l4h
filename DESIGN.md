@@ -3013,11 +3013,19 @@ firewalling belong in a VM.
   the port and polls on its next turn, so it need not wait for a lost kick.
   Frames for an
   uplink without a free TX buffer wait in a per-NIC backlog (512 frames,
-  4 MiB). All backlogs share one pool of 2 KiB chunks, 48 MiB, fixed in
+  4 MiB). All backlogs share one pool of 2 KiB chunks, 16 MiB fixed in
   netd's image. The pool keeps 136 KiB for each backlog (two frames of any
   size), and a backlog takes more of the rest only while it holds no more
   of it than is left (`pool::Pool::push`): however many ports stall, each
-  other backlog keeps its reserve and a share of what remains. Only beyond
+  other backlog keeps its reserve and a share of what remains. The image's
+  pool has the reserves of the 16 uplinks and 48 guest ports, and 7.5 MiB
+  to share. For each port beyond 48 that exists at once, root maps 136 KiB
+  of fresh frames from netd's arena into the pool before it adds the port
+  (`AddPort`'s `pool`, `net::pool_grow_va`); NicAdd fails with `ENOMEM`,
+  before anything else is set up, if it cannot. That memory stays netd's
+  for good, as a port's page tables do: a host pays for the most ports it
+  has had (27.6 MiB more at 256), one with 48 or fewer nothing. netd
+  refuses a port its pool has no reserve for. Only beyond
   those bounds is a frame dropped, so a guest that stops reading costs
   nobody else more than that share. Dropping instead costs a TCP
   retransmission timeout per burst.

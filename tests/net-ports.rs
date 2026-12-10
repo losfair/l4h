@@ -3,7 +3,8 @@
 //! per port and a notification bit per group of 64.  No kick is lost
 //! however the client's raise and netd's take interleave, netd takes only
 //! the ports whose own words were raised, and passes over more than 64
-//! ports still take turns going first (l4h-netd's turns.rs).
+//! ports still take turns going first (l4h-netd's turns.rs).  netd's frame
+//! pool has reserves for the ports root grew it for, no more.
 #![allow(dead_code)]
 extern crate self as l4h_rt;
 pub use l4h_host as host;
@@ -11,6 +12,8 @@ use host::net::{self, MAX_PORTS, PORT_GROUP, PORT_GROUPS, PortSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 #[path = "../host/l4h-netd/src/turns.rs"] mod turns;
+#[path = "../host/l4h-netcore/src/offload.rs"] mod offload;
+#[path = "../host/l4h-netd/src/pool.rs"] mod pool;
 
 fn words() -> Vec<AtomicU32> {
     (0..MAX_PORTS).map(|_| AtomicU32::new(0)).collect()
@@ -250,4 +253,27 @@ fn concurrent_kicks_are_never_lost() {
     let total = CLIENTS as u64 * ROUNDS;
     assert!(signals.load(Ordering::Relaxed) <= total);
     eprintln!("{} signals for {} kicks", signals.load(Ordering::Relaxed), total);
+}
+
+/// The pool in netd's image keeps today's 16 MiB: reserves for 48 ports
+/// and the uplinks, and what they share.  Each step root maps adds a
+/// reserve, never shared room, and the pool never shrinks.
+#[test]
+fn the_pool_grows_a_reserve_per_port_beyond_the_first() {
+    assert_eq!(pool::BYTES, 16 << 20);
+    assert_eq!(net::POOL_BASE_PORTS + net::POOL_MAX_STEPS, MAX_PORTS);
+    assert_eq!(net::POOL_STEP_PAGES * 4096, pool::RESERVED * pool::CHUNK);
+    // 136 KiB a port beyond 48: 27.6 MiB more at 256 ports.
+    assert_eq!(net::POOL_STEP_PAGES, 34);
+    let p = pool::take();
+    assert_eq!(p.backlogs(), 48 + net::MAX_UPLINKS);
+    // Growing only links chunks (it does not touch their memory, which
+    // root maps in netd).
+    p.grow(3);
+    assert_eq!(p.backlogs(), 48 + 3 + net::MAX_UPLINKS);
+    p.grow(1);
+    assert_eq!(p.backlogs(), 48 + 3 + net::MAX_UPLINKS, "never shrinks");
+    p.grow(usize::MAX);
+    assert_eq!(p.backlogs(), MAX_PORTS + net::MAX_UPLINKS, "bounded by the ports there can be");
+    assert_eq!(pool::SHARED, pool::CHUNKS - (48 + net::MAX_UPLINKS) * pool::RESERVED);
 }

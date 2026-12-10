@@ -11,6 +11,11 @@
 //! the rest: a backlog may take more of it only while what it holds of it
 //! stays no more than what is left of it.  However many stall, then, each
 //! other backlog has its reserve, and a share of what remains.
+//!
+//! The pool in the image has the reserves of net::POOL_BASE_PORTS ports
+//! and every uplink, and SHARED.  More ports need more reserves: root maps
+//! one more reserve's chunks for each (net::pool_grow_va) before netd adds
+//! it, `grow` adds them, and SHARED stays what it is.
 
 use core::ptr::addr_of_mut;
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -19,17 +24,20 @@ pub use crate::offload::Frame;
 use crate::offload::HDR_SIZE;
 use l4h_rt::host::net;
 
-pub const CHUNK: usize = 2048;
-/// Bytes held in all backlogs, guest ports' and NICs' together: their
-/// reserves (37 MiB for 256 ports and 16 NICs) and 12 MiB they share.
-pub const BYTES: usize = 48 << 20;
+pub const CHUNK: usize = net::POOL_CHUNK;
+/// Bytes of the pool in the image, guest ports' and NICs' backlogs
+/// together.
+pub const BYTES: usize = 16 << 20;
 pub const CHUNKS: usize = BYTES / CHUNK;
+/// Chunks once root has mapped every step (net::POOL_MAX_STEPS).
+pub const MAX_CHUNKS: usize = CHUNKS + net::POOL_MAX_STEPS * RESERVED;
 const NIL: u16 = u16::MAX;
-const _: () = assert!(CHUNKS < NIL as usize);
-/// Backlogs, at most: each guest port's and each NIC's.
-pub const BACKLOGS: usize = net::MAX_PORTS + net::MAX_UPLINKS;
+const _: () = assert!(MAX_CHUNKS < NIL as usize);
+/// Backlogs the pool in the image has reserves for: each NIC's and the
+/// first ports'.
+pub const BACKLOGS: usize = net::POOL_BASE_PORTS + net::MAX_UPLINKS;
 /// Chunks kept for each backlog: two frames of any size.
-pub const RESERVED: usize = 2 * net::MAX_FRAME.div_ceil(CHUNK);
+pub const RESERVED: usize = net::POOL_RESERVE;
 /// Chunks the backlogs share beyond their reserves.
 pub const SHARED: usize = CHUNKS - BACKLOGS * RESERVED;
 const _: () = assert!(BACKLOGS * RESERVED < CHUNKS);
@@ -44,10 +52,13 @@ struct Meta {
 }
 
 pub struct Pool {
+    /// Chunks 0..CHUNKS; those from CHUNKS on are at net::pool_grow_va.
     data: [[u8; CHUNK]; CHUNKS],
     /// The next chunk of a frame, or of the free list.
-    next: [u16; CHUNKS],
-    meta: [Meta; CHUNKS],
+    next: [u16; MAX_CHUNKS],
+    meta: [Meta; MAX_CHUNKS],
+    /// Chunks there are: CHUNKS, and RESERVED for each step grown.
+    chunks: usize,
     free: u16,
     nfree: usize,
     /// Chunks the backlogs hold beyond their reserves, of SHARED.
@@ -57,8 +68,10 @@ pub struct Pool {
 /// Zero, so that it takes no room in the image (.bss); take() links it.
 static mut POOL: Pool = Pool {
     data: [[0; CHUNK]; CHUNKS],
-    next: [0; CHUNKS],
-    meta: [Meta { len: 0, hdr: [0; HDR_SIZE], next: 0 }; CHUNKS],
+    next: [0; MAX_CHUNKS],
+    meta: [Meta { len: 0, hdr: [0; HDR_SIZE], next: 0 }; MAX_CHUNKS],
+    // take() sets it: all zero, the pool stays in .bss.
+    chunks: 0,
     free: 0,
     nfree: 0,
     over: 0,
@@ -97,7 +110,7 @@ impl Frame for Held<'_> {
     fn copy_to(&self, dst: &mut [u8]) {
         let mut c = self.first;
         for part in dst.chunks_mut(CHUNK) {
-            part.copy_from_slice(&self.pool.data[c as usize][..part.len()]);
+            part.copy_from_slice(&self.pool.chunk(c)[..part.len()]);
             c = self.pool.next[c as usize];
         }
     }
@@ -106,7 +119,7 @@ impl Frame for Held<'_> {
         let (mut c, mut at) = (self.first, 0);
         while at < self.len() {
             let n = (self.len() - at).min(CHUNK);
-            unsafe { crate::offload::copy_volatile(self.pool.data[c as usize].as_ptr(), dst.add(at), n) };
+            unsafe { crate::offload::copy_volatile(self.pool.chunk(c).as_ptr(), dst.add(at), n) };
             c = self.pool.next[c as usize];
             at += n;
         }
@@ -123,13 +136,50 @@ pub fn take() -> &'static mut Pool {
     p.free = 0;
     p.nfree = CHUNKS;
     p.over = 0;
+    p.chunks = CHUNKS;
     p
 }
 
 impl Pool {
+    fn chunk(&self, c: u16) -> &[u8; CHUNK] {
+        let c = c as usize;
+        match c.checked_sub(CHUNKS) {
+            None => &self.data[c],
+            // Mapped by root before `grow` counted it.
+            Some(k) => unsafe { &*((net::pool_grow_va(0) + k * CHUNK) as *const [u8; CHUNK]) },
+        }
+    }
+
+    fn chunk_mut(&mut self, c: u16) -> &mut [u8; CHUNK] {
+        let c = c as usize;
+        match c.checked_sub(CHUNKS) {
+            None => &mut self.data[c],
+            Some(k) => unsafe { &mut *((net::pool_grow_va(0) + k * CHUNK) as *mut [u8; CHUNK]) },
+        }
+    }
+
+    /// Backlogs the pool has reserves for.
+    pub fn backlogs(&self) -> usize {
+        BACKLOGS + (self.chunks - CHUNKS) / RESERVED
+    }
+
+    /// Root has mapped `steps` steps of chunks (net::pool_grow_va): add
+    /// those not added yet to the free list, each a reserve more.  The
+    /// steps are root's word, bounded here; the pool never shrinks.
+    pub fn grow(&mut self, steps: usize) {
+        let to = CHUNKS + steps.min(net::POOL_MAX_STEPS) * RESERVED;
+        while self.chunks < to {
+            self.next[self.chunks] = self.free;
+            self.free = self.chunks as u16;
+            self.nfree += 1;
+            self.chunks += 1;
+        }
+    }
+
     /// Append a frame to `q` if it fits: in `q`'s limits (frames, chunks),
     /// in its reserve or its share of the shared chunks, and in the chunks
-    /// free.  There are at most BACKLOGS FIFOs.
+    /// free.  There are at most `backlogs()` FIFOs (netd adds no port the
+    /// pool has no reserve for).
     pub fn push(&mut self, q: &mut Fifo, frame: &[u8], hdr: &[u8; HDR_SIZE], max_frames: usize, max_chunks: usize) -> bool {
         let need = frame.len().div_ceil(CHUNK).max(1);
         let held = q.chunks.saturating_sub(RESERVED);
@@ -144,7 +194,7 @@ impl Pool {
         let first = self.free;
         let mut c = first;
         for (k, part) in frame.chunks(CHUNK).enumerate() {
-            self.data[c as usize][..part.len()].copy_from_slice(part);
+            self.chunk_mut(c)[..part.len()].copy_from_slice(part);
             if k + 1 < need {
                 c = self.next[c as usize];
             }
