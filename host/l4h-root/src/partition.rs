@@ -183,3 +183,8 @@ pub fn serial_ring(alloc: &mut Alloc, devmem: &mut DevMem) -> Option<Range<Slot>
     let d = get().filter(|d| !d.is_primary() && d.serial.size == core::mem::size_of::<serial::Ring>() as u64)?;
     ring_frames(alloc, devmem, d.serial)
 }
+
+/// TEMP stub until the shim's flag lands.
+pub fn cores_unverified() -> bool {
+    false
+}

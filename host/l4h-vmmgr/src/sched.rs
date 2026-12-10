@@ -47,11 +47,20 @@ pub fn smt_abi(s: Smt) -> u64 {
 /// are never leased: CPU 0's too, where root, logd and vmmgr run, and
 /// `host_cpus`, where root runs other components of its own (trustd, and
 /// nicds on a host without service CPUs; VmmgrConfig::host_cpus).
+///
+/// Whole-core policies need the cores to be known (Topology::verified):
+/// on a flat topology every CPU would pass for a whole core, so the node
+/// shares cores instead, and says so.
 pub fn host_policy(mut info: HostInfo, raw: u64, host_cpus: u128) -> HostInfo {
     info.smt = smt_of(raw).unwrap_or_else(|| {
         l4h_rt::log!("l4h-vmmgr: unknown SMT policy {}; sharing cores", raw);
         Smt::Shared
     });
+    if info.smt != Smt::Shared && !info.topology.verified() {
+        l4h_rt::log!("l4h-vmmgr: SMT policy {:?} refused: CPU topology unverified (no CPUID topology, or cores \
+            shared with another partition); sharing cores", info.smt);
+        info.smt = Smt::Shared;
+    }
     let service = policy::whole_cores(&info.topology, info.service_cpus);
     info.usable = policy::usable(&info.topology, info.smt) & !service;
     if info.usable == 0 {
@@ -60,6 +69,16 @@ pub fn host_policy(mut info: HostInfo, raw: u64, host_cpus: u128) -> HostInfo {
     }
     info.reserved = policy::whole_cores(&info.topology, 1 | host_cpus) | service;
     info
+}
+
+/// A new guest's policy: its own (`own`), or the node's.  A whole-core
+/// lease needs a verified topology (host_policy): ENODEV without.
+pub fn smt_for(info: &HostInfo, own: Option<Smt>) -> Result<Smt, Errno> {
+    let smt = Smt::effective(info.smt, own);
+    if smt.exclusive() && !info.topology.verified() {
+        return Err(l4h_host::errno::ENODEV);
+    }
+    Ok(smt)
 }
 
 /// Balancer period.
@@ -84,8 +103,11 @@ const HOME: usize = 0;
 /// anyone waiting for it, and one TLB-bitmap flush of vmmgr's VSpace at
 /// the end reaches the CPUs visited in one parallel round, instead of a
 /// round trip each, one after the other, under the kernel lock.
-/// Fail-open: a CPU it cannot go to is read from afar; if it cannot get
-/// home it says so, and tries again from wherever it is next period.
+/// The contexts are grouped by CPU once (counting sort into CONTEXTS), so
+/// the reads take one pass over the contexts and one over the CPUs.
+/// Fail-open: a CPU it cannot go to is read from afar.  If it cannot get
+/// home it says so (STRANDED), and the next period goes home first,
+/// visits or not.
 fn read_consumption(h: &mut Vmmgr) {
     let contexts = h.guests.iter().flatten().flat_map(|g| {
         let vmm = g.vmm_limits.filter(|_| active(g)).map(|(core, _)| (core, g.vmm_usage));
@@ -96,39 +118,80 @@ fn read_consumption(h: &mut Vmmgr) {
     let own = crate::slot::SELF_SC.cap();
     let go = |info: &HostInfo, cpu: usize| info.sched_control(cpu)
         .sched_control_configure_flags(own, info.timeslice_us, info.timeslice_us, 0, 0, 0);
-    let mut done = 0u128;
-    // Not home since a failed return: go back first.
-    let mut away = STRANDED.load(core::sync::atomic::Ordering::Relaxed);
-    for cpu in (0..h.info.cores).filter(|&c| visit & 1 << c != 0) {
-        if go(&h.info, cpu).is_err() { continue; }
-        away = true;
-        read_on(h, 1 << cpu);
-        done |= 1 << cpu;
-    }
-    if away {
-        let home = go(&h.info, HOME);
-        if let Err(e) = home {
-            l4h_rt::log!("l4h-vmmgr: balancer: cannot return to CPU {}: {:?}", HOME, e);
+    CONTEXTS.with(|(ctx, start)| {
+        group_by_cpu(h, ctx, start);
+        let bucket = |cpu: usize| start[cpu] as usize..start[cpu + 1] as usize;
+        let mut done = 0u128;
+        let mut away = STRANDED.load(core::sync::atomic::Ordering::Relaxed);
+        for cpu in (0..h.info.cores).filter(|&c| visit & 1 << c != 0) {
+            if go(&h.info, cpu).is_err() { continue; }
+            away = true;
+            read_contexts(h, &ctx[bucket(cpu)]);
+            done |= 1 << cpu;
         }
-        STRANDED.store(home.is_err(), core::sync::atomic::Ordering::Relaxed);
-        // Its VSpace ran on those CPUs: unmaps need not interrupt them.
-        crate::vspace::flush_tlb_bitmap(crate::slot::VSPACE.cap());
-    }
-    read_on(h, !done);
+        if away {
+            let home = go(&h.info, HOME);
+            if let Err(e) = home {
+                l4h_rt::log!("l4h-vmmgr: balancer: cannot return to CPU {}: {:?}", HOME, e);
+            }
+            STRANDED.store(home.is_err(), core::sync::atomic::Ordering::Relaxed);
+            // Its VSpace ran on those CPUs: unmaps need not interrupt them.
+            crate::vspace::flush_tlb_bitmap(crate::slot::VSPACE.cap());
+        }
+        for cpu in (0..topology::MAX_CPUS).filter(|&c| done & 1 << c == 0) {
+            read_contexts(h, &ctx[bucket(cpu)]);
+        }
+    });
 }
 
 /// vmmgr could not return to HOME after reading elsewhere (read_consumption).
 static STRANDED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
-/// Read the contexts on the CPUs in `cpus` (read_consumption).
-fn read_on(h: &mut Vmmgr, cpus: u128) {
-    let on = |cpu: usize| cpus & 1 << cpu != 0;
-    for g in h.guests.iter_mut().flatten() {
-        if active(g) && on(g.vmm_limits.expect("VMM limits").0) {
-            g.vmm_consumed = g.vmm.as_ref().map_or(0, |vmm| consumed(vmm.sc));
+/// A context read_consumption reads: guest `guest`'s vCPU `vcpu` (both of
+/// its contexts), or its VMM's (VMM_CONTEXT).
+#[derive(Clone, Copy)]
+struct Context { guest: u8, vcpu: u8 }
+const VMM_CONTEXT: u8 = u8::MAX;
+const MAX_CONTEXTS: usize = crate::MAX_GUESTS * (l4h_abi::MAX_VCPUS + 1);
+const _: () = assert!(crate::MAX_GUESTS <= u8::MAX as usize && l4h_abi::MAX_VCPUS < VMM_CONTEXT as usize);
+/// The contexts by CPU: CPU c's are [start[c], start[c + 1]).  Too large
+/// for the stack, as SAMPLES.
+static CONTEXTS: Scratch<([Context; MAX_CONTEXTS], [u32; topology::MAX_CPUS + 1])> =
+    Scratch::new(([Context { guest: 0, vcpu: 0 }; MAX_CONTEXTS], [0; topology::MAX_CPUS + 1]));
+
+/// Fill `ctx` and `start` with the contexts to read (those of running
+/// guests' vCPUs, and of VMMs that can run), grouped by CPU.
+fn group_by_cpu(h: &Vmmgr, ctx: &mut [Context; MAX_CONTEXTS], start: &mut [u32; topology::MAX_CPUS + 1]) {
+    let each = |f: &mut dyn FnMut(usize, Context)| {
+        for g in h.guests.iter().flatten() {
+            if active(g) {
+                f(g.vmm_limits.expect("VMM limits").0, Context { guest: g.id as u8, vcpu: VMM_CONTEXT });
+            }
+            if g.state != State::Running { continue; }
+            for (v, vcpu) in g.vcpus.iter().enumerate() {
+                f(vcpu.core, Context { guest: g.id as u8, vcpu: v as u8 });
+            }
         }
-        if g.state != State::Running { continue; }
-        for v in g.vcpus.iter_mut().filter(|v| on(v.core)) {
+    };
+    let mut next = [0u32; topology::MAX_CPUS + 1];
+    each(&mut |cpu, _| next[cpu + 1] += 1);
+    for c in 0..topology::MAX_CPUS {
+        next[c + 1] += next[c];
+    }
+    *start = next;
+    each(&mut |cpu, c| {
+        ctx[next[cpu] as usize] = c;
+        next[cpu] += 1;
+    });
+}
+
+/// Read `contexts` into Vcpu::consumed and Guest::vmm_consumed.
+fn read_contexts(h: &mut Vmmgr, contexts: &[Context]) {
+    for c in contexts {
+        let Some(g) = h.guests[c.guest as usize].as_mut() else { continue };
+        if c.vcpu == VMM_CONTEXT {
+            g.vmm_consumed = g.vmm.as_ref().map_or(0, |vmm| consumed(vmm.sc));
+        } else if let Some(v) = g.vcpus.get_mut(c.vcpu as usize) {
             v.consumed = [consumed(v.sc_k), v.sc_u.map_or(0, consumed)];
         }
     }

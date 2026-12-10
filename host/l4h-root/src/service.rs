@@ -14,8 +14,9 @@ pub const MAX_SERVICE_CPUS: usize = 8;
 /// drivers before (and keeps the QEMU tests' small hosts as they were).
 pub const AUTO_MIN_CPUS: usize = 8;
 /// Without MSI remapping in x2APIC format (vtd.rs, amdvi.rs) or extended
-/// destination IDs, an MSI reaches only APIC IDs below 256.
-pub const MAX_MSI_APIC: u32 = 255;
+/// destination IDs, an MSI names an 8-bit APIC ID, and 0xff is the
+/// broadcast: a service CPU's APIC ID is at most 254.
+pub const MAX_MSI_APIC: u32 = 254;
 
 /// The default count (`service_cpus=auto`): none below AUTO_MIN_CPUS, then
 /// one per 16 CPUs, from 1 to 4.

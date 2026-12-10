@@ -326,7 +326,8 @@ impl Vmmgr {
         let id = (0..MAX_GUESTS).find(|&i| self.guest(i).is_none()).ok_or(ctl::ENOSPC)?;
         // Placed before slot tracking starts: a refused lease returns here
         // with nothing to give back.
-        let smt = sched::Smt::effective(self.info.smt, cfg.smt);
+        let smt = sched::smt_for(&self.info, cfg.smt)
+            .inspect_err(|_| info!("l4h-vmmgr: cannot create guest '{}': CPU topology unverified, no whole-core lease", cfg.name))?;
         let cores = sched::place(self, cfg.vcpus, self.info.stagger(), smt, cfg.dom0).ok_or(ctl::ENOSPC)
             .inspect_err(|_| info!("l4h-vmmgr: cannot create guest '{}': too few free whole cores for {:?}", cfg.name, smt))?;
         self.alloc.slots.track(id);
@@ -383,7 +384,8 @@ impl Vmmgr {
         let id = (0..MAX_GUESTS).find(|&i| self.guest(i).is_none()).ok_or(ctl::ENOSPC)?;
         // Placed before slot tracking starts: a refused lease returns here
         // with nothing to give back.
-        let smt = sched::Smt::effective(self.info.smt, cfg.smt);
+        let smt = sched::smt_for(&self.info, cfg.smt)
+            .inspect_err(|_| info!("l4h-vmmgr: cannot create guest '{}': CPU topology unverified, no whole-core lease", cfg.name))?;
         let cores = sched::place(self, cfg.vcpus, self.info.stagger(), smt, false).ok_or(ctl::ENOSPC)
             .inspect_err(|_| info!("l4h-vmmgr: cannot create guest '{}': too few free whole cores for {:?}", cfg.name, smt))?;
         self.alloc.slots.track(id);
@@ -750,7 +752,8 @@ fn main(info: &'static Info) -> ! {
     }
     let asids = AsidPools::new(pools);
     let cores = cfg.cores as usize;
-    let topology = topology::Topology::from_raw(cfg.topo_cpus as usize, cfg.topo_physical, cfg.topo_order);
+    let topology = topology::Topology::from_raw(cfg.topo_cpus as usize, cfg.topo_physical, cfg.topo_order)
+        .with_verified(cfg.topo_verified != 0);
     let dom0_cpu0_core = cfg.dom0_cpu0_core.checked_sub(1).map(|cpu| cpu as usize);
     let info = HostInfo {
         cores,
