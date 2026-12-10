@@ -20,6 +20,8 @@ rustc +stable --edition=2024 --test "$root/tests/mkshim-madt.rs" -o "$out/mkshim
 "$out/mkshim-madt-tests"
 rustc +stable --edition=2024 --test "$root/tests/mkshim-split.rs" -o "$out/mkshim-split-tests"
 "$out/mkshim-split-tests"
+rustc +stable --edition=2024 --test "$root/tests/mkshim-elf.rs" -o "$out/mkshim-elf-tests"
+"$out/mkshim-elf-tests"
 # The device tree walk that tells root whether QEMU virt's GICv2m is
 # there (host/l4h-root/src/fdt.rs), also on QEMU's own trees if it is
 # installed.

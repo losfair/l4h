@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: BSD-2-Clause
+
 //! The multikernel CPU split (DESIGN.md §11.4): which CPUs each partition
 //! of l4h-mk.conf gets, in whole physical cores, and which CPU leads each.
 //! The one copy of these rules: `l4hctl mk-check` (mkcheck.rs) applies
@@ -63,6 +65,16 @@ pub const MAX_MSI_APIC: u32 = 254;
 /// xAPIC destination, so a CPU of a larger ID (listed in the MADT's x2APIC
 /// entries) cannot be started.  The x2APIC kernel (generic) starts any.
 pub const MAX_XAPIC_APIC: u32 = 254;
+
+/// Whether kernels built with this seL4 `KernelLAPICMode`
+/// (tools/build-kernel.sh's L4H_LAPIC_MODE; unset is X2APIC) run in xAPIC
+/// mode: the shim is built with its slot kernels' mode, and mk-check is
+/// told it (`--xapic`) by the installer, from the variant.
+// l4h-mkshim's (l4hctl takes --xapic).
+#[allow(dead_code)]
+pub fn xapic_mode(lapic_mode: Option<&str>) -> bool {
+    matches!(lapic_mode, Some("XAPIC"))
+}
 
 /// One enabled CPU of the MADT, in MADT order.
 #[derive(Clone, Copy, PartialEq, Debug)]

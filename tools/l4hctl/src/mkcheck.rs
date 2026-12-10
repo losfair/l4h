@@ -227,7 +227,9 @@ fn smt() -> Option<u32> {
 }
 
 /// `mk-check --cpus`: for the installer (tools/install/install.py), the
-/// split's limits, then each enabled CPU of the MADT, in MADT order, with
+/// split's limits, the SRAT proximity domain of the boot CPU if Linux
+/// shows which it is (partition 0 must have it: `boot-domain`), then each
+/// enabled CPU of the MADT, in MADT order, with
 /// its APIC ID, SRAT proximity domain (what `node:` names) and the Linux
 /// NUMA node of the Linux CPU of that APIC ID (`-` if Linux does not show
 /// it): Linux numbers its nodes its own way, and PCI devices say theirs.
@@ -252,6 +254,9 @@ fn cpu_table(root: &Path) -> Result<String> {
     }
     let linux_node = |apic: u32| linux.iter().find(|&(_, &a)| a == apic).and_then(|(cpu, _)| node_of.get(cpu));
     let mut out = format!("max-cpus {MAX_CPUS}\nmax-nodes {MAX_NODES}\n");
+    if let Boot::Known(b) = boot(&cpus, &linux)? {
+        out += &format!("boot-domain {}\n", cpus[b].node);
+    }
     for (i, c) in cpus.iter().enumerate() {
         let node = linux_node(c.apic).map_or("-".to_string(), |n| n.to_string());
         out += &format!("cpu {i} apic {} domain {} linux-node {node}\n", c.apic, c.node);
@@ -279,6 +284,25 @@ pub fn run(args: &[String]) -> Result<i32> {
         return Ok(0);
     }
     check(root, path.unwrap_or("/boot/efi/l4h/l4h-mk.conf"), smt(), xapic)
+}
+
+/// split::split, but with the boot CPU unknown (Boot::Assumed) a refusal
+/// that another boot CPU would not meet is not one: the shim knows its
+/// boot CPU and decides at boot.  Each CPU is tried as the shim would take
+/// it (Boot::Known), and the split goes on with the first that passes.
+fn split_cpus(asks: &[Cpus], cpus: &[Cpu], smt: u32, boot: Boot, xapic: bool) -> std::result::Result<split::Split, split::Refusal> {
+    let refusal = match split::split(asks, cpus, smt, boot, xapic) {
+        Err(r) if matches!(boot, Boot::Assumed(_)) => r,
+        other => return other,
+    };
+    match (0..cpus.len()).find_map(|i| split::split(asks, cpus, smt, Boot::Known(i), xapic).ok().map(|s| (i, s))) {
+        Some((i, s)) => {
+            println!("note: with the MADT's first CPU booting, the shim would refuse this ({refusal}); with APIC ID {} \
+                booting it would not: the shim decides at boot, by the CPU that boots", cpus[i].apic);
+            Ok(s)
+        }
+        None => Err(refusal),
+    }
 }
 
 fn native(root: &Path) -> Result<()> {
@@ -315,7 +339,7 @@ fn check(root: &Path, path: &str, smt: Option<u32>, xapic: bool) -> Result<i32> 
             start them (check with --xapic)", split::MAX_XAPIC_APIC);
     }
     let asks: Vec<Cpus> = parts.iter().map(|p| p.cpus).collect();
-    let s = split::split(&asks, cpus, smt.unwrap_or(0), boot, xapic).map_err(|r| Error(r.to_string()))?;
+    let s = split_cpus(&asks, cpus, smt.unwrap_or(0), boot, xapic).map_err(|r| Error(r.to_string()))?;
     // PCI functions.
     let mut fowner: BTreeMap<u16, usize> = funcs.iter().map(|f| (f.bdf, 0)).collect();
     for (k, p) in parts.iter().enumerate() {
@@ -655,7 +679,7 @@ mod tests {
         // What the installer counts them by: every enabled CPU, the
         // offline ones without a Linux node.
         let table = cpu_table(&m.0).unwrap();
-        assert!(table.starts_with(&format!("max-cpus {max}\nmax-nodes {MAX_NODES}\ncpu 0 apic 0 domain 0 linux-node 0\n\
+        assert!(table.starts_with(&format!("max-cpus {max}\nmax-nodes {MAX_NODES}\nboot-domain 0\ncpu 0 apic 0 domain 0 linux-node 0\n\
             cpu 1 apic 1 domain 0 linux-node -\n")), "{table}");
         assert_eq!(table.lines().filter(|l| l.contains(" domain 1 ")).count(), 2 * max as usize);
         // Four partitions of whole cores fit.
@@ -670,7 +694,7 @@ mod tests {
         let m = Machine::new();
         m.madt(&[(0, 0), (1, 0), (2, 4), (3, 4)]);
         m.linux(&[(0, 0), (1, 0), (2, 1), (3, 1)]);
-        assert_eq!(cpu_table(&m.0).unwrap(), "max-cpus 64\nmax-nodes 32\ncpu 0 apic 0 domain 0 linux-node 0\n\
+        assert_eq!(cpu_table(&m.0).unwrap(), "max-cpus 64\nmax-nodes 32\nboot-domain 0\ncpu 0 apic 0 domain 0 linux-node 0\n\
             cpu 1 apic 1 domain 0 linux-node 0\ncpu 2 apic 2 domain 4 linux-node 1\ncpu 3 apic 3 domain 4 linux-node 1\n"
             .replace("max-cpus 64", &format!("max-cpus {MAX_CPUS}")));
         m.conf(&two("p0.cpus = node:0\np1.cpus = node:4"));
@@ -678,6 +702,13 @@ mod tests {
         assert_eq!(m.apics(1), [2, 3]);
         m.conf(&two("p0.cpus = node:0\np1.cpus = node:1"));
         assert_eq!(m.refused(), "p1.cpus: no CPU");
+        // The installer puts the boot CPU's domain in partition 0: Linux's
+        // CPU 0 is APIC ID 2, in domain 4.
+        m.linux(&[(2, 1), (3, 1), (0, 0), (1, 0)]);
+        assert!(cpu_table(&m.0).unwrap().contains("\nboot-domain 4\n"));
+        // Without Linux's CPU 0 it says nothing of it.
+        fs::remove_file(m.0.join("proc/cpuinfo")).unwrap();
+        assert!(!cpu_table(&m.0).unwrap().contains("boot-domain"));
     }
 
     #[test]
@@ -702,6 +733,31 @@ mod tests {
         assert_eq!(m.check().unwrap(), 0);
         m.conf(&two(""));
         assert_eq!(m.apics(0), [4, 5, 0, 1]);
+    }
+
+    #[test]
+    fn an_unknown_boot_cpu_is_left_to_the_shim() {
+        // SMT2 cores {0, 1}, {5} (4 disabled) and {255} (254 disabled),
+        // the MADT listing APIC ID 5 first, two CPUs each.  With 5 booting,
+        // partition 0 takes its one-thread core and then would split core
+        // 0: refused.  With 0 or 1 booting the split is whole cores.
+        let m = Machine::new();
+        m.madt(&[(5, 0), (1, 0), (255, 1), (0, 1)]);
+        m.1.set(Some(1));
+        m.conf(&two("p0.cpus = 2\np1.cpus = 2"));
+        m.linux(&[(5, 0), (1, 0), (255, 1), (0, 1)]);
+        assert!(m.check().is_err(), "the boot CPU is known to be 5");
+        m.linux(&[(1, 0), (5, 0), (255, 1), (0, 1)]);
+        assert_eq!(m.check().unwrap(), 0);
+        assert_eq!(m.apics(0), [1, 0]);
+        // Unknown: the MADT's first (5) would be refused, another would
+        // not, so the shim decides at boot.
+        fs::remove_file(m.0.join("proc/cpuinfo")).unwrap();
+        assert_eq!(m.check().unwrap(), 0);
+        // Refused whichever CPU boots (a CPU more than there are): still
+        // refused.
+        m.conf(&two("p0.cpus = 2\np1.cpus = 3"));
+        assert!(m.check().is_err());
     }
 
     #[test]

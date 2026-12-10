@@ -1094,20 +1094,22 @@ fn main(info: &'static Info) -> ! {
         // its VMM may have kicked already, and read the page's link state,
         // DOWN.  Serve the port as if kicked, and signal it.
         deferred_tx |= added;
-        // With slots or uplink frames deferred, poll for notifications
-        // (badge zero when idle) and come back for the rest.
-        let waiting = deferred_tx.is_empty() && deferred_rx == 0 && d.deferred_ports.is_empty();
+        // Poll first: a busy client has kicked again by now, and netd
+        // goes on to serve it.  It waits only with no notification and
+        // no slots or uplink frames deferred (to come back for).
+        let next = ntfn.poll().1;
+        let idle = next == 0 && deferred_tx.is_empty() && deferred_rx == 0 && d.deferred_ports.is_empty();
         // Only an uplink's turn changes its status.
         let uplinks = (signalled || rx != 0) && d.uplinks_changed();
         let now = rdtsc();
-        if publish::due(publish::Pass { waiting, commands: answered, uplinks }, now.wrapping_sub(published_at), d.tsc_hz) {
+        if publish::due(publish::Pass { idle, commands: answered, uplinks }, now.wrapping_sub(published_at), d.tsc_hz) {
             d.publish(published);
             published_at = now;
         }
         if answered {
             l4h_rt::mailbox::signal();
         }
-        badge = if waiting { ntfn.wait().1 } else { ntfn.poll().1 };
+        badge = if idle { ntfn.wait().1 } else { next };
     }
 }
 

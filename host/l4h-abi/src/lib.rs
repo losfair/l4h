@@ -45,7 +45,8 @@ pub const BLOCK_SIZE: usize = 1 << BLOCK_SHIFT;
 pub const RAM_L2_BITS: usize = 9;
 pub const SLOT_RAM_L1_BASE: usize = 576;
 /// vCPUs a PV guest has at most: its vCPU slots end where the RAM CNodes
-/// begin (an HVM guest has no such slots and goes to MAX_VCPUS).
+/// begin.  An HVM guest has no such slots; its limit is
+/// l4h_host::hvm::MAX_VCPUS (64 on x86_64, MAX_VCPUS on AArch64).
 pub const PV_MAX_VCPUS: usize = (SLOT_RAM_L1_BASE - SLOT_VCPU_BASE) / VCPU_STRIDE;
 const _: () = assert!(slot_vcpu(PV_MAX_VCPUS) <= SLOT_RAM_L1_BASE && PV_MAX_VCPUS == 64 && PV_MAX_VCPUS <= MAX_VCPUS);
 pub const MAX_RAM_L1: usize = 64;

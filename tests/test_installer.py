@@ -395,6 +395,8 @@ class MultikernelPreflight(unittest.TestCase):
         self.l4hctl = str(self.root / "package/bin/l4hctl")
         self.calls, self.checked = [], []
         self.verdict = None
+        # The boot CPU's SRAT domain (None: mk-check does not say).
+        self.boot_domain = None
         # Two SRAT domains of 8 CPUs, Linux nodes 0 and 1.
         self.cpus = [(n // 8, n // 8) for n in range(16)]
         self.preflight = installer.Preflight(installer.arguments(["--check", "--partitions", "2"]), self.root,
@@ -413,7 +415,8 @@ class MultikernelPreflight(unittest.TestCase):
         self.calls.append(args)
         self.assertEqual(args[:2], (self.l4hctl, "mk-check"))
         if args[2:] == ("--cpus",):
-            return "max-cpus 64\nmax-nodes 32\n" + "".join(
+            boot = "" if self.boot_domain is None else "boot-domain {}\n".format(self.boot_domain)
+            return "max-cpus 64\nmax-nodes 32\n" + boot + "".join(
                 "cpu {} apic {} domain {} linux-node {}\n".format(i, i, d, "-" if n is None else n)
                 for i, (d, n) in enumerate(self.cpus))
         conf = Path(args[-1])
@@ -488,6 +491,24 @@ class MultikernelPreflight(unittest.TestCase):
         self.pci("00:09.0", 0x010802, 6, node=2)
         self.pci("00:0a.0", 0x020000, 7, node=2)
         self.assertIn("p1.pci = 0000:00:06.0, 0000:00:08.0\n", self.preflight.multikernel(self.plan))
+
+    def test_the_boot_cpus_domain_is_partition_0s(self):
+        # Domains 0 and 4 of 2 CPUs each, the boot CPU in domain 4: the
+        # shim refuses a partition 0 without it, so domain 4 is p0's.
+        self.cpus = [(0, 0)] * 2 + [(4, 1)] * 2
+        self.boot_domain = 4
+        self.assertIn("p0.cpus = node:4\np1.cpus = node:0\n", self.preflight.multikernel(self.plan))
+        # Unknown (an older mk-check, or Linux without CPU 0's APIC ID):
+        # the lowest domain first, and mk-check and the shim decide.
+        self.boot_domain = None
+        self.assertIn("p0.cpus = node:0\np1.cpus = node:4\n", self.preflight.multikernel(self.plan))
+        # Three domains into two partitions: the boot CPU's group, with
+        # the domain it shares, goes first.
+        self.cpus = [(0, 0)] * 2 + [(1, 1)] * 2 + [(2, 2)] * 4
+        self.boot_domain = 2
+        self.assertIn("p0.cpus = node:2\np1.cpus = node:0,1\n", self.preflight.multikernel(self.plan))
+        self.boot_domain = 1
+        self.assertIn("p0.cpus = node:0,1\np1.cpus = node:2\n", self.preflight.multikernel(self.plan))
 
     def test_unreadable_cpu_table(self):
         self.command = lambda *args: "cpu 0 apic 0 node 0\n"
