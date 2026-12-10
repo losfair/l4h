@@ -274,20 +274,72 @@ class MultikernelConfig(unittest.TestCase):
 
     def test_one_partition_per_node(self):
         devices = [self.nvme("00:04.0", 0), self.nic("00:05.0", 0), self.nic("80:05.0", 1), self.nvme("80:04.0", 1)]
-        text = installer.mk_configuration(2, [0, 1], devices, {"00:04.0", "00:05.0"})
+        text = installer.mk_configuration(2, {0: 16, 1: 16}, devices, {"00:04.0", "00:05.0"})
         self.assertIn("partitions = 2\n", text)
         self.assertIn("p0.cpus = node:0\n", text)
         self.assertIn("p1.cpus = node:1\np1.pci = 0000:80:04.0, 0000:80:05.0\n", text)
 
     def test_fewer_nodes_than_partitions(self):
         devices = [self.nvme("00:0%d.0" % i, -1) for i in range(1, 4)] + [self.nic("01:0%d.0" % i, -1) for i in range(1, 4)]
-        text = installer.mk_configuration(3, [0], devices, {"00:01.0", "01:01.0"})
+        text = installer.mk_configuration(3, {0: 12}, devices, {"00:01.0", "01:01.0"})
         self.assertNotIn("cpus", text)
         self.assertIn("p1.pci = 0000:00:02.0, 0000:01:02.0\np2.pci = 0000:00:03.0, 0000:01:03.0\n", text)
 
+    def devices(self, nodes):
+        """An NVMe controller and a NIC on each node, partition 0's on node 0."""
+        out = []
+        for n in nodes:
+            out += [self.nvme("%02x:04.0" % (n * 16), n), self.nic("%02x:05.0" % (n * 16), n)]
+        return out
+
+    def test_every_node_in_some_partition(self):
+        for partitions, nodes, cpus in (
+                (2, 4, ["node:0,1", "node:2,3"]),
+                (2, 3, ["node:0", "node:1,2"]),
+                (4, 8, ["node:0,1", "node:2,3", "node:4,5", "node:6,7"]),
+                (3, 4, ["node:0", "node:1", "node:2,3"]),
+                (2, 2, ["node:0", "node:1"])):
+            with self.subTest(partitions=partitions, nodes=nodes):
+                text = installer.mk_configuration(partitions, {n: 16 for n in range(nodes)},
+                                                  self.devices(range(nodes)), {"00:04.0", "00:05.0"})
+                self.assertIn("p0.cpus = %s\n" % cpus[0], text)
+                for k in range(1, partitions):
+                    self.assertIn("p%d.cpus = %s\np%d.pci = " % (k, cpus[k], k), text)
+                named = sorted(int(n) for line in text.splitlines() if ".cpus = node:" in line
+                               for n in line.split(":", 1)[1].split(","))
+                self.assertEqual(named, list(range(nodes)))
+
+    def test_devices_prefer_the_partitions_nodes(self):
+        # Partition 1 has nodes 2 and 3; node 3's devices are the only free ones.
+        devices = self.devices([0, 1, 3])
+        text = installer.mk_configuration(2, {0: 8, 1: 8, 2: 8, 3: 8}, devices, {"00:04.0", "00:05.0"})
+        self.assertIn("p1.cpus = node:2,3\np1.pci = 0000:30:04.0, 0000:30:05.0\n", text)
+
+    def test_memory_only_nodes_are_left_out(self):
+        text = installer.mk_configuration(2, {0: 8, 1: 0, 2: 8}, self.devices([0, 2]), {"00:04.0", "00:05.0"})
+        self.assertIn("p0.cpus = node:0\n", text)
+        self.assertIn("p1.cpus = node:2\n", text)
+
+    def test_a_partition_has_at_most_64_cpus(self):
+        # A node of 96 CPUs cannot be one partition.
+        with self.assertRaisesRegex(installer.Incompatible, r"more than 64 CPUs.*0: 96, 1: 96.*try --partitions 3"):
+            installer.mk_configuration(2, {0: 96, 1: 96}, self.devices([0, 1]), {"00:04.0", "00:05.0"})
+        # More partitions than nodes: the shim's even shares, 64 each.
+        text = installer.mk_configuration(3, {0: 96, 1: 96}, self.devices([0, 1, 2]), {"00:04.0", "00:05.0"})
+        self.assertNotIn("cpus", text)
+        # Two nodes of 40 in one partition are too many; four partitions fit.
+        with self.assertRaisesRegex(installer.Incompatible, "try --partitions 4"):
+            installer.mk_configuration(2, {n: 40 for n in range(4)}, self.devices(range(4)), {"00:04.0", "00:05.0"})
+        # Nothing fits within 8 partitions.
+        with self.assertRaisesRegex(installer.Incompatible, "by hand"):
+            installer.mk_configuration(2, {n: 80 for n in range(8)}, self.devices(range(8)), {"00:04.0", "00:05.0"})
+        # Without enough nodes, the even share itself is too large.
+        with self.assertRaisesRegex(installer.Incompatible, "more than 64 CPUs"):
+            installer.mk_configuration(2, {0: 129}, self.devices([0, 1]), {"00:04.0", "00:05.0"})
+
     def test_needs_a_disk_and_nic_each(self):
         with self.assertRaisesRegex(installer.Incompatible, "no NVMe controller left for partition 1"):
-            installer.mk_configuration(2, [0], [self.nic("00:05.0", 0)], set())
+            installer.mk_configuration(2, {0: 4}, [self.nic("00:05.0", 0)], set())
 
     def test_a_shared_isolation_group_stays_in_partition_0(self):
         # A dual-port NIC without ACS: one group.  Its second port is not
@@ -295,10 +347,10 @@ class MultikernelConfig(unittest.TestCase):
         devices = [self.nvme("00:04.0", 0), self.nvme("00:06.0", 0), self.nic("00:05.0", 0),
                    dict(self.nic("01:00.0", 0), group={"01:00.0", "01:00.1"}),
                    dict(self.nic("01:00.1", 0), group={"01:00.0", "01:00.1"}), dict(self.nic("02:00.0", 0), group={"02:00.0"})]
-        text = installer.mk_configuration(2, [0], devices, {"00:04.0", "00:05.0"})
+        text = installer.mk_configuration(2, {0: 4}, devices, {"00:04.0", "00:05.0"})
         self.assertIn("p1.pci = 0000:00:06.0, 0000:02:00.0\n", text)
         with self.assertRaisesRegex(installer.Incompatible, "no NIC left for partition 1"):
-            installer.mk_configuration(2, [0], devices[:5], {"00:04.0", "00:05.0"})
+            installer.mk_configuration(2, {0: 4}, devices[:5], {"00:04.0", "00:05.0"})
 
     def test_groups_from_sysfs(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -321,6 +373,13 @@ class MultikernelConfig(unittest.TestCase):
             pci("00:07.0", 0x020000, 4)
             pci("00:07.1", 0x040300, 4)
             pci("00:08.0", 0x020000, 5)
+            # Without NUMA nodes in sysfs, one node of every CPU.
+            self.assertNotIn("cpus", preflight.multikernel(plan))
+            for n, cpus in ((0, "0-3,8-11\n"), (1, "4-7,12-15\n"), (2, "\n")):
+                node = root / ("sys/devices/system/node/node%d" % n)
+                node.mkdir(parents=True)
+                (node / "cpulist").write_text(cpus)
+            self.assertIn("p0.cpus = node:0\np1.cpus = node:1\n", preflight.multikernel(plan))
             self.assertIn("p1.pci = 0000:00:06.0, 0000:00:08.0\n", preflight.multikernel(plan))
             # Without an IOMMU in Linux, a slot is taken for a group.
             shutil.rmtree(root / "sys")
