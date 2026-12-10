@@ -4,8 +4,8 @@
 # configuration space, root's service CPU selection
 # (host/l4h-root/src/service.rs), which MADT entries l4h-mkshim gives each
 # partition (boot/l4h-mkshim/src/madt.rs) and how many CPUs
-# (boot/l4h-mkshim/src/split.rs), and root's device tree walk
-# (host/l4h-root/src/fdt.rs).
+# (tools/l4hctl/src/split.rs, shared with l4hctl mk-check), and root's
+# device tree walk (host/l4h-root/src/fdt.rs).
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 out=$root/build/acstest

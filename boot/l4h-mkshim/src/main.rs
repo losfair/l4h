@@ -40,6 +40,10 @@ mod kvm_clock;
 mod madt;
 mod mem;
 mod pci;
+// The CPU split, shared with l4hctl mk-check (BSD-2-Clause), which alone
+// assumes a boot CPU (split::Boot::Assumed).
+#[path = "../../../tools/l4hctl/src/split.rs"]
+#[allow(dead_code)]
 mod split;
 
 use core::fmt::Write as _;
@@ -47,7 +51,7 @@ use core::fmt::Write as _;
 use l4h_partition::{self as part, Descriptor, MAX_PARTITIONS};
 
 use crate::boot::{BootInfo, E820_RAM, E820_RESERVED, Module};
-use crate::conf::{Conf, Cpus};
+use crate::conf::Conf;
 use crate::io::{Str, Vec, align_up, phys, phys_mut, rd16, rd32, rd64};
 use crate::mem::{Range, Ranges};
 
@@ -142,8 +146,8 @@ struct Plan {
     upstream: Vec<u16, { part::MAX_UPSTREAM }>,
 }
 
-// A partition's CPUs fit Plan::cpus.
-const _: () = assert!(split::MAX_CPUS <= 256);
+// A partition's CPUs fit Plan::cpus, the MADT's acpi::Acpi::cpus.
+const _: () = assert!(split::MAX_CPUS <= 256 && split::MAX_MADT == 1024 && split::MAX_PARTITIONS == MAX_PARTITIONS);
 
 /// Per partition: [0, 64K) multiboot information, [64K, 192K) ACPI copy,
 /// [192K, 256K) console ring, [256K, ...) descriptor.
@@ -449,111 +453,22 @@ fn num(s: &str) -> Option<u64> {
     }
 }
 
-/// Split the CPUs in whole physical cores (an APIC ID shifted right by
-/// `smt`, split::core_of): as configured, partition 0 always with the boot
-/// CPU, the rest evenly in APIC ID order, none with more than its kernel
-/// starts (split::MAX_CPUS).
+/// Split the CPUs as split::split does (mk-check makes the same split
+/// from Linux), with the CPU this runs on as the boot CPU.  The shim boots
+/// the kernels of every seL4 variant and does not know whether they run
+/// their local APICs in xAPIC mode: the installer and `mk-check --xapic`
+/// check that the xAPIC variants start every CPU.
 fn assign_cpus(conf: &Conf, cpus: &[acpi::Cpu], bsp: usize, smt: u32, plans: &mut [Plan]) {
-    let n = plans.len();
-    let want = |k: usize, i: usize| -> bool {
-        match conf.parts[k].cpus {
-            Cpus::Default | Cpus::Count(_) => false,
-            Cpus::Range(a, b) => (a as usize..=b as usize).contains(&i),
-            Cpus::Node(ref l) => l.contains(cpus[i].node),
-            Cpus::Apic(ref l) => l.contains(&cpus[i].apic_id),
-        }
-    };
-    let mut owner = [u8::MAX; 1024];
-    let mut asks = [split::Ask::Default; MAX_PARTITIONS];
-    for (k, ask) in asks.iter_mut().enumerate().take(n) {
-        let mut listed = 0;
-        for i in 0..cpus.len() {
-            if want(k, i) {
-                if owner[i] != u8::MAX {
-                    fail(format_args!("CPU {} (APIC ID {}) is in p{} and p{}", i, cpus[i].apic_id, owner[i], k));
-                }
-                owner[i] = k as u8;
-                listed += 1;
-            }
-        }
-        *ask = match conf.parts[k].cpus {
-            Cpus::Default => split::Ask::Default,
-            Cpus::Count(c) => split::Ask::Count(c as usize),
-            _ => split::Ask::Listed(listed),
-        };
+    let mut table: Vec<split::Cpu, { split::MAX_MADT }> = Vec::new();
+    for c in cpus {
+        table.must_push(split::Cpu { apic: c.apic_id, node: c.node });
     }
-    let mut core: Vec<u32, 1024> = Vec::new();
-    for c in cpus.iter() {
-        core.must_push(split::core_of(c.apic_id, smt));
-    }
-    if let Some((i, j)) = split::split_core(&core, &owner[..cpus.len()]) {
-        let (a, b) = ((i, cpus[i].apic_id), (j, cpus[j].apic_id));
-        if owner[j] == split::UNLISTED {
-            fail(format_args!("CPU {} (APIC ID {}) is in p{}, but its SMT sibling CPU {} (APIC ID {}) is not: list whole physical cores",
-                a.0, a.1, owner[i], b.0, b.1));
-        }
-        fail(format_args!("CPU {} (APIC ID {}) and its SMT sibling CPU {} (APIC ID {}) are in p{} and p{}: list whole physical cores",
-            a.0, a.1, b.0, b.1, owner[i], owner[j]));
-    }
-    // Counts and defaults from what is left, the boot CPU's core first,
-    // then in APIC ID order, which keeps each core's threads together.
-    let mut order: Vec<usize, 1024> = Vec::new();
-    for i in 0..cpus.len() {
-        if owner[i] == u8::MAX {
-            order.must_push(i);
-        }
-    }
-    order.sort_unstable_by_key(|&i| (core[i] != core[bsp], cpus[i].apic_id));
-    let mut threads: Vec<usize, 1024> = Vec::new();
-    for (x, &i) in order.iter().enumerate() {
-        if x > 0 && core[order[x - 1]] == core[i] {
-            *threads.last_mut().unwrap() += 1;
-        } else {
-            threads.must_push(1);
-        }
-    }
-    let mut counts = [0; MAX_PARTITIONS];
-    split::counts(&asks[..n], &threads, &mut counts).unwrap_or_else(|r| fail(format_args!("{}", r)));
-    for i in 0..cpus.len() {
-        if owner[i] != u8::MAX {
-            plans[owner[i] as usize].cpus.must_push(i);
-        }
-    }
-    let mut next = 0;
-    // Partition 0 first, so that it gets the boot CPU if it is left.
-    for k in 0..n {
-        for _ in 0..counts[k] {
-            plans[k].cpus.must_push(order[next]);
-            next += 1;
-        }
-    }
+    let parts: [split::Cpus; MAX_PARTITIONS] = core::array::from_fn(|k| conf.parts[k].cpus);
+    let s = split::split(&parts[..plans.len()], &table, smt, split::Boot::Known(bsp), false)
+        .unwrap_or_else(|r| fail(format_args!("{}", r)));
     for (k, p) in plans.iter_mut().enumerate() {
-        if p.cpus.is_empty() {
-            fail(format_args!("partition {} has no CPU", k));
-        }
-        // The boot CPU leads partition 0; any CPU leads the others.
-        if let Some(i) = p.cpus.iter().position(|&c| c == bsp) {
-            if k != 0 {
-                fail(format_args!("the boot CPU is in partition {}, not 0", k));
-            }
-            let c = p.cpus.remove(i);
-            p.cpus.insert(0, c);
-        } else if k == 0 {
-            fail(format_args!("partition 0 does not have the boot CPU (APIC ID {})", cpus[bsp].apic_id));
-        } else {
-            let i = (0..p.cpus.len()).min_by_key(|&i| cpus[p.cpus[i]].apic_id).unwrap();
-            let c = p.cpus.remove(i);
-            p.cpus.insert(0, c);
-        }
-        // The first CPU takes the partition's device interrupts, whose
-        // destination (an MSI's address, a VT-d or AMD-Vi remapping
-        // entry as root writes them) has 8 bits.
-        let first = cpus[p.cpus[0]].apic_id;
-        // 0xff is the xAPIC broadcast.
-        if first >= 0xff {
-            fail(format_args!("partition {}: its first CPU has APIC ID {}, but device interrupts reach APIC IDs up to 254 only", k, first));
-        }
-        for &c in p.cpus.iter() {
+        for c in s.cpus(k) {
+            p.cpus.must_push(c);
             if !p.nodes.contains(&cpus[c].node) {
                 // Past MAX_NODES nodes, the rest is taken from any node.
                 let _ = p.nodes.push(cpus[c].node);

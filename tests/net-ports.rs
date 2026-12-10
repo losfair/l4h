@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! netd's port kicks (l4h_host::net::{kick_port, take_kicks}): a kick word
-//! per port and a notification bit per group of 64.  No kick is lost
+//! per port and a notification bit per group of 8.  No kick is lost
 //! however the client's raise and netd's take interleave, netd takes only
-//! the ports whose own words were raised, and passes over more than 64
-//! ports still take turns going first (l4h-netd's turns.rs).  A port added
-//! after its client kicked sees what the kick published.  netd's frame
-//! pool has reserves for the ports root grew it for, no more.
+//! the ports whose own words were raised, one busy port costs it 9 atomic
+//! read-modify-writes, and passes over more than 64 ports still take turns
+//! going first (l4h-netd's turns.rs).  A port added after its client
+//! kicked sees what the kick published.  netd publishes for root before it
+//! waits, after root's commands, on an uplink's change and every 10 ms,
+//! not on every pass.  netd's frame pool has reserves for the ports root
+//! grew it for, no more, and refuses frames beyond them.
 #![allow(dead_code)]
 extern crate self as l4h_rt;
 pub use l4h_host as host;
@@ -15,6 +18,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 #[path = "../host/l4h-netd/src/turns.rs"] mod turns;
 #[path = "../host/l4h-netcore/src/offload.rs"] mod offload;
 #[path = "../host/l4h-netd/src/pool.rs"] mod pool;
+#[path = "../host/l4h-netd/src/publish.rs"] mod publish;
 
 fn words() -> Vec<AtomicU32> {
     (0..MAX_PORTS).map(|_| AtomicU32::new(0)).collect()
@@ -36,14 +40,49 @@ fn group_bit(p: usize) -> u64 {
 }
 
 #[test]
-fn badges_are_groups_of_64() {
-    assert!(MAX_PORTS >= 256 && PORT_GROUPS * PORT_GROUP == MAX_PORTS);
+fn badges_are_32_groups_of_8() {
+    assert_eq!((MAX_PORTS, PORT_GROUP, PORT_GROUPS), (256, 8, 32));
     for p in 0..MAX_PORTS {
-        assert_eq!(group_bit(p), 1 << (p / 64), "port {p}");
+        assert_eq!(group_bit(p), 1 << (p / 8), "port {p}");
     }
-    // The groups leave the uplink's, the links' and root's bits alone.
+    // The groups take bits 0-31, and leave the uplink's, the links' and
+    // root's bits alone.
     let ports = host::badges::netd::PORT.mask();
+    assert_eq!(ports, 0xffff_ffff);
     assert_eq!(ports & (host::badges::netd::UPLINK | host::badges::netd::LINK.mask() | host::badges::driver::CALL), 0);
+    // A group is not a word of PortSet: the set still has a bit a port.
+    assert_eq!(core::mem::size_of::<PortSet>() * 8, MAX_PORTS);
+}
+
+/// One client kicks over and over while the 7 others of its group, which
+/// netd serves too, are idle: each signal costs netd the take of the
+/// group's bit (its notification's) and a swap of each of the group's 8
+/// kick words, 9 read-modify-writes, where groups of 64 cost 65.
+#[test]
+fn one_busy_port_in_a_full_group_costs_9_rmws() {
+    let w = words();
+    let ntfn = AtomicU64::new(0);
+    let rmws = std::cell::Cell::new(0);
+    let busy = 8 * 13 + 5;
+    for round in 0..100 {
+        assert!(net::kick_port(&w[busy]), "round {round}: taken, so the kick signals");
+        ntfn.fetch_or(group_bit(busy), Ordering::AcqRel);
+        rmws.set(0);
+        // netd's wait takes the notification word.
+        let badge = ntfn.swap(0, Ordering::AcqRel);
+        rmws.set(rmws.get() + 1);
+        let mut ports = PortSet::EMPTY;
+        // Every port is served: each the closure gives costs a take_kick.
+        net::take_kicks(badge, |i| {
+            rmws.set(rmws.get() + 1);
+            Some(&w[i])
+        }, &mut ports);
+        assert_eq!(ports, set(&[busy]));
+        assert_eq!(rmws.get(), 9, "round {round}");
+        assert_eq!(rmws.get(), 1 + PORT_GROUP);
+    }
+    assert!(w.iter().all(|w| w.load(Ordering::SeqCst) == 0));
+    eprintln!("one busy port in a full group: {} RMWs a signal (groups of 64: {})", 1 + PORT_GROUP, 1 + 64);
 }
 
 #[test]
@@ -128,32 +167,32 @@ fn a_kick_during_service_is_not_lost() {
 #[test]
 fn takes_only_raised_words_of_served_ports() {
     let w = words();
-    // A client in group 1 signals its group; others raised words in
-    // groups 0 and 3 without a signal netd has seen yet.
-    for p in [5, 64, 100, 127, 200] {
+    // A client in group 8 signals its group; others raised words in
+    // groups 0 and 25 without a signal netd has seen yet.
+    for p in [5, 64, 68, 71, 200] {
         assert!(net::kick_port(&w[p]));
     }
     // A hostile client writes any value: its own port, no other.
-    w[90].store(0xdead_beef, Ordering::SeqCst);
+    w[66].store(0xdead_beef, Ordering::SeqCst);
     let looked = std::cell::RefCell::new(Vec::new());
     let mut ports = PortSet::EMPTY;
-    net::take_kicks(1 << 1, |i| {
+    net::take_kicks(1 << 8, |i| {
         looked.borrow_mut().push(i);
-        (i != 127).then(|| &w[i])
+        (i != 71).then(|| &w[i])
     }, &mut ports);
-    assert_eq!(ports, set(&[64, 90, 100]));
-    assert_eq!(*looked.borrow(), (64..128).collect::<Vec<_>>(), "one look per port of the group");
-    // Port 127 is not served (no memory): its word is left as it is.
-    assert_eq!(w[127].load(Ordering::SeqCst), 1);
+    assert_eq!(ports, set(&[64, 66, 68]));
+    assert_eq!(*looked.borrow(), (64..72).collect::<Vec<_>>(), "one look per port of the group");
+    // Port 71 is not served (no memory): its word is left as it is.
+    assert_eq!(w[71].load(Ordering::SeqCst), 1);
     // The others wait for their groups' signals.
     assert_eq!(w[5].load(Ordering::SeqCst), 1);
     assert_eq!(w[200].load(Ordering::SeqCst), 1);
     let mut ports = PortSet::EMPTY;
     net::take_kicks(u64::MAX, |i| Some(&w[i]), &mut ports);
-    assert_eq!(ports, set(&[5, 127, 200]), "bits past the groups are ignored");
+    assert_eq!(ports, set(&[5, 71, 200]), "bits past the groups are ignored");
 }
 
-/// Ports in all four groups, kicked every pass, take turns going first;
+/// Ports in every group, kicked every pass, take turns going first;
 /// so do sparse ones across groups.
 #[test]
 fn passes_over_more_than_64_ports_are_fair() {
@@ -371,25 +410,97 @@ fn an_added_port_sees_the_tx_its_kick_published() {
     assert!(net::kick_port(&w), "cleared: the client's next kick signals");
 }
 
+/// netd publishes what root reports before it waits, after it served
+/// root's commands and as soon as an uplink changed; a netd that never
+/// waits publishes every 10 ms, not on each of its passes.
+#[test]
+fn netd_publishes_at_its_moments_not_every_pass() {
+    use publish::{Pass, due};
+    let hz = 3_000_000_000;
+    let busy = Pass::default();
+    assert!(!due(busy, 0, hz));
+    assert!(!due(busy, hz / 100 - 1, hz), "within 10 ms of the last");
+    assert!(due(busy, hz / 100, hz), "10 ms after the last");
+    assert!(due(Pass { waiting: true, ..busy }, 0, hz), "before netd waits");
+    assert!(due(Pass { commands: true, ..busy }, 0, hz), "after root's commands");
+    assert!(due(Pass { uplinks: true, ..busy }, 0, hz), "an uplink's change at once");
+    // A loop that never waits, a pass every microsecond for a second:
+    // 100 publishes, not a million.
+    let (mut last, mut publishes) = (0, 0);
+    for now in (0..=hz).step_by((hz / 1_000_000) as usize) {
+        if due(busy, now - last, hz) {
+            (last, publishes) = (now, publishes + 1);
+        }
+    }
+    assert_eq!(publishes, 100);
+    // Without a known tick rate it publishes on every pass, as before.
+    assert!(due(busy, 0, 0));
+}
+
+unsafe extern "C" {
+    fn mmap(addr: usize, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> usize;
+}
+
+/// Every one of `backlogs` backlogs stalls: each in turn is given frames
+/// of the largest size until the pool takes no more.  Each then holds its
+/// reserve, and the pool refuses more (backpressure: the frame is
+/// dropped, the pool does not grow); one that drains has its reserve
+/// again.
+fn stall_every_backlog(p: &mut pool::Pool, backlogs: usize) {
+    let frame = vec![0xa5; net::MAX_FRAME];
+    let hdr = [0; offload::HDR_SIZE];
+    let mut q = vec![pool::Fifo::EMPTY; backlogs];
+    while q.iter_mut().fold(false, |took, f| p.push(f, &frame, &hdr, usize::MAX, usize::MAX) | took) {}
+    for (i, f) in q.iter().enumerate() {
+        assert!(f.chunks >= pool::RESERVED, "backlog {i} of {backlogs}: {} chunks, short of its reserve", f.chunks);
+    }
+    let held: usize = q.iter().map(|f| f.chunks).sum();
+    assert!(held <= pool::CHUNKS + (p.backlogs() - pool::BACKLOGS) * pool::RESERVED);
+    assert!(!p.push(&mut q[0], &frame, &hdr, usize::MAX, usize::MAX), "full: refused");
+    // A backlog that drains has its reserve again, the others stalled.
+    p.clear(&mut q[0]);
+    while p.push(&mut q[0], &frame, &hdr, usize::MAX, usize::MAX) {}
+    assert!(q[0].chunks >= pool::RESERVED);
+    for f in &mut q {
+        p.clear(f);
+    }
+}
+
 /// The pool in netd's image keeps today's 16 MiB: reserves for 48 ports
 /// and the uplinks, and what they share.  Each step root maps adds a
-/// reserve, never shared room, and the pool never shrinks.
+/// reserve, never shared room, and the pool never shrinks.  netd adds a
+/// port only with a reserve for it: the 49th after one step, the 256th
+/// after 208.  However many ports there are, each backlog keeps its
+/// reserve when all stall.
 #[test]
 fn the_pool_grows_a_reserve_per_port_beyond_the_first() {
     assert_eq!(pool::BYTES, 16 << 20);
     assert_eq!(net::POOL_BASE_PORTS + net::POOL_MAX_STEPS, MAX_PORTS);
     assert_eq!(net::POOL_STEP_PAGES * 4096, pool::RESERVED * pool::CHUNK);
-    // 136 KiB a port beyond 48: 27.6 MiB more at 256 ports.
+    // 136 KiB a port beyond 48: 27.6 MiB more at 256.
     assert_eq!(net::POOL_STEP_PAGES, 34);
+    assert_eq!(pool::SHARED, pool::CHUNKS - (48 + net::MAX_UPLINKS) * pool::RESERVED);
+    // Root maps the steps' frames in netd (net::pool_grow_va); here,
+    // anonymous memory (MAP_FIXED_NOREPLACE).
+    let (va, len) = (net::pool_grow_va(0), net::POOL_MAX_STEPS * net::POOL_STEP_PAGES * 4096);
+    assert_eq!(unsafe { mmap(va, len, 3, 0x100022, -1, 0) }, va);
     let p = pool::take();
     assert_eq!(p.backlogs(), 48 + net::MAX_UPLINKS);
-    // Growing only links chunks (it does not touch their memory, which
-    // root maps in netd).
-    p.grow(3);
-    assert_eq!(p.backlogs(), 48 + 3 + net::MAX_UPLINKS);
+    assert!(p.has_room_for(48) && !p.has_room_for(49));
+    stall_every_backlog(p, 48 + net::MAX_UPLINKS);
+    // 48 -> 49 ports: one step.
     p.grow(1);
-    assert_eq!(p.backlogs(), 48 + 3 + net::MAX_UPLINKS, "never shrinks");
+    assert!(p.has_room_for(49) && !p.has_room_for(50));
+    stall_every_backlog(p, 49 + net::MAX_UPLINKS);
+    p.grow(0);
+    assert!(p.has_room_for(49), "never shrinks");
+    // 255 -> 256 ports.
+    p.grow(255 - 48);
+    assert!(p.has_room_for(255) && !p.has_room_for(256));
+    p.grow(256 - 48);
+    assert!(p.has_room_for(256));
+    assert_eq!(p.backlogs(), MAX_PORTS + net::MAX_UPLINKS);
+    stall_every_backlog(p, MAX_PORTS + net::MAX_UPLINKS);
     p.grow(usize::MAX);
     assert_eq!(p.backlogs(), MAX_PORTS + net::MAX_UPLINKS, "bounded by the ports there can be");
-    assert_eq!(pool::SHARED, pool::CHUNKS - (48 + net::MAX_UPLINKS) * pool::RESERVED);
 }

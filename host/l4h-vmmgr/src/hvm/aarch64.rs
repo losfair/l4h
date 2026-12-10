@@ -277,7 +277,7 @@ pub fn create(
         h.vcpu_objs.must_push(self_cap::<cap_type::Unspecified>(vcpu));
         h.guest_tcbs.must_push(guest_tcb);
         g.vcpus.must_push(Vcpu { ktcb, ntfn, event, sc_k, sc_u: None, core, vcore, host_cap: 1024, cooldown: 0, usage: 0,
-            k_share: crate::sched::K_SHARE_INIT, kernel_divisor: 0, wall_ticks: 0, run_ticks: 0, steal_ns: 0, consumed: [0; 2] });
+            k_share: crate::sched::K_SHARE_INIT, kernel_divisor: 0, wall_ticks: 0, run_ticks: 0, steal_ns: 0 });
     }
     for v in 0..g.vcpus.len() {
         let ev = g.vcpus[v].event;

@@ -660,6 +660,8 @@ impl Vtd {
 
     fn interrupt(&mut self, unit: usize, sid: u16, data: u32, dest: u32) -> u16 {
         assert!(data <= 255);
+        // xAPIC-format entries (no EIME): 8 destination bits.
+        assert!(dest <= crate::service::MAX_MSI_APIC, "l4h-root: vt-d: interrupt to APIC ID {dest}, beyond 8-bit destinations");
         let table = self.units[unit].irt as *mut u64;
         let entry = format::irte(sid, data as u8, dest);
         for index in self.irtes.clone() {

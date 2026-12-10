@@ -876,7 +876,9 @@ impl AmdVi {
             return data;
         }
         let table = self.table(d.irt as u64) as *mut u32;
-        let entry = (data & 0xff) << 16 | (dest & 0xff) << 8 | IRTE_REMAP_EN;
+        // The 32-bit entry format (no XTEn/GA) has 8 destination bits.
+        assert!(dest <= crate::service::MAX_MSI_APIC, "l4h-root: amd-vi: MSI to APIC ID {dest}, beyond 8-bit destinations");
+        let entry = (data & 0xff) << 16 | dest << 8 | IRTE_REMAP_EN;
         let free = (0..IRT_ENTRIES).find(|&i| {
             let e = unsafe { table.add(i).read_volatile() };
             e == entry || e & IRTE_REMAP_EN == 0

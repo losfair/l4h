@@ -28,8 +28,12 @@ pub fn auto_count(cpus: usize) -> usize {
 /// the last `want` physical cores (`physical[cpu]` is its core's first
 /// CPU) that `eligible` accepts, never CPU 0's core (root's), and never
 /// more than half the physical cores, so guests keep most of the host.
-/// One thread per core: two drivers on SMT siblings would share a core
-/// that a single one leaves half to guests.
+/// A service CPU takes its whole physical core: its driver runs on the
+/// thread chosen here, and vmmgr keeps guests off that thread's SMT
+/// siblings too (sched::host_policy, whole_cores), so that no guest shares
+/// a core with a driver and its interrupts.  On an SMT2 host 4 service
+/// CPUs thus take 8 logical CPUs from guests; the siblings stay idle
+/// rather than host a second driver, so one driver per core.
 pub fn select(physical: &[u8], want: usize, eligible: impl Fn(usize) -> bool) -> u128 {
     let cpus = physical.len().min(128);
     let cores = (0..cpus).filter(|&c| physical[c] as usize == c).count();

@@ -271,9 +271,6 @@ pub struct Vcpu {
     pub wall_ticks: u64,
     pub run_ticks: u64,
     pub steal_ns: u64,
-    /// What SC_K and SC_U consumed since the balancer last read them
-    /// (sched::read_consumption), for the step that reads them now.
-    pub consumed: [u64; 2],
 }
 
 /// A vCPU's event page, as the scheduler reads it (Guest::event_page).
@@ -347,9 +344,6 @@ pub struct Guest {
     pub vmm_share: u32,
     /// VMM CPU used in the last balancer period, permille of a core.
     pub vmm_usage: u32,
-    /// What the VMM's context consumed since the balancer last read it
-    /// (sched::read_consumption).
-    pub vmm_consumed: u64,
     /// How its vCPUs share physical cores (sched::Smt::effective), fixed
     /// at creation.
     pub smt: crate::sched::Smt,
@@ -453,7 +447,6 @@ impl Guest {
             vmm_limits: None,
             vmm_share: crate::sched::budget::VMM_SHARE_INIT,
             vmm_usage: 0,
-            vmm_consumed: 0,
             smt: crate::sched::Smt::Shared,
             vmm_boosted: true,
             vmm_guard: Default::default(),
@@ -1250,7 +1243,7 @@ pub struct Plan {
 /// that cannot be.
 pub fn plan(cfg: &GuestConfig, host_info: &HostInfo, kernel: &Kernel) -> Option<Plan> {
     // Every value comes from the control API: check before computing.
-    if cfg.vcpus < 1 || cfg.vcpus > abi::MAX_VCPUS || cfg.ram < RAM_MIN || cfg.ram > RAM_MAX {
+    if cfg.vcpus < 1 || cfg.vcpus > abi::PV_MAX_VCPUS || cfg.ram < RAM_MIN || cfg.ram > RAM_MAX {
         return None;
     }
     // Each vCPU may run a thread of another process at once, each pinning
@@ -1629,7 +1622,7 @@ pub fn create(
         mint_edge(&g.guest_slot(base + abi::VCPU_IPI), &wiring::GUEST_IPI, 0, &Obj::claim(p::Guest, o::Vcpu, abs(ntfn))).expect("vCPU IPI cap");
         g.give(base + abi::VCPU_IPCBUF, ipcbuf, CapRights::read_write());
         g.give(base + abi::VCPU_EVENT, event, CapRights::read_write());
-        g.vcpus.must_push(Vcpu { ktcb, ntfn, event, sc_k, sc_u: Some(sc_u), core, vcore, host_cap: 1024, cooldown: 0, usage: 0, k_share: crate::sched::K_SHARE_INIT, kernel_divisor: 0, wall_ticks: 0, run_ticks: 0, steal_ns: 0, consumed: [0; 2] });
+        g.vcpus.must_push(Vcpu { ktcb, ntfn, event, sc_k, sc_u: Some(sc_u), core, vcore, host_cap: 1024, cooldown: 0, usage: 0, k_share: crate::sched::K_SHARE_INIT, kernel_divisor: 0, wall_ticks: 0, run_ticks: 0, steal_ns: 0 });
     }
 
     // ---- Event pages in vmmgr too (steal time).

@@ -267,6 +267,10 @@ class Harness(unittest.TestCase):
                          root=self.root, command=self.machine.command)
 
 
+# What l4hctl mk-check --cpus says of a partition's CPUs and nodes at most.
+LIMITS = (64, 32)
+
+
 class MultikernelConfig(unittest.TestCase):
     """--partitions: l4h-mk.conf from the machine's nodes and devices."""
 
@@ -275,14 +279,14 @@ class MultikernelConfig(unittest.TestCase):
 
     def test_one_partition_per_node(self):
         devices = [self.nvme("00:04.0", 0), self.nic("00:05.0", 0), self.nic("80:05.0", 1), self.nvme("80:04.0", 1)]
-        text = installer.mk_configuration(2, {0: 16, 1: 16}, devices, {"00:04.0", "00:05.0"})
+        text = installer.mk_configuration(2, {0: 16, 1: 16}, devices, {"00:04.0", "00:05.0"}, LIMITS)
         self.assertIn("partitions = 2\n", text)
         self.assertIn("p0.cpus = node:0\n", text)
         self.assertIn("p1.cpus = node:1\np1.pci = 0000:80:04.0, 0000:80:05.0\n", text)
 
     def test_fewer_nodes_than_partitions(self):
         devices = [self.nvme("00:0%d.0" % i, -1) for i in range(1, 4)] + [self.nic("01:0%d.0" % i, -1) for i in range(1, 4)]
-        text = installer.mk_configuration(3, {0: 12}, devices, {"00:01.0", "01:01.0"})
+        text = installer.mk_configuration(3, {0: 12}, devices, {"00:01.0", "01:01.0"}, LIMITS)
         self.assertNotIn("cpus", text)
         self.assertIn("p1.pci = 0000:00:02.0, 0000:01:02.0\np2.pci = 0000:00:03.0, 0000:01:03.0\n", text)
 
@@ -302,7 +306,7 @@ class MultikernelConfig(unittest.TestCase):
                 (2, 2, ["node:0", "node:1"])):
             with self.subTest(partitions=partitions, nodes=nodes):
                 text = installer.mk_configuration(partitions, {n: 16 for n in range(nodes)},
-                                                  self.devices(range(nodes)), {"00:04.0", "00:05.0"})
+                                                  self.devices(range(nodes)), {"00:04.0", "00:05.0"}, LIMITS)
                 self.assertIn("p0.cpus = %s\n" % cpus[0], text)
                 for k in range(1, partitions):
                     self.assertIn("p%d.cpus = %s\np%d.pci = " % (k, cpus[k], k), text)
@@ -313,102 +317,60 @@ class MultikernelConfig(unittest.TestCase):
     def test_devices_prefer_the_partitions_nodes(self):
         # Partition 1 has nodes 2 and 3; node 3's devices are the only free ones.
         devices = self.devices([0, 1, 3])
-        text = installer.mk_configuration(2, {0: 8, 1: 8, 2: 8, 3: 8}, devices, {"00:04.0", "00:05.0"})
+        text = installer.mk_configuration(2, {0: 8, 1: 8, 2: 8, 3: 8}, devices, {"00:04.0", "00:05.0"}, LIMITS)
         self.assertIn("p1.cpus = node:2,3\np1.pci = 0000:30:04.0, 0000:30:05.0\n", text)
 
     def test_memory_only_nodes_are_left_out(self):
-        text = installer.mk_configuration(2, {0: 8, 1: 0, 2: 8}, self.devices([0, 2]), {"00:04.0", "00:05.0"})
+        text = installer.mk_configuration(2, {0: 8, 1: 0, 2: 8}, self.devices([0, 2]), {"00:04.0", "00:05.0"}, LIMITS)
         self.assertIn("p0.cpus = node:0\n", text)
         self.assertIn("p1.cpus = node:2\n", text)
 
     def test_a_partition_has_at_most_64_cpus(self):
         # A node of 96 CPUs cannot be one partition.
         with self.assertRaisesRegex(installer.Incompatible, r"more than 64 CPUs.*0: 96, 1: 96.*try --partitions 3"):
-            installer.mk_configuration(2, {0: 96, 1: 96}, self.devices([0, 1]), {"00:04.0", "00:05.0"})
+            installer.mk_configuration(2, {0: 96, 1: 96}, self.devices([0, 1]), {"00:04.0", "00:05.0"}, LIMITS)
         # More partitions than nodes: the shim's even shares, 64 each.
-        text = installer.mk_configuration(3, {0: 96, 1: 96}, self.devices([0, 1, 2]), {"00:04.0", "00:05.0"})
+        text = installer.mk_configuration(3, {0: 96, 1: 96}, self.devices([0, 1, 2]), {"00:04.0", "00:05.0"}, LIMITS)
         self.assertNotIn("cpus", text)
         # Two nodes of 40 in one partition are too many; four partitions fit.
         with self.assertRaisesRegex(installer.Incompatible, "try --partitions 4"):
-            installer.mk_configuration(2, {n: 40 for n in range(4)}, self.devices(range(4)), {"00:04.0", "00:05.0"})
+            installer.mk_configuration(2, {n: 40 for n in range(4)}, self.devices(range(4)), {"00:04.0", "00:05.0"}, LIMITS)
         # Nothing fits within 8 partitions.
         with self.assertRaisesRegex(installer.Incompatible, "by hand"):
-            installer.mk_configuration(2, {n: 80 for n in range(8)}, self.devices(range(8)), {"00:04.0", "00:05.0"})
+            installer.mk_configuration(2, {n: 80 for n in range(8)}, self.devices(range(8)), {"00:04.0", "00:05.0"}, LIMITS)
         # Without enough nodes, the even share itself is too large.
         with self.assertRaisesRegex(installer.Incompatible, "more than 64 CPUs"):
-            installer.mk_configuration(2, {0: 129}, self.devices([0, 1]), {"00:04.0", "00:05.0"})
+            installer.mk_configuration(2, {0: 129}, self.devices([0, 1]), {"00:04.0", "00:05.0"}, LIMITS)
 
     def test_feasible_node_splits_are_found(self):
         # Cutting by node count would give 32 and 96: by CPUs, 64 and 64.
-        text = installer.mk_configuration(2, {0: 32, 1: 32, 2: 64}, self.devices(range(3)), {"00:04.0", "00:05.0"})
+        text = installer.mk_configuration(2, {0: 32, 1: 32, 2: 64}, self.devices(range(3)), {"00:04.0", "00:05.0"}, LIMITS)
         self.assertIn("p0.cpus = node:0,1\n", text)
         self.assertIn("p1.cpus = node:2\n", text)
-        self.assertEqual(installer.cpu_groups(2, {0: 64, 1: 32, 2: 32}), [(0,), (1, 2)])
-        self.assertEqual(installer.cpu_groups(3, {0: 8, 1: 8, 2: 48, 3: 8}), [(0, 1), (2,), (3,)])
+        self.assertEqual(installer.cpu_groups(2, {0: 64, 1: 32, 2: 32}, LIMITS), [(0,), (1, 2)])
+        self.assertEqual(installer.cpu_groups(3, {0: 8, 1: 8, 2: 48, 3: 8}, LIMITS), [(0, 1), (2,), (3,)])
         # The largest partition as small as it can be: 24 + 24 rather than 8 + 40.
-        self.assertEqual(installer.cpu_groups(2, {0: 8, 1: 16, 2: 16, 3: 8}), [(0, 1), (2, 3)])
+        self.assertEqual(installer.cpu_groups(2, {0: 8, 1: 16, 2: 16, 3: 8}, LIMITS), [(0, 1), (2, 3)])
 
     def test_a_partition_has_at_most_32_nodes(self):
         # The shim's node: lists name at most 32 nodes (split::MAX_NODES).
         nodes = {n: 1 for n in range(66)}
-        self.assertIsNone(installer.cpu_groups(2, nodes))
+        self.assertIsNone(installer.cpu_groups(2, nodes, LIMITS))
         with self.assertRaisesRegex(installer.Incompatible, "more than 32 NUMA nodes.*try --partitions 3"):
-            installer.mk_configuration(2, nodes, self.devices(range(3)), {"00:04.0", "00:05.0"})
-        groups = installer.cpu_groups(3, nodes)
+            installer.mk_configuration(2, nodes, self.devices(range(3)), {"00:04.0", "00:05.0"}, LIMITS)
+        groups = installer.cpu_groups(3, nodes, LIMITS)
         self.assertEqual([len(g) for g in groups], [22, 22, 22])
-        self.assertEqual([len(g) for g in installer.cpu_groups(2, {n: 1 for n in range(64)})], [32, 32])
+        self.assertEqual([len(g) for g in installer.cpu_groups(2, {n: 1 for n in range(64)}, LIMITS)], [32, 32])
 
     def test_no_partition_is_empty(self):
         with self.assertRaisesRegex(installer.Incompatible, "--partitions 3: the machine has 2 CPUs"):
-            installer.mk_configuration(3, {0: 2}, self.devices(range(3)), {"00:04.0", "00:05.0"})
+            installer.mk_configuration(3, {0: 2}, self.devices(range(3)), {"00:04.0", "00:05.0"}, LIMITS)
         with self.assertRaisesRegex(installer.Incompatible, "the machine has 1 CPUs"):
-            installer.mk_configuration(2, {0: 1, 1: 0}, self.devices(range(2)), {"00:04.0", "00:05.0"})
-
-    @staticmethod
-    def cpus(cores, threads=2, node=lambda core: 0, apic=lambda core, t: None):
-        """CPUs of `cores` physical cores of `threads` SMT threads each."""
-        return [dict(apic=apic(c, t) if apic(c, t) is not None else c * threads + t, core=(0, c), node=node(c))
-                for c in range(cores) for t in range(threads)]
-
-    def test_an_even_split_is_checked_in_whole_cores(self):
-        # One node, 2 cores of 2 threads, 3 partitions: 4 CPUs, but the
-        # shim gives whole cores, and one partition would have none.
-        with self.assertRaisesRegex(installer.Incompatible, "--partitions 3: the machine has 2 physical cores"):
-            installer.mk_configuration(3, {0: 4}, self.devices(range(3)), {"00:04.0", "00:05.0"}, self.cpus(2))
-        # 3 cores of 2: 2 + 1 cores, 4 and 2 CPUs.
-        parts = installer.partition_cpus(2, [(), ()], self.cpus(3))
-        self.assertEqual([len(p) for p in parts], [4, 2])
-        self.assertEqual([sorted({c["core"] for c in p}) for p in parts], [[(0, 0), (0, 1)], [(0, 2)]])
-        # Hybrid: 40 2-thread cores, then 40 1-thread ones: 120 CPUs, 60 a
-        # partition by count, but 40 whole cores give partition 0 80.
-        hybrid = self.cpus(40) + [dict(apic=100 + i, core=(1, i), node=0) for i in range(40)]
-        self.assertEqual([len(p) for p in installer.partition_cpus(2, [(), ()], hybrid)], [80, 40])
-        with self.assertRaisesRegex(installer.Incompatible, "partition 0 would have 80 CPUs in whole cores"):
-            installer.mk_configuration(2, {0: 120}, self.devices(range(2)), {"00:04.0", "00:05.0"}, hybrid)
-        installer.mk_configuration(2, {0: 128}, self.devices(range(2)), {"00:04.0", "00:05.0"}, self.cpus(64))
-
-    def test_a_partitions_first_apic_id_is_not_the_broadcast(self):
-        # Node 1's CPUs start at APIC ID 255: partition 1's MSIs could not
-        # name its first CPU.
-        cpus = self.cpus(4, node=lambda c: c // 2, apic=lambda c, t: c * 2 + t if c < 2 else 255 + (c - 2) * 2 + t)
-        with self.assertRaisesRegex(installer.Incompatible, "partition 1's first CPU has APIC ID 255"):
-            installer.mk_configuration(2, {0: 4, 1: 4}, self.devices([0, 1]), {"00:04.0", "00:05.0"}, cpus)
-        cpus = self.cpus(4, node=lambda c: c // 2, apic=lambda c, t: c * 2 + t if c < 2 else 250 + (c - 2) * 2 + t)
-        installer.mk_configuration(2, {0: 4, 1: 4}, self.devices([0, 1]), {"00:04.0", "00:05.0"}, cpus)
-
-    def test_cpu_topology_from_cpuinfo(self):
-        cpuinfo = ("processor\t: 0\napicid\t\t: 0\nphysical id\t: 0\ncore id\t\t: 0\n\n"
-                   "processor\t: 1\napicid\t\t: 1\nphysical id\t: 0\ncore id\t\t: 0\n\n"
-                   "processor\t: 2\napicid\t\t: 2\nphysical id\t: 0\ncore id\t\t: 1\n\n"
-                   "processor\t: 3\napicid\t\t: 6\n\n")
-        cpus = installer.cpu_topology(cpuinfo, {0: "0-1", 1: "2-3"})
-        self.assertEqual([(c["apic"], c["node"]) for c in cpus], [(0, 0), (1, 0), (2, 1), (6, 1)])
-        self.assertEqual(cpus[0]["core"], cpus[1]["core"])
-        self.assertEqual(len({c["core"] for c in cpus}), 3, "a CPU without a core id is its own core")
+            installer.mk_configuration(2, {0: 1, 1: 0}, self.devices(range(2)), {"00:04.0", "00:05.0"}, LIMITS)
 
     def test_needs_a_disk_and_nic_each(self):
         with self.assertRaisesRegex(installer.Incompatible, "no NVMe controller left for partition 1"):
-            installer.mk_configuration(2, {0: 4}, [self.nic("00:05.0", 0)], set())
+            installer.mk_configuration(2, {0: 4}, [self.nic("00:05.0", 0)], set(), LIMITS)
 
     def test_a_shared_isolation_group_stays_in_partition_0(self):
         # A dual-port NIC without ACS: one group.  Its second port is not
@@ -416,46 +378,122 @@ class MultikernelConfig(unittest.TestCase):
         devices = [self.nvme("00:04.0", 0), self.nvme("00:06.0", 0), self.nic("00:05.0", 0),
                    dict(self.nic("01:00.0", 0), group={"01:00.0", "01:00.1"}),
                    dict(self.nic("01:00.1", 0), group={"01:00.0", "01:00.1"}), dict(self.nic("02:00.0", 0), group={"02:00.0"})]
-        text = installer.mk_configuration(2, {0: 4}, devices, {"00:04.0", "00:05.0"})
+        text = installer.mk_configuration(2, {0: 4}, devices, {"00:04.0", "00:05.0"}, LIMITS)
         self.assertIn("p1.pci = 0000:00:06.0, 0000:02:00.0\n", text)
         with self.assertRaisesRegex(installer.Incompatible, "no NIC left for partition 1"):
-            installer.mk_configuration(2, {0: 4}, devices[:5], {"00:04.0", "00:05.0"})
+            installer.mk_configuration(2, {0: 4}, devices[:5], {"00:04.0", "00:05.0"}, LIMITS)
 
-    def test_groups_from_sysfs(self):
-        with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp)
-            preflight = installer.Preflight(installer.arguments(["--check", "--partitions", "2"]), root, None)
 
-            def pci(bdf, cls, group=None):
-                d = root / "sys/bus/pci/devices" / ("0000:" + bdf)
-                d.mkdir(parents=True)
-                (d / "class").write_text(hex(cls))
-                if group is not None:
-                    (root / "sys/kernel/iommu_groups" / str(group)).mkdir(parents=True, exist_ok=True)
-                    (d / "iommu_group").symlink_to("../../../../kernel/iommu_groups/%d" % group)
-            plan = dict(firmware="uefi", boot_disk="00:04.0", uplinks=[dict(bdf="00:05.0")])
-            pci("00:04.0", 0x010802, 1)
-            pci("00:05.0", 0x020000, 2)
-            pci("00:06.0", 0x010802, 3)
+class MultikernelPreflight(unittest.TestCase):
+    """Preflight.multikernel: the CPUs from the package's l4hctl mk-check
+    --cpus, the devices from sysfs, and mk-check's verdict on the result."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.l4hctl = str(self.root / "package/bin/l4hctl")
+        self.calls, self.checked = [], []
+        self.verdict = None
+        # Two SRAT domains of 8 CPUs, Linux nodes 0 and 1.
+        self.cpus = [(n // 8, n // 8) for n in range(16)]
+        self.preflight = installer.Preflight(installer.arguments(["--check", "--partitions", "2"]), self.root,
+                                             self.command, self.root / "package")
+        self.plan = dict(firmware="uefi", boot_disk="00:04.0", uplinks=[dict(bdf="00:05.0")], variant="generic")
+        for bdf, cls, group in (("00:04.0", 0x010802, 1), ("00:05.0", 0x020000, 2), ("00:06.0", 0x010802, 3),
+                                ("00:07.0", 0x020000, 4), ("00:07.1", 0x040300, 4), ("00:08.0", 0x020000, 5)):
             # 00:07.0's group holds a function partition 0 keeps (an
             # audio function of the same card, say).
-            pci("00:07.0", 0x020000, 4)
-            pci("00:07.1", 0x040300, 4)
-            pci("00:08.0", 0x020000, 5)
-            # Without NUMA nodes in sysfs, one node of every CPU.
-            self.assertNotIn("cpus", preflight.multikernel(plan))
-            for n, cpus in ((0, "0-3,8-11\n"), (1, "4-7,12-15\n"), (2, "\n")):
-                node = root / ("sys/devices/system/node/node%d" % n)
-                node.mkdir(parents=True)
-                (node / "cpulist").write_text(cpus)
-            self.assertIn("p0.cpus = node:0\np1.cpus = node:1\n", preflight.multikernel(plan))
-            self.assertIn("p1.pci = 0000:00:06.0, 0000:00:08.0\n", preflight.multikernel(plan))
-            # Without an IOMMU in Linux, a slot is taken for a group.
-            shutil.rmtree(root / "sys")
-            for bdf, cls in (("00:04.0", 0x010802), ("00:05.0", 0x020000), ("00:06.0", 0x010802),
-                             ("00:07.0", 0x020000), ("00:07.1", 0x020000), ("00:08.0", 0x020000)):
-                pci(bdf, cls)
-            self.assertIn("p1.pci = 0000:00:06.0, 0000:00:08.0\n", preflight.multikernel(plan))
+            self.pci(bdf, cls, group)
+
+    def command(self, *args):
+        """The package's l4hctl: --cpus from self.cpus ((SRAT domain,
+        Linux node or None) in MADT order), a check from self.verdict
+        (None: bootable)."""
+        self.calls.append(args)
+        self.assertEqual(args[:2], (self.l4hctl, "mk-check"))
+        if args[2:] == ("--cpus",):
+            return "max-cpus 64\nmax-nodes 32\n" + "".join(
+                "cpu {} apic {} domain {} linux-node {}\n".format(i, i, d, "-" if n is None else n)
+                for i, (d, n) in enumerate(self.cpus))
+        conf = Path(args[-1])
+        self.assertEqual(conf.stat().st_mode & 0o077, 0, "a private file")
+        self.checked.append((args[2:-1], conf.read_text()))
+        if self.verdict:
+            raise installer.Incompatible(" ".join(args) + ": " + self.verdict)
+        return "mk-check: ok"
+
+    def pci(self, bdf, cls, group=None, node=None):
+        d = self.root / "sys/bus/pci/devices" / ("0000:" + bdf)
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "class").write_text(hex(cls))
+        if node is not None:
+            (d / "numa_node").write_text("%d\n" % node)
+        if group is not None:
+            (self.root / "sys/kernel/iommu_groups" / str(group)).mkdir(parents=True, exist_ok=True)
+            link = d / "iommu_group"
+            if link.is_symlink():
+                link.unlink()
+            link.symlink_to("../../../../kernel/iommu_groups/%d" % group)
+
+    def test_groups_from_sysfs(self):
+        text = self.preflight.multikernel(self.plan)
+        self.assertIn("p0.cpus = node:0\np1.cpus = node:1\n", text)
+        self.assertIn("p1.pci = 0000:00:06.0, 0000:00:08.0\n", text)
+        # One domain: the shim's even shares.
+        self.cpus = [(0, 0)] * 16
+        self.assertNotIn("cpus", self.preflight.multikernel(self.plan))
+        # Without an IOMMU in Linux, a slot is taken for a group.
+        shutil.rmtree(self.root / "sys")
+        for bdf, cls in (("00:04.0", 0x010802), ("00:05.0", 0x020000), ("00:06.0", 0x010802),
+                         ("00:07.0", 0x020000), ("00:07.1", 0x020000), ("00:08.0", 0x020000)):
+            self.pci(bdf, cls)
+        self.assertIn("p1.pci = 0000:00:06.0, 0000:00:08.0\n", self.preflight.multikernel(self.plan))
+
+    def test_mk_check_has_the_last_word(self):
+        # The generated file, as written, goes to the same package's
+        # mk-check, with --xapic for the xAPIC variants.
+        text = self.preflight.multikernel(self.plan)
+        self.assertEqual(self.checked, [((), text)])
+        self.plan["variant"] = "xapic-nopcid"
+        self.preflight.multikernel(self.plan)
+        self.assertEqual(self.checked[-1][0], ("--xapic",))
+        self.verdict = "l4hctl: partition 0 does not have the boot CPU (APIC ID 9), p1 does"
+        with self.assertRaisesRegex(installer.Incompatible, r"(?s)the shim would not boot this l4h-mk.conf:\n.*"
+                                                            r"p1.cpus = node:1\n.*p1 does"):
+            self.preflight.multikernel(self.plan)
+
+    def test_nosmt_counts_the_madts_cpus(self):
+        # Two nodes of 128 enabled CPUs, every other one offline in Linux
+        # (nosmt): Linux shows 64 a node, but the shim splits 128, so
+        # node:0 and node:1 would not boot.  Four partitions would.
+        self.cpus = [(n // 128, None if n % 2 else n // 128) for n in range(256)]
+        with self.assertRaisesRegex(installer.Incompatible, r"more than 64 CPUs.*0: 128, 1: 128.*try --partitions 4"):
+            self.preflight.multikernel(self.plan)
+        self.assertEqual(self.checked, [])
+        self.preflight.args.partitions = 4
+        for bdf in ("00:09.0", "00:0a.0", "00:0b.0", "00:0c.0"):
+            self.pci(bdf, 0x010802 if bdf in ("00:09.0", "00:0a.0") else 0x020000)
+        self.assertNotIn("cpus", self.preflight.multikernel(self.plan))
+
+    def test_sparse_srat_domains(self):
+        # SRAT domains 0 and 4, Linux nodes 0 and 1: node: lists name the
+        # domains, and a device on Linux node 1 is domain 4's.
+        self.cpus = [(0, 0)] * 8 + [(4, 1)] * 8
+        self.pci("00:09.0", 0x010802, 6, node=1)
+        self.pci("00:0a.0", 0x020000, 7, node=1)
+        text = self.preflight.multikernel(self.plan)
+        self.assertIn("p0.cpus = node:0\np1.cpus = node:4\np1.pci = 0000:00:09.0, 0000:00:0a.0\n", text)
+        # A Linux node no CPU of Linux's maps to a domain is no preference.
+        self.pci("00:09.0", 0x010802, 6, node=2)
+        self.pci("00:0a.0", 0x020000, 7, node=2)
+        self.assertIn("p1.pci = 0000:00:06.0, 0000:00:08.0\n", self.preflight.multikernel(self.plan))
+
+    def test_unreadable_cpu_table(self):
+        self.command = lambda *args: "cpu 0 apic 0 node 0\n"
+        preflight = installer.Preflight(self.preflight.args, self.root, self.command, self.root / "package")
+        with self.assertRaisesRegex(installer.Incompatible, "mk-check --cpus: cannot read"):
+            preflight.multikernel(self.plan)
 
 
 class ReleaseManifest(unittest.TestCase):
@@ -574,58 +612,26 @@ class ReleaseManifest(unittest.TestCase):
         self.assertEqual(self.fetch("l4h-generic.efi", manifest), b"l4h-generic.efi" * 3)
 
     def test_bootstrap_checks_the_dom0_package(self):
+        # Against SHA256SUMS alone (which lists manifest.json too): a
+        # release with or without manifest.json installs alike.
         bootstrap = (ROOT / "tools/install.sh").read_text().split("<<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
         archive = self.release / "l4h-dom0-x86_64.tar.xz"
         with tarfile.open(archive, "w:xz") as tar:
             info = tarfile.TarInfo("l4h-dom0-x86_64/install/install.py")
             tar.addfile(info, io.BytesIO(b""))
-        sums = installer.digest(archive) + "  " + archive.name + "\n"
-        manifest = self.release / "manifest.json"
-        for kind in ("good", "no-manifest", "bad", "missing", "unlisted", "absent", "tampered", "twice"):
+        line = installer.digest(archive) + "  " + archive.name + "\n"
+        for kind, sums in (("good", line), ("bad", "0" * 64 + "  " + archive.name + "\n"), ("twice", line * 2),
+                           ("missing", "0" * 64 + "  manifest.json\n")):
             with self.subTest(kind=kind):
-                manifest.unlink(missing_ok=True)
                 shutil.rmtree(self.release / "l4h-dom0-x86_64", ignore_errors=True)
                 (self.release / "SHA256SUMS").write_text(sums)
-                if kind != "no-manifest":
-                    manifest.unlink(missing_ok=True)
-                    data = json.loads(self.generate().stdout)
-                    if kind == "bad":
-                        data["architectures"]["x86_64"][archive.name]["sha256"] = "0" * 64
-                    if kind == "missing":
-                        del data["architectures"]["x86_64"][archive.name]
-                    manifest.write_text(json.dumps(data))
-                    line = installer.digest(manifest) + "  manifest.json\n"
-                    if kind == "tampered":
-                        manifest.write_text(json.dumps(data) + " ")
-                    if kind != "unlisted":
-                        (self.release / "SHA256SUMS").write_text(sums + line * (2 if kind == "twice" else 1))
-                    if kind == "absent":
-                        manifest.unlink()
                 result = subprocess.run([sys.executable, "-c", bootstrap, str(self.release)], capture_output=True, text=True)
-                if kind in ("good", "no-manifest"):
+                if kind == "good":
                     self.assertEqual(result.returncode, 0, result.stderr)
-                elif kind in ("bad", "missing"):
-                    self.assertIn("mismatched in manifest.json", result.stderr)
-                elif kind == "tampered":
-                    self.assertIn("manifest.json checksum mismatched", result.stderr)
+                    self.assertTrue((self.release / "l4h-dom0-x86_64/install/install.py").is_file())
                 else:
-                    self.assertIn("manifest.json missing, or its checksum missing or duplicated", result.stderr)
-
-    def test_bootstrap_fetches_a_listed_manifest(self):
-        # The script downloads manifest.json exactly when SHA256SUMS lists
-        # it, and a failed download then stops it.
-        script = (ROOT / "tools/install.sh").read_text()
-        pattern = re.search(r"grep -Eq '([^']*)' \"\$work/SHA256SUMS\"", script).group(1)
-        branch = script.split(pattern, 1)[1].split("\n    fi\n", 1)[0]
-        self.assertIn('"$url/manifest.json" || {', branch)
-        self.assertIn("return 1", branch)
-        self.assertNotIn("else", branch)
-        for sums, listed in (("%s  manifest.json\n" % ("a" * 64), True), ("%s  l4h.efi\n" % ("a" * 64), False),
-                             ("%s  manifest.json.sig\n" % ("a" * 64), False), ("%s  x/manifest.json\n" % ("a" * 64), False)):
-            with self.subTest(sums=sums):
-                path = self.release / "SHA256SUMS.test"
-                path.write_text("%s  other\n" % ("b" * 64) + sums)
-                self.assertEqual(subprocess.run(["grep", "-Eq", pattern, str(path)]).returncode == 0, listed)
+                    self.assertIn("dom0 package checksum missing, duplicated or mismatched", result.stderr)
+        self.assertNotIn("manifest", (ROOT / "tools/install.sh").read_text())
 
 
 class UpdateChecks:
@@ -882,6 +888,23 @@ class InstallerTests(UpdateChecks, Harness):
             self.assertEqual(self.preflight.hardware()[0], "generic")
         self.args.variant = "fl4"
         self.rejected("multikernel partitions need an seL4 variant")
+
+    def test_apic_ids_by_variant(self):
+        # A second CPU of APIC ID 300 (an x2APIC machine).
+        cpu = self.machine.path("/proc/cpuinfo")
+        text = cpu.read_text()
+        cpu.write_text(text + "\n\n" + text.replace("processor: 0", "processor: 1").replace("apicid: 0", "apicid: 300"))
+        # FL4 keeps to 8-bit APIC IDs.
+        self.rejected("APIC IDs above 255")
+        # The x2APIC kernel starts every CPU, the xAPIC ones up to 254.
+        self.args.variant = "generic"
+        self.assertEqual(self.check()["variant"], "generic")
+        for variant in ("xapic-nopcid", "skim-xapic-nopcid"):
+            self.args.variant = variant
+            self.rejected("^" + variant + " runs the local APIC in xAPIC mode, .* go up to 300: use generic")
+        cpu.write_text(text.replace("apicid: 0\n", ""))
+        self.args.variant = "generic"
+        self.rejected("cannot read the CPUs' APIC IDs")
 
     def test_dom0_switches_between_sel4_and_fl4(self):
         self.args.variant = "generic"
