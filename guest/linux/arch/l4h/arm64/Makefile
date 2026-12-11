@@ -8,7 +8,7 @@ include $(srctree)/arch/l4h/scripts/Makefile.rules
 
 $(obj)/vdso.o: $(obj)/vdso.so
 quiet_cmd_vdso = VDSO    $@
-      cmd_vdso = $(CC) -nostdlib -shared -Wl,--hash-style=both -Wl,-soname=linux-vdso.so.1 -Wl,-z,max-page-size=4096 -Wl,-T,$(src)/vdso.lds -o $@ $(src)/sigreturn.S
+      cmd_vdso = $(CC) -nostdlib -shared -Wl,--hash-style=both -Wl,-soname=linux-vdso.so.1 -Wl,-z,max-page-size=4096 -Wl,--build-id=none -Wl,-s -Wl,-T,$(src)/vdso.lds -o $@ $(src)/sigreturn.S
 targets += vdso.so
 $(obj)/vdso.so: $(src)/sigreturn.S $(src)/vdso.lds FORCE
 	$(call if_changed,vdso)

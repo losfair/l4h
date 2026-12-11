@@ -12,3 +12,4 @@ obj-$(CONFIG_L4H_MEMHP) += memhp.o
 obj-$(CONFIG_L4H_RNG) += rng_l4h.o
 obj-$(CONFIG_USB_L4H) += usb_l4h.o
 obj-$(CONFIG_L4H_SDK) += sdk.o
+obj-$(CONFIG_L4H_FKI) += fki/

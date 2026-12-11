@@ -7,11 +7,20 @@ use l4h_abi as abi;
 pub struct Device {
     bus: u8, dev: u8, func: u8, vendor: u16, device: u16,
     class: u8, subclass: u8, prog_if: u8, revision: u8,
+    bars: [Bar; 6], virtio_caps: &'static [u8],
+}
+
+#[derive(Clone, Copy, Default)]
+struct Bar { addr: u64, size: u64, is_io: bool }
+
+mod pci {
+    pub use super::Device;
 }
 
 fn device() -> Device {
     Device { bus: 0xff, dev: 0x1f, func: 7, vendor: 0x1234, device: 0x5678,
-        class: 0x0c, subclass: 3, prog_if: 0x30, revision: 2 }
+        class: 0x0c, subclass: 3, prog_if: 0x30, revision: 2,
+        bars: [Bar::default(); 6], virtio_caps: &[] }
 }
 
 pub struct Pci { config: [u8; 256], reads: Cell<usize> }
@@ -38,6 +47,22 @@ impl Pci {
     }
 }
 include!(env!("L4H_PCI_IDENTITY_TEST_SRC"));
+
+#[test]
+fn only_legacy_virtio_accepts_an_io_bar_as_its_transport() {
+    let mut d = Device { vendor: 0x1000, device: 0x0097, ..device() };
+    d.bars[0] = Bar { addr: 0x6000, size: 256, is_io: true };
+    d.bars[1] = Bar { addr: 0xc720_0000, size: 65536, is_io: false };
+    assert!(!is_legacy_virtio(&d));
+
+    d.vendor = 0x1af4;
+    d.device = 0x1001;
+    d.bars[0] = Bar { addr: 0xc000, size: 32, is_io: true };
+    assert_eq!(is_legacy_virtio(&d), cfg!(target_arch = "x86_64"));
+
+    d.virtio_caps = &[1];
+    assert!(!is_legacy_virtio(&d));
+}
 
 mod netd {
     pub fn bdf(p: &super::Device) -> u32 { (p.bus as u32) << 8 | (p.dev as u32) << 3 | p.func as u32 }

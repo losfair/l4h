@@ -904,6 +904,9 @@ pub struct VmSpec<'a> {
     pub volumes: Vec<(u64, u64, Vec<(u64, u64)>)>,
     /// I/O pool in bytes (0: default, 4 MiB; a power of two, 1-256 MiB).
     pub io_pool: u64,
+    /// Process VSpace pool size for a PV guest (0: host default 64, else
+    /// 64..=512; must be 0 for HVM).
+    pub vspaces: u64,
     pub nics: Vec<NicSpec>,
     /// A virtio-gpu with one scanout of (width, height).
     pub gpu: Option<(u64, u64)>,
@@ -1086,6 +1089,12 @@ pub struct Vm {
 pub const VM_CREATED: u32 = 1;
 pub const VM_RUNNING: u32 = 2;
 pub const VM_STOPPED: u32 = 3;
+/// CTL_HOST_INFO data[8..16]: AArch64 host has full five-key Pointer
+/// Authentication (address auth + generic PACGA).
+pub const HOST_CAP_ARM64_PAUTH_FULL: u64 = 1 << 0;
+/// CTL_VM_CREATE args[2]: PV guest VSpace pool size bounds.
+pub const VM_VSPACES_DEFAULT: u64 = 64;
+pub const VM_VSPACES_MAX: u64 = 512;
 /// CTL_VM_CREATE args[5]: an HVM guest, which runs an unmodified x86-64
 /// kernel (`VmSpec::kernel`) with standard virtio-pci devices.
 pub const VM_CREATE_HVM: u64 = 1 << 0;
@@ -1100,6 +1109,8 @@ pub struct HostInfo {
     pub cores: u64,
     /// Distinct physical cores; `cores` on a host that predates it.
     pub physical_cores: u64,
+    /// Host capability flags (`HOST_CAP_*`); 0 on a host that predates it.
+    pub caps: u64,
     pub free: u64,
     pub total: u64,
     pub disks: u64,
@@ -1188,8 +1199,8 @@ impl Ctl {
             Some(k) => Some(hvm_layout(k, o.initrd.len() as u64, o.mem)?),
             None => None,
         };
-        let flags = if hvm.is_some() { VM_CREATE_HVM } else { 0 };
-        let resp = self.call(CTL_VM_CREATE, &[o.mem, o.vcpus, 0, 0, io_pool, flags], &name, &[])?;
+        let create_args = vm_create_args(o.mem, o.vcpus, o.vspaces, io_pool, hvm.is_some())?;
+        let resp = self.call(CTL_VM_CREATE, &create_args, &name, &[])?;
         let (vm, initrd_gpa) = (resp.vals[0], resp.vals[1]);
         let (kernel_gpa, initrd_gpa) = hvm.unwrap_or((0, initrd_gpa));
         let r = (|| {
@@ -2341,36 +2352,67 @@ mod vcpu_stats_tests {
     }
 }
 
+/// Build `CTL_VM_CREATE` arguments, validating `vspaces` before calling the host.
+fn vm_create_args(mem: u64, vcpus: u64, vspaces: u64, io_pool: u64, hvm: bool) -> Result<[u64; 6]> {
+    if vspaces != 0 {
+        if hvm {
+            return err("--vspaces does not apply to HVM guests");
+        }
+        if !(VM_VSPACES_DEFAULT..=VM_VSPACES_MAX).contains(&vspaces) || vspaces < vcpus {
+            return err(format!("vspaces must be {VM_VSPACES_DEFAULT}..={VM_VSPACES_MAX} and >= vcpus"));
+        }
+    }
+    let flags = if hvm { VM_CREATE_HVM } else { 0 };
+    Ok([mem, vcpus, vspaces, 0, io_pool, flags])
+}
+
 /// CTL_HOST_INFO's answer. An older host leaves data[0..8] zero, and a
 /// count above the logical cores is not believed: both give `cores`.
+/// data[8..16] carries `HOST_CAP_*` flags (0 on older hosts).
 fn parse_host_info(v: [u64; 6], data: &[u8]) -> HostInfo {
     let physical = u64::from_le_bytes(data[..8].try_into().unwrap());
     let physical_cores = if physical == 0 || physical > v[0] { v[0] } else { physical };
-    HostInfo { cores: v[0], physical_cores, free: v[1], total: v[2], disks: v[3], vms: v[4], nics: v[5] }
+    let caps = u64::from_le_bytes(data[8..16].try_into().unwrap());
+    HostInfo { cores: v[0], physical_cores, caps, free: v[1], total: v[2], disks: v[3], vms: v[4], nics: v[5] }
 }
 
 #[cfg(test)]
 mod host_info_tests {
     use super::*;
 
-    fn info(cores: u64, physical: u64) -> HostInfo {
+    fn info(cores: u64, physical: u64, caps: u64) -> HostInfo {
         let mut data = [0; CTL_DATA_MAX];
         data[..8].copy_from_slice(&physical.to_le_bytes());
+        data[8..16].copy_from_slice(&caps.to_le_bytes());
         parse_host_info([cores, 1 << 30, 2 << 30, 1, 2, 3], &data)
     }
 
     #[test]
-    fn physical_cores_from_data() {
-        let i = info(4, 2);
-        assert_eq!(i, HostInfo { cores: 4, physical_cores: 2, free: 1 << 30, total: 2 << 30, disks: 1, vms: 2, nics: 3 });
-        assert_eq!(info(8, 8).physical_cores, 8);
+    fn physical_cores_and_caps_from_data() {
+        let i = info(4, 2, HOST_CAP_ARM64_PAUTH_FULL);
+        assert_eq!(i, HostInfo { cores: 4, physical_cores: 2, caps: HOST_CAP_ARM64_PAUTH_FULL, free: 1 << 30, total: 2 << 30, disks: 1, vms: 2, nics: 3 });
+        assert_eq!(info(8, 8, 0).physical_cores, 8);
+        assert_eq!(info(8, 8, 0).caps, 0);
     }
 
     #[test]
     fn older_or_bad_hosts_fall_back_to_logical_cores() {
-        assert_eq!(info(6, 0).physical_cores, 6);
-        assert_eq!(info(4, 5).physical_cores, 4);
-        assert_eq!(info(4, u64::MAX).physical_cores, 4);
+        assert_eq!(info(6, 0, 0).physical_cores, 6);
+        assert_eq!(info(4, 5, 0).physical_cores, 4);
+        assert_eq!(info(4, u64::MAX, 0).physical_cores, 4);
+    }
+
+    #[test]
+    fn vm_create_vspaces_args_validation() {
+        assert_eq!(vm_create_args(128 << 20, 4, 0, 0, false).unwrap(), [128 << 20, 4, 0, 0, 0, 0]);
+        assert_eq!(vm_create_args(128 << 20, 4, 64, 0, false).unwrap(), [128 << 20, 4, 64, 0, 0, 0]);
+        assert_eq!(vm_create_args(128 << 20, 4, 256, 0, false).unwrap(), [128 << 20, 4, 256, 0, 0, 0]);
+        assert_eq!(vm_create_args(128 << 20, 4, 512, 0, false).unwrap(), [128 << 20, 4, 512, 0, 0, 0]);
+        assert_eq!(vm_create_args(128 << 20, 4, 0, 0, true).unwrap(), [128 << 20, 4, 0, 0, 0, VM_CREATE_HVM]);
+        assert!(vm_create_args(128 << 20, 4, 63, 0, false).is_err());
+        assert!(vm_create_args(128 << 20, 4, 513, 0, false).is_err());
+        assert!(vm_create_args(128 << 20, 128, 64, 0, false).is_err());
+        assert!(vm_create_args(128 << 20, 4, 256, 0, true).is_err());
     }
 }
 

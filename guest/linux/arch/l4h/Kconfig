@@ -194,6 +194,21 @@ config L4H_SDK
 	  Expose the shared kernel build SDK as /dev/l4hsdk. Mount it on
 	  /lib/modules/$(uname -r)/build to compile kernel modules.
 
+config L4H_FKI
+	bool "Foreign kernel interface (FKI v5)"
+	depends on ARM64 && NET
+	default y
+	help
+	  Built-in Foreign Kernel Interface (FKI v5) for AArch64 EL0 guests:
+	  high-VA kernel memory, paravirtual user VSpace pool, hostcall
+	  bridge (/dev/xnu-hostcall), virtual Ethernet link (xnu0), and
+	  bidirectional byte channels (/dev/xnu-chan0, /dev/xnu-chan1).
+	  Inactive by default so ordinary guests (including dom0) allocate no
+	  devices or memory; pass fki.enable=1 on the guest kernel command line
+	  to activate. Exports <linux/fki.h> and all fki_* symbols via
+	  /dev/l4hsdk so external foreign-kernel modules can build and load
+	  directly.
+
 config L4H_MEMHP
 	bool "Memory hotplug from the l4h host"
 	default y

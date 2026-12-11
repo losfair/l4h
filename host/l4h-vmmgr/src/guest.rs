@@ -39,6 +39,7 @@ use l4h_host::wiring::{self, E, o, p};
 use l4h_task::edge::{Obj, mint as mint_edge};
 
 use crate::component::Component;
+use crate::ctl::{self, Errno};
 use crate::kimage::Kernel;
 use crate::layout;
 use crate::mem::{Alloc, Arena, Dest, ObjCtx, Slot, UtRegion};
@@ -77,8 +78,8 @@ pub const DEVICE_SLOTS: usize = 8;
 /// VSpaces of a guest's processes (the guest's VSpace pool), at most, and
 /// by default: each costs the host a page and an ASID, so guests get the
 /// default unless their config asks for more.
-pub const MAX_VSPACES: usize = 256;
-pub const DEFAULT_VSPACES: usize = 64;
+pub const MAX_VSPACES: usize = abi::VM_VSPACES_MAX;
+pub const DEFAULT_VSPACES: usize = abi::VM_VSPACES_DEFAULT;
 /// ArmHighVSpaces (abi::SLOT_HIGH_VSPACE) of a guest, each an ASID too:
 /// one on FL4 AArch64.
 #[cfg(all(target_arch = "aarch64", l4h_arm_high_vspace))]
@@ -1343,7 +1344,8 @@ const STAGE2_ROOT_BITS: usize = 13;
 /// Create a guest with no image.  Slots allocated here and in later
 /// operations on the guest must be tracked into `Guest::slots` by the
 /// caller (see `Alloc::slots`).  On failure, returns the partly built
-/// guest, if there is one, for the caller to destroy.
+/// guest (if there is one, for the caller to destroy) and its errno.
+#[allow(clippy::result_large_err)]
 pub fn create(
     id: usize,
     cfg: &GuestConfig,
@@ -1352,9 +1354,9 @@ pub fn create(
     host_info: &HostInfo,
     kernel: &Kernel,
     cores: &[(usize, usize)],
-) -> Result<Guest, Option<Guest>> {
+) -> Result<Guest, (Option<Guest>, Errno)> {
     let Some(Plan { owned, shared, nr_blocks, pool_gpa, hp_gpa, hp_count, estimate, .. }) = plan(cfg, host_info, kernel) else {
-        return Err(None);
+        return Err((None, ctl::EINVAL));
     };
     let ram_base = cfg.ram_base;
     let n_l1 = nr_blocks.div_ceil(1 << abi::RAM_L2_BITS);
@@ -1362,25 +1364,28 @@ pub fn create(
     let pool_pages = cfg.io_pool / PAGE;
     // memd makes the block and hotplug CNodes, of a block it may need.
     if alloc.free_bytes() < estimate + (owned + 1) * BLOCK {
-        return Err(None);
+        return Err((None, ctl::ENOMEM));
     }
-    let mut arena = alloc.arena(estimate).ok_or(None)?;
+    let mut arena = alloc.arena(estimate).ok_or((None, ctl::ENOMEM))?;
 
     // Guest root CNode.
     let cnode_slot = alloc.slots.alloc();
     if arena.retype(alloc, &ObjectBlueprint::CNode { size_bits: abi::ROOT_CNODE_BITS }, 1, Dest::new(crate::slot::CNODE.cap(), cnode_slot)).is_none() {
         // Its slot is the guest's, freed with the others.
         alloc.reclaim(arena);
-        return Err(None);
+        return Err((None, ctl::ENOMEM));
     }
     let vspace_slot = arena.object(alloc, PML4_BP);
     let vspace = self_cap::<cap_type::VSpace>(vspace_slot);
-    asids.assign(alloc, vspace);
+    if let Err(e) = asids.try_assign(vspace) {
+        alloc.reclaim(arena);
+        return Err((None, crate::asid_errno(e)));
+    }
 
     let mut g = Guest::blank(id, cfg.name, arena, self_cap::<cap_type::CNode>(cnode_slot), vspace, ram_base, shared, pool_gpa, cfg.dom0, hp_gpa, hp_count);
 
     let Some(cnodes) = vmm::Cnodes::new(&mut g.arena, alloc, cfg.io_pool) else {
-        return Err(Some(g));
+        return Err((Some(g), ctl::ENOMEM));
     };
     g.vmm_cnodes = Some(cnodes);
     // The CNode of the I/O pool's mappings, as large as the VMM's pool
@@ -1388,13 +1393,13 @@ pub fn create(
     // blocks that guest_create below takes for RAM.
     let pool_radix = cfg.io_pool.trailing_zeros() as usize - 12;
     let Some(keep) = try_cnode(&mut g.arena, alloc, pool_radix) else {
-        return Err(Some(g));
+        return Err((Some(g), ctl::ENOMEM));
     };
 
     let guard34 = CNodeCapData::new(0, abi::ROOT_GUARD_BITS);
     let guard6 = CNodeCapData::new(0, abi::L2_INDEX_BITS - abi::ROOT_CNODE_BITS);
     let Some(meta) = try_cnode(&mut g.arena, alloc, abi::ROOT_CNODE_BITS) else {
-        return Err(Some(g));
+        return Err((Some(g), ctl::ENOMEM));
     };
     l4h_task::edge::mint_cnode(&meta.absolute_cptr_from_bits_with_depth(0, abi::ROOT_CNODE_BITS), slot::CNODE.cap(), g.cnode, guard34)
         .expect("meta CNode");
@@ -1411,7 +1416,7 @@ pub fn create(
     let guard0 = CNodeCapData::new(0, 0);
     for n in 0..n_l1 {
         let Some(cn) = try_cnode(&mut g.arena, alloc, abi::RAM_L2_BITS) else {
-            return Err(Some(g));
+            return Err((Some(g), ctl::ENOMEM));
         };
         g.give_cnode(abi::SLOT_RAM_L1_BASE + n, cn, guard0.clone());
         g.ram_l1.must_push(cn);
@@ -1427,7 +1432,7 @@ pub fn create(
             let _ = abs(self_cap::<cap_type::Null>(s)).delete();
             alloc.slots.free(s);
         }
-        return Err(Some(g));
+        return Err((Some(g), ctl::ENOMEM));
     }
     let [block_cn, hp_cn] = cnodes.map(|s| self_cap::<cap_type::CNode>(s));
     g.give_cnode(abi::SLOT_BLOCKS, block_cn, CNodeCapData::new(0, abi::L2_INDEX_BITS - block_radix));
@@ -1435,7 +1440,7 @@ pub fn create(
     g.nr_blocks = nr_blocks;
     for b in 0..nr_blocks.min(64) {
         if g.is_shared(b) && !g.share_block(alloc, kernel, b) {
-            return Err(Some(g));
+            return Err((Some(g), ctl::ENOMEM));
         }
     }
     // ---- Hypercall endpoint (served by l4h-vmm).
@@ -1449,7 +1454,7 @@ pub fn create(
     // which root's backends signal: root's too.
     let new = match root::guest_new(alloc, id, cfg.io_pool, pool_gpa, cfg.dom0) {
         Ok(new) => new,
-        Err(_) => return Err(Some(g)),
+        Err(_) => return Err((Some(g), ctl::ENOMEM)),
     };
     g.instance = new.instance;
     g.vmm_ntfn = new.vmm_ntfn;
@@ -1469,11 +1474,13 @@ pub fn create(
 
     // ---- VSpace pool for guest processes and device CNode.
     let Some(pool_cn) = try_cnode(&mut g.arena, alloc, abi::ROOT_CNODE_BITS) else {
-        return Err(Some(g));
+        return Err((Some(g), ctl::ENOMEM));
     };
     for i in 0..cfg.vspaces {
         let vs = g.arena.object_cap::<cap_type::VSpace>(alloc, PML4_BP);
-        asids.assign(alloc, vs);
+        if let Err(e) = asids.try_assign(vs) {
+            return Err((Some(g), crate::asid_errno(e)));
+        }
         g.vspaces.must_push(vs);
         pool_cn
             .absolute_cptr_from_bits_with_depth(i as u64, abi::ROOT_CNODE_BITS)
@@ -1488,7 +1495,9 @@ pub fn create(
     {
         let ty = sel4::sys::_object::seL4_ARM_HighVSpaceObject as u64;
         let high = g.arena.object_cap_raw::<cap_type::VSpace>(alloc, ty, HIGH_VSPACE_BITS);
-        asids.assign(alloc, high);
+        if let Err(e) = asids.try_assign(high) {
+            return Err((Some(g), crate::asid_errno(e)));
+        }
         g.give(abi::SLOT_HIGH_VSPACE, high, CapRights::all());
         g.high_vspace = true;
     }
@@ -1499,11 +1508,13 @@ pub fn create(
             if host_info.vtx {
                 let bp: ObjectBlueprint = sel4::ObjectBlueprintSeL4Arch::EPTPML4.into();
                 let Some(ept_cn) = try_cnode(&mut g.arena, alloc, abi::ROOT_CNODE_BITS) else {
-                    return Err(Some(g));
+                    return Err((Some(g), ctl::ENOMEM));
                 };
                 for i in 0..abi::MAX_EPT_ROOTS {
                     let root = g.arena.object_cap::<cap_type::VSpace>(alloc, bp);
-                    asids.assign(alloc, root);
+                    if let Err(e) = asids.try_assign(root) {
+                        return Err((Some(g), crate::asid_errno(e)));
+                    }
                     ept_cn
                         .absolute_cptr_from_bits_with_depth(i as u64, abi::ROOT_CNODE_BITS)
                         .copy(&abs(root), CapRights::all())
@@ -1519,12 +1530,14 @@ pub fn create(
     #[cfg(all(target_arch = "aarch64", l4h_arm_virt))]
     if host_info.vtx {
         let Some(ept_cn) = try_cnode(&mut g.arena, alloc, abi::ROOT_CNODE_BITS) else {
-            return Err(Some(g));
+            return Err((Some(g), ctl::ENOMEM));
         };
         let s2_type = sel4::sys::_object::seL4_ARM_Stage2VSpaceObject as u64;
         for i in 0..abi::MAX_EPT_ROOTS {
             let root = g.arena.object_cap_raw::<cap_type::VSpace>(alloc, s2_type, STAGE2_ROOT_BITS);
-            asids.assign(alloc, root);
+            if let Err(e) = asids.try_assign(root) {
+                return Err((Some(g), crate::asid_errno(e)));
+            }
             ept_cn
                 .absolute_cptr_from_bits_with_depth(i as u64, abi::ROOT_CNODE_BITS)
                 .copy(&abs(root), CapRights::all())
@@ -1534,7 +1547,7 @@ pub fn create(
         g.give_cnode(abi::SLOT_EPT_POOL, ept_cn, guard6.clone());
         if host_info.has_gicv_frames {
             let Some(gicv_cn) = try_cnode(&mut g.arena, alloc, abi::ROOT_CNODE_BITS) else {
-                return Err(Some(g));
+                return Err((Some(g), ctl::ENOMEM));
             };
             for i in 0..abi::GICV_PAGES {
                 let frame = cap::Granule::from_bits(proto::SLOT_GICV_FRAMES + i as u64);
@@ -1547,7 +1560,7 @@ pub fn create(
         }
     }
     let Some(dev_cn) = try_cnode(&mut g.arena, alloc, abi::ROOT_CNODE_BITS) else {
-        return Err(Some(g));
+        return Err((Some(g), ctl::ENOMEM));
     };
     g.dev_cn = dev_cn;
     g.give_cnode(abi::SLOT_DEV_CNODE, g.dev_cn, guard6);

@@ -41,7 +41,7 @@ if grep -q '^#define CONFIG_VTX  *1$' "$sel4_prefix/libsel4/include/kernel/gen_c
 else
     unset L4H_HVM_ELF
 fi
-nicds=(virtio gvnic ena ixgbe e1000e mlx5 r8125)
+nicds=(virtio gvnic ena ixgbe e1000e igb mlx5 r8125)
 nicd_pkgs=()
 for d in "${nicds[@]}"; do nicd_pkgs+=(-p "l4h-nicd-$d"); done
 "$root/tools/cargo.sh" build "${l4h_cargo[@]}" -q "${l4h_cargo_profile[@]}" --target x86_64-sel4 -p l4h-vmm "${hvm_pkg[@]}" -p l4h-blkd -p l4h-netd -p l4h-trustd -p l4h-memd -p l4h-logd -p l4h-usbd \

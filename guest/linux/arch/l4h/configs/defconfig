@@ -198,6 +198,7 @@ CONFIG_IP_ADVANCED_ROUTER=y
 CONFIG_MD=y
 CONFIG_BLK_DEV_DM=y
 CONFIG_DM_CRYPT=y
+CONFIG_DM_SNAPSHOT=y
 CONFIG_DM_ZERO=y
 CONFIG_CRYPTO_AES=y
 CONFIG_CRYPTO_XTS=y
@@ -275,13 +276,15 @@ CONFIG_NETFILTER_XT_MATCH_IPVS=y
 # runc's session keyrings; `docker run --cpus`.
 CONFIG_KEYS=y
 CONFIG_CFS_BANDWIDTH=y
-# NFS client: v3 with NLM locking, and v4.0-v4.2.
+# NFS client (v3 with NLM locking, v4.0-v4.2) and in-kernel NFS server (v4).
 CONFIG_NFS_FS=y
 CONFIG_NFS_V3=y
 CONFIG_NFS_V3_ACL=y
 CONFIG_NFS_V4=y
 CONFIG_NFS_V4_1=y
 CONFIG_NFS_V4_2=y
+CONFIG_NFSD=y
+CONFIG_NFSD_V4=y
 # Guests opt into lockdown with lockdown=integrity or lockdown=confidentiality.
 # Initialize it early, including when lsm= selects another LSM such as SELinux.
 CONFIG_SECURITY=y
@@ -322,6 +325,11 @@ CONFIG_DEFAULT_SECURITY_DAC=y
 CONFIG_AUDIT=y
 CONFIG_PSI=y
 CONFIG_PSI_DEFAULT_DISABLED=y
+# MGLRU, off until a guest turns it on (/sys/kernel/mm/lru_gen/enabled): a
+# guest with no swap sets its min_ttl_ms so that the kernel OOM-kills rather
+# than thrash on page cache until the whole guest stalls.
+CONFIG_LRU_GEN=y
+# CONFIG_LRU_GEN_ENABLED is not set
 CONFIG_BOOT_CONFIG=y
 # ART's default garbage collector; and zram swap for lmkd.
 CONFIG_USERFAULTFD=y

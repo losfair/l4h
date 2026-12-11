@@ -556,13 +556,17 @@ struct l4h_ctl_sync {
 };
 
 enum l4h_ctl_op {
-	/* -> vals: cores, free bytes, total bytes, nr disks, nr vms, nr NICs; data[0..8]: physical cores (u64, little-endian; 0 on older hosts) */
+	/* -> vals: cores, free bytes, total bytes, nr disks, nr vms, nr NICs;
+	 * data[0..8]: physical cores (u64, little-endian; 0 on older hosts);
+	 * data[8..16]: host capability flags (u64, little-endian, L4H_HOST_CAP_*;
+	 * 0 on older hosts). */
 	L4H_CTL_HOST_INFO = 1,
-	/* args: ram bytes (rounded up to 2 MiB), vcpus, -, -, I/O pool bytes
-	 * (0 = default, else a power of two from 1 MiB to 256 MiB), flags
-	 * (L4H_VM_CREATE_*); data: name -> vals[0] = vm, vals[1] = lowest
-	 * GPA for the initrd (the kernel lies below it; 0 for an HVM guest,
-	 * which places its images itself).  An HVM guest needs VT-x or AMD-V
+	/* args: ram bytes (rounded up to 2 MiB), vcpus, vspaces (0 = default
+	 * L4H_VM_VSPACES_DEFAULT, else L4H_VM_VSPACES_DEFAULT..=L4H_VM_VSPACES_MAX;
+	 * must be 0 for HVM), -, I/O pool bytes (0 = default, else a power of two
+	 * from 1 MiB to 256 MiB), flags (L4H_VM_CREATE_*); data: name -> vals[0] = vm,
+	 * vals[1] = lowest GPA for the initrd (the kernel lies below it; 0 for an HVM
+	 * guest, which places its images itself).  An HVM guest needs VT-x or AMD-V
 	 * (-ENODEV without). */
 
 	L4H_CTL_VM_CREATE = 2,
@@ -890,6 +894,19 @@ enum l4h_vm_state {
 	L4H_VM_RUNNING = 2,
 	L4H_VM_STOPPED = 3,
 };
+
+/* L4H_CTL_HOST_INFO data[8..16]: host capability flags. */
+/* AArch64 host has full five-key Pointer Authentication for PV guests
+ * (via l4h_tcb_set_pac): both address authentication
+ * (ID_AA64ISAR1_EL1.{APA,API} or ID_AA64ISAR2_EL1.APA3) and generic
+ * authentication PACGA (ID_AA64ISAR1_EL1.{GPA,GPI} or
+ * ID_AA64ISAR2_EL1.GPA3).  FL4 enforces identical PAC fields across all
+ * online CPUs at SMP bringup; HVM guests still mask PAC per sysreg.rs. */
+#define L4H_HOST_CAP_ARM64_PAUTH_FULL	(1ull << 0)
+
+/* L4H_CTL_VM_CREATE args[2]: PV guest VSpace pool size bounds. */
+#define L4H_VM_VSPACES_DEFAULT		64
+#define L4H_VM_VSPACES_MAX		512
 
 /* L4H_CTL_VM_CREATE args[5]: an HVM guest, which runs an unmodified
  * x86-64 kernel in VT-x or AMD-V guest mode with standard virtio-pci

@@ -190,6 +190,8 @@ impl Controller {
             blk::BLKD_NVME
         } else if is_ahci(&pci) {
             blk::BLKD_AHCI
+        } else if is_sas3008(&pci) {
+            blk::BLKD_SAS3008
         } else if is_virtio_scsi(&pci) {
             blk::BLKD_VIRTIO_SCSI
         } else {
@@ -319,7 +321,13 @@ impl Controller {
     /// MSI-X table.
     fn used_bars(&self) -> u8 {
         let d = &self.pci;
-        let regs = if self.kind == blk::BLKD_NVME { 1 } else if self.kind == blk::BLKD_AHCI { 1 << 5 } else if self.legacy_io().is_some() { 0 } else { virtio_bar_mask(d) };
+        let regs = match self.kind {
+            blk::BLKD_NVME => 1,
+            blk::BLKD_AHCI => 1 << 5,
+            blk::BLKD_SAS3008 => 1 << 1,
+            _ if self.legacy_io().is_some() => 0,
+            _ => virtio_bar_mask(d),
+        };
         regs | if self.kind == blk::BLKD_AHCI { 0 } else { d.msix.map_or(0, |m| 1 << m.table_bar) }
     }
 
@@ -341,6 +349,7 @@ impl Controller {
         match self.kind {
             blk::BLKD_NVME => "nvme",
             blk::BLKD_AHCI => "ahci",
+            blk::BLKD_SAS3008 => "sas3008",
             blk::BLKD_VIRTIO_SCSI => "virtio-scsi",
             _ => "virtio-blk",
         }
@@ -369,7 +378,8 @@ pub fn is_modern_virtio(d: &pci::Device) -> bool {
 /// the 16-bit port space, as its users take it.
 pub fn is_legacy_virtio(d: &pci::Device) -> bool {
     let b = d.bars[0];
-    cfg!(target_arch = "x86_64") && d.virtio_caps.is_empty() && b.is_io && b.size >= 0x20
+    cfg!(target_arch = "x86_64") && d.vendor == VIRTIO_VENDOR
+        && d.virtio_caps.is_empty() && b.is_io && b.size >= 0x20
         && b.addr.checked_add(b.size).is_some_and(|end| end <= 0x1_0000)
 }
 
@@ -394,18 +404,27 @@ pub fn is_ahci(d: &pci::Device) -> bool {
         && !d.bars[5].is_io && d.bars[5].size >= 0x180
 }
 
+fn is_sas3008(d: &pci::Device) -> bool {
+    (d.vendor, d.device) == (0x1000, 0x0097)
+        && (d.class, d.subclass) == (0x01, 0x07)
+        && !d.bars[1].is_io && d.bars[1].size >= 0x1000
+        && pci::has_msix_support() && d.msix.is_some()
+}
+
 /// Disks l4h can pass through: also, the BARs `start` maps can be.
 pub fn is_disk(d: &pci::Device) -> bool {
     let bars = if is_nvme(d) {
         1
     } else if is_ahci(d) {
         1 << 5
+    } else if is_sas3008(d) {
+        1 << 1
     } else if is_legacy_virtio(d) {
         0
     } else {
         virtio_bar_mask(d)
     };
-    (is_virtio_blk(d) || is_virtio_scsi(d) || is_nvme(d) || is_ahci(d))
+    (is_virtio_blk(d) || is_virtio_scsi(d) || is_nvme(d) || is_ahci(d) || is_sas3008(d))
         && mappable(d, bars | if is_ahci(d) { 0 } else { d.msix.map_or(0, |m| 1 << m.table_bar) })
 }
 
@@ -559,7 +578,11 @@ pub fn start(
     let mut cfg: blk::BlkdConfig = unsafe { core::mem::zeroed() };
     cfg.kind = disk.kind;
     cfg.legacy_io = legacy_io.unwrap_or(0) as u32;
-    let register_bar = if disk.kind == blk::BLKD_AHCI { 5 } else { 0 };
+    let register_bar = match disk.kind {
+        blk::BLKD_AHCI => 5,
+        blk::BLKD_SAS3008 => 1,
+        _ => 0,
+    };
     cfg.bar0 = blk::PciRegion { va: bar_va(register_bar) as u64, len: d.bars[register_bar as usize].size };
     cfg.pci_bdf = bdf(d);
     if let Some(vector) = vector {
@@ -1149,7 +1172,10 @@ pub fn reset(disk: &mut Controller, pci: &Pci, alloc: &mut Alloc, devmem: &mut D
     }
     let nvme = disk.kind == blk::BLKD_NVME;
     let ahci = disk.kind == blk::BLKD_AHCI;
-    let (bar, off) = if nvme {
+    let sas = disk.kind == blk::BLKD_SAS3008;
+    let (bar, off) = if sas {
+        (1, 0)
+    } else if nvme {
         (0, 0)
     } else if ahci {
         (5, 0)
@@ -1173,7 +1199,16 @@ pub fn reset(disk: &mut Controller, pci: &Pci, alloc: &mut Alloc, devmem: &mut D
             }
             true
         };
-        if ahci {
+        if sas {
+            match reset_sas3008(&mmio, ticks_per_ms) {
+                Ok(()) => true,
+                Err(stage) => {
+                    log!("l4h-root: SAS3008 {}: doorbell {:#010x}, diagnostic {:#010x}",
+                        stage, r32(0), r32(8));
+                    false
+                }
+            }
+        } else if ahci {
             if r32(0) == u32::MAX { return false; }
             // AHCI 1.3.1 BIOS/OS handoff, then HBA reset. HR clearing
             // means every port's command/FIS engines have stopped.
@@ -1206,6 +1241,98 @@ pub fn reset(disk: &mut Controller, pci: &Pci, alloc: &mut Alloc, devmem: &mut D
         disk.failed = true;
     }
     ok
+}
+
+/// Move the IOC to READY with PCI bus mastering still disabled.
+fn reset_sas3008(mmio: &Mmio, ticks_per_ms: u64) -> Result<(), &'static str> {
+    const DOORBELL: usize = 0;
+    const WRITE_SEQUENCE: usize = 4;
+    const HOST_DIAGNOSTIC: usize = 8;
+    const STATE: u32 = 0xf000_0000;
+    const DOORBELL_USED: u32 = 0x0800_0000;
+    const READY: u32 = 0x1000_0000;
+    const WRITE_ENABLE: u32 = 0x80;
+    const RESET_ADAPTER: u32 = 4;
+    const HOLD_RESET: u32 = 2;
+    const HOST_BOOT: u32 = 0x100;
+
+    let delay = |ms: u64| {
+        let deadline = host::ticks::now() + ms * ticks_per_ms;
+        while host::ticks::now() < deadline {
+            core::hint::spin_loop();
+        }
+    };
+    let doorbell = || mmio.r32(DOORBELL);
+    let ready = || doorbell() & (STATE | DOORBELL_USED) == READY;
+    let diagnostic = || mmio.r32(HOST_DIAGNOSTIC);
+    let state = doorbell();
+    if state == u32::MAX {
+        return Err("registers unavailable");
+    }
+    if state & STATE == 0 {
+        // Firmware may still be bringing the controller out of reset.
+        for _ in 0..100 {
+            if ready() {
+                return Ok(());
+            }
+            if doorbell() & STATE != 0 {
+                break;
+            }
+            delay(100);
+        }
+        if doorbell() & STATE == 0 {
+            return Err("firmware did not exit reset");
+        }
+    }
+    if ready() {
+        return Ok(());
+    }
+
+    // Like mpt3sas, retry the full unlock sequence when firmware misses it.
+    let mut diag = 0;
+    for _ in 0..20 {
+        for key in [0, 0xf, 4, 0xb, 2, 7, 0xd] {
+            mmio.w32(WRITE_SEQUENCE, key);
+        }
+        delay(100);
+        diag = diagnostic();
+        if diag == u32::MAX {
+            return Err("diagnostic register unavailable during unlock");
+        }
+        if diag & WRITE_ENABLE != 0 {
+            break;
+        }
+    }
+    if diag & WRITE_ENABLE == 0 {
+        return Err("diagnostic unlock timed out");
+    }
+    mmio.w32(HOST_DIAGNOSTIC, diag | RESET_ADAPTER);
+    delay(50);
+    let deadline = host::ticks::now() + 30_000 * ticks_per_ms;
+    loop {
+        diag = diagnostic();
+        if diag != u32::MAX && diag & RESET_ADAPTER == 0 {
+            break;
+        }
+        if host::ticks::now() >= deadline {
+            return Err("adapter reset timed out");
+        }
+        delay(256);
+    }
+    if diag & HOST_BOOT != 0 {
+        // Host boot would need the previous kernel's HCB DMA memory.
+        mmio.w32(WRITE_SEQUENCE, 0);
+        return Err("host boot mode requires preserved HCB memory");
+    }
+    mmio.w32(HOST_DIAGNOSTIC, diag & !HOLD_RESET);
+    mmio.w32(WRITE_SEQUENCE, 0);
+    for _ in 0..200 {
+        if ready() {
+            return Ok(());
+        }
+        delay(100);
+    }
+    if ready() { Ok(()) } else { Err("firmware did not enter READY") }
 }
 
 /// The virtio-pci structures of a device, at the addresses its BARs are

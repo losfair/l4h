@@ -6,6 +6,8 @@ mount -t sysfs sys /sys
 mount -t devtmpfs dev /dev
 mount -t tmpfs tmp /tmp
 fail() { echo "GPUTEST: FAIL $*"; poweroff -f; exit 1; }
+free() { l4hctl info --free-bytes; }
+number() { case "$1" in ''|*[!0-9]*) fail "free memory: '$1'";; esac; }
 slow=$(sed -n 's/.*L4H_TEST_SLOW=\([0-9]*\).*/\1/p' /proc/cmdline)
 slow=${slow:-1}
 size=800x600
@@ -15,7 +17,14 @@ w=${size%x*} h=${size#*x}
 # hold its buffers.
 l4hctl create small --initrd /bin/gpuvm.cpio.gz --gpu 32x32 2>/dev/null && fail "a 32x32 display"
 l4hctl create pool --initrd /bin/gpuvm.cpio.gz --io-pool 4 --gpu $size 2>/dev/null && fail "a 4 MiB I/O pool"
-free0=$(l4hctl info | sed -n 's/memory: \([0-9]*\) MiB free.*/\1/p')
+
+# The first display attach for guest slot 1 allocates vmmgr's global page
+# tables for layout::DISPLAY, which stay for good and are reused by later
+# guests; warm them before taking the exact byte baseline.
+warm=$(l4hctl create warm --initrd /bin/gpuvm.cpio.gz --mem 128 --gpu $size) || fail "warm create"
+l4hctl destroy "$warm" || fail "destroy warm"
+free0=$(free)
+number "$free0"
 
 id=$(l4hctl create gpu --initrd /bin/gpuvm.cpio.gz --mem 192 --gpu $size \
     --cmdline "console=hvc0 gpusize=$size") || fail "create"
@@ -39,6 +48,9 @@ shot 2 || fail "image 2"
 l4hctl send "$id" --wait "GPUVM: off" --timeout "$((30 * slow))" off > /dev/null || fail "off"
 l4hctl screenshot "$id" /tmp/s.ppm 2>/dev/null && fail "a screenshot of a display that is off"
 l4hctl destroy "$id" || fail "destroy"
+now=$(free)
+number "$now"
+[ "$now" = "$free0" ] || fail "memory leak after $size: $free0 -> $now bytes"
 
 # An odd number of pixels, so not a whole number of words: the guest
 # draws 64x65, and the last pixel, read last, must be black.
@@ -48,7 +60,8 @@ id=$(l4hctl create odd --initrd /bin/gpuvm.cpio.gz --mem 128 --gpu ${w}x$h \
 l4hctl console "$id" --until "GPUVM: showing 1" --timeout "$((90 * slow))" > /tmp/out || { cat /tmp/out; fail "no ${w}x$h image"; }
 shot 1 || fail "${w}x$h image"
 l4hctl destroy "$id" || fail "destroy ${w}x$h"
-free=$(l4hctl info | sed -n 's/memory: \([0-9]*\) MiB free.*/\1/p')
-[ "$free" = "$free0" ] || fail "memory leak: $free0 -> $free MiB"
+now=$(free)
+number "$now"
+[ "$now" = "$free0" ] || fail "memory leak: $free0 -> $now bytes"
 echo "GPUTEST: PASS"
 poweroff -f

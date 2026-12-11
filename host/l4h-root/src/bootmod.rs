@@ -2,10 +2,11 @@
 //! settings, as named modules (`guest-kernel`, `guest-sdk`, `dom0-initrd`,
 //! `l4h-config`; DESIGN.md §10.1), from:
 //!
-//! - the boot loader (x86): GRUB reads them from the EFI system partition,
-//!   or QEMU's -initrd lists them after root.  seL4 keeps them intact as
-//!   device memory and lists them in the bootinfo (patch 0021); root maps
-//!   them for good, since restarting dom0 loads its images again.
+//! - the boot loader (x86, and FL4's UEFI loader on aarch64): GRUB or the
+//!   native UEFI loader reads them from the EFI system partition, or QEMU's
+//!   -initrd lists them after root.  The kernel keeps them intact as device
+//!   memory and lists them in the bootinfo (patch 0021); root maps them for
+//!   good, since restarting dom0 loads its images again.
 //! - root's own image (x86 and aarch64): tools/add-modules.py appends them
 //!   to a built l4h-root.elf as one more loadable segment and records it
 //!   in `ANCHOR`, so the kernel or the loader maps them with the rest of
@@ -172,18 +173,7 @@ fn appended(bootinfo: &sel4::BootInfoPtr, out: &mut Modules, runs: &mut ArrayVec
     }
 }
 
-#[cfg(not(target_arch = "x86_64"))]
-fn loader_modules(
-    _bootinfo: &sel4::BootInfoPtr,
-    _alloc: &mut Alloc,
-    _devmem: &mut DevMem,
-    _out: &mut Modules,
-    _runs: &mut ArrayVec<Run, MAX_RUNS>,
-) {
-}
-
 /// Map the boot loader's modules listed in the bootinfo.
-#[cfg(target_arch = "x86_64")]
 fn loader_modules(
     bootinfo: &sel4::BootInfoPtr,
     alloc: &mut Alloc,

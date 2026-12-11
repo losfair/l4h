@@ -160,6 +160,7 @@ fn execute(h: &mut Vmmgr, caller: usize, req: &abi::CtlReq, resp: &mut abi::CtlR
             resp.vals[1] += h.alloc.local_free_bytes() as u64;
             resp.vals[4] = h.guests.iter().flatten().count() as u64;
             resp.data[..8].copy_from_slice(&(h.info.topology.physical_cores() as u64).to_le_bytes());
+            resp.data[8..16].copy_from_slice(&abi::host_caps(&h.info.cpu_id, crate::provider::has_arm_pac()).to_le_bytes());
             Ok(())
         }
         abi::CTL_IOMMU_INFO | abi::CTL_DISK_INFO | abi::CTL_BLK_INFO | abi::CTL_SWITCH_CREATE | abi::CTL_SWITCH_ATTACH_UPLINK
@@ -210,19 +211,27 @@ fn execute(h: &mut Vmmgr, caller: usize, req: &abi::CtlReq, resp: &mut abi::CtlR
             }
             if hvm {
                 // Its own bounds: it boots unmodified kernels.
-                if !(l4h_host::hvm::RAM_MIN..=l4h_host::hvm::RAM_MAX).contains(&(ram as u64)) || vcpus > l4h_host::hvm::MAX_VCPUS {
+                if a[2] != 0 || !(l4h_host::hvm::RAM_MIN..=l4h_host::hvm::RAM_MAX).contains(&(ram as u64)) || vcpus > l4h_host::hvm::MAX_VCPUS {
                     return Err(EINVAL);
                 }
                 if !crate::hvm::available(&h.info) {
                     return Err(ENODEV);
                 }
                 let cfg = GuestConfig { name, ram, vcpus, io_pool, vspaces: 0, ram_base: 0, dom0: false, hvm: true };
-                resp.vals[0] = h.create_guest(&cfg).ok_or(ENOMEM)? as u64;
+                resp.vals[0] = h.create_guest(&cfg)? as u64;
                 return Ok(());
             }
-            // a[2] was the kernel's base VA, a[3] the seL4 object quota:
-            // guests run the host's kernel, and their objects come from
-            // their own RAM.
+            // a[2]: optional VSpace pool size (0 = default 64, else 64..=512
+            // and at least vcpus).  a[3] is unused (guests' objects come from
+            // their own RAM).
+            let vspaces = if a[2] == 0 {
+                crate::guest::DEFAULT_VSPACES.max(vcpus)
+            } else {
+                usize::try_from(a[2])
+                    .ok()
+                    .filter(|&n| (crate::guest::DEFAULT_VSPACES..=crate::guest::MAX_VSPACES).contains(&n) && n >= vcpus)
+                    .ok_or(EINVAL)?
+            };
             let kernel = h.kernel.as_ref().ok_or(ENOSYS)?;
             let (ram_base, initrd_gpa) = (kernel.ram_base, kernel.initrd_gpa());
             let cfg = GuestConfig {
@@ -230,12 +239,12 @@ fn execute(h: &mut Vmmgr, caller: usize, req: &abi::CtlReq, resp: &mut abi::CtlR
                 ram,
                 vcpus,
                 io_pool,
-                vspaces: crate::guest::DEFAULT_VSPACES,
+                vspaces,
                 ram_base,
                 dom0: false,
                 hvm: false,
             };
-            let id = h.create_guest(&cfg).ok_or(ENOMEM)?;
+            let id = h.create_guest(&cfg)?;
             resp.vals[0] = id as u64;
             resp.vals[1] = initrd_gpa as u64;
             Ok(())
@@ -285,7 +294,8 @@ fn execute(h: &mut Vmmgr, caller: usize, req: &abi::CtlReq, resp: &mut abi::CtlR
                     // that nothing after boot can be refused: its memory
                     // and the slots of its objects.
                     let bytes = g.start_bytes();
-                    if !h.can_afford(bytes, 1, crate::hvm::start_slots(g)) || !g.reserve(&mut h.alloc, bytes) {
+                    h.check_afford(bytes, 1, crate::hvm::start_slots(g))?;
+                    if !g.reserve(&mut h.alloc, bytes) {
                         return Err(ENOMEM);
                     }
                     crate::hvm::boot(g, &mut h.alloc, (a[3], a[4]), (a[1], a[2]), a[5], cmdline)?;
@@ -307,7 +317,8 @@ fn execute(h: &mut Vmmgr, caller: usize, req: &abi::CtlReq, resp: &mut abi::CtlR
                 // be refused.
                 let (bytes, slots) = g.boot_cost(kernel.end, initrd).ok_or(EINVAL)?;
                 let bytes = bytes + g.start_bytes();
-                if !h.can_afford(bytes, 1, slots) || !g.reserve(&mut h.alloc, bytes) {
+                h.check_afford(bytes, 1, slots)?;
+                if !g.reserve(&mut h.alloc, bytes) {
                     return Err(ENOMEM);
                 }
                 if !crate::guest::boot(g, &mut h.alloc, &mut h.wins.a, &h.info, kernel, initrd, cmdline) {

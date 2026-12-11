@@ -45,7 +45,10 @@ def function(source, signature):
     start = source.index(signature)
     return source[start:source.index('\n}', start) + len('\n}')]
 pci = (root / 'host/l4h-root/src/pci.rs').read_text()
-(out / 'pci-identity.inc').write_text('impl Pci {\n' + method(pci, '    pub fn identity(') + '\n}\n')
+root_blkd = (root / 'host/l4h-root/src/blkd.rs').read_text()
+virtio_vendor = next(line for line in root_blkd.splitlines() if line.startswith('const VIRTIO_VENDOR:'))
+(out / 'pci-identity.inc').write_text('impl Pci {\n' + method(pci, '    pub fn identity(') + '\n}\n'
+    + virtio_vendor + '\n' + function(root_blkd, 'pub fn is_legacy_virtio('))
 nicd = (root / 'host/l4h-root/src/nicd.rs').read_text()
 (out / 'nicd-cfg.inc').write_text('\n'.join(function(nicd, f) for f in ['fn cap_holding(', 'fn cap_len(', 'fn cap_write_bits(']))
 amdvi = (root / 'host/l4h-root/src/amdvi.rs').read_text()
@@ -129,6 +132,13 @@ vmmgr = (root / 'host/l4h-vmmgr/src/main.rs').read_text()
 start = vmmgr.index('pub fn boot_dom0(')
 end = vmmgr.index('\n}', vmmgr.index('fn dom0_start(', start)) + 2
 (out / 'dom0-boot.inc').write_text(vmmgr[start:end])
+asid_start = vmmgr.index('pub type AsidError =')
+asid_end = vmmgr.index('/// All state of vmmgr.', asid_start)
+create_start = vmmgr.index('    /// Resources a guest operation may need')
+create_end = vmmgr.index('    /// Pass host disk `disk`', create_start)
+(out / 'vm-create.inc').write_text(
+    vmmgr[asid_start:asid_end] + '\nimpl Vmmgr {\n' + vmmgr[create_start:create_end] + '}\n'
+)
 blkd = (root / 'host/l4h-root/src/blkd.rs').read_text()
 reservations = blkd[blkd.index('pub const WINDOW_ALIGN:'):blkd.index('/// Mapping attributes for device registers.')]
 reservations += blkd[blkd.index('pub struct Attachment {'):blkd.index('struct Blkd {')]
@@ -265,12 +275,20 @@ L4H_DEVICES_SRC="$out/vmmgr-devices.inc" L4H_MAX_DEVICES_SRC="$out/max-devices.i
 L4H_VM_START_TEST_SRC="$out/vm-start.inc" rustc +stable --edition=2024 --test -L dependency="$out" \
     --extern l4h_abi="$out/libl4h_abi.rlib" "$root/tests/vm-start.rs" -o "$out/vm-start-tests"
 "$out/vm-start-tests"
+L4H_VM_CREATE_TEST_SRC="$out/vm-create.inc" rustc +stable --edition=2024 --test -L dependency="$out" \
+    --extern l4h_abi="$out/libl4h_abi.rlib" --extern l4h_host="$out/libl4h_host.rlib" \
+    "$root/tests/vm-create.rs" -o "$out/vm-create-tests"
+"$out/vm-create-tests" --test-threads=1
 rustc +stable --edition=2024 --crate-type rlib --crate-name l4h_virtio \
     "$root/host/l4h-virtio/src/lib.rs" -o "$out/libl4h_virtio.rlib"
 rustc +stable --edition=2024 --test -L dependency="$out" \
     --extern l4h_host="$out/libl4h_host.rlib" --extern actual_virtio="$out/libl4h_virtio.rlib" \
     "$root/tests/ahci.rs" -o "$out/ahci-tests"
 "$out/ahci-tests"
+rustc +stable --edition=2024 --test -L dependency="$out" \
+    --extern l4h_host="$out/libl4h_host.rlib" --extern l4h_virtio="$out/libl4h_virtio.rlib" \
+    "$root/tests/sas3008.rs" -o "$out/sas3008-tests"
+"$out/sas3008-tests"
 L4H_BLKD_TEST_SRC="$out/blkd-main.inc" rustc +stable --edition=2024 --test -L dependency="$out" \
     --extern l4h_host="$out/libl4h_host.rlib" \
     "$root/tests/blk-ipc.rs" -o "$out/blk-ipc-tests"

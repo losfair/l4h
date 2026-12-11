@@ -3,8 +3,24 @@
 LINUX_VERSION=6.18.66
 LINUX_SHA256=ec20b4abccab56c0656ae93aa869d650b3436edb6a88cf557b66fb44911811a9
 RUSTUP_VERSION=1.29.1
-RUSTUP_SHA256=dda7234360b7f578ca8b0ddcb80145646fa61a67c1720a5abc7051b35c9fcb71
 # Cargo's trim-paths fix for dependencies outside the workspace (2026-10-24).
 # Use this build tool with the existing, separately pinned Rust compilers.
 L4H_CARGO_DATE=2026-11-14
-L4H_CARGO_SHA256=53dc95e6912a58ae1106a6c59b6e2c48d790cbee81dd379246097ee547966609
+# Prebuilt rustup-init and Cargo run on the build host: pin them per host
+# triple. Other hosts get no pins (only the Linux pins above apply there),
+# and the scripts that download these tools refuse to run.
+L4H_HOST_TRIPLE=${L4H_HOST_TRIPLE:-$(uname -m)-unknown-linux-gnu}
+case $L4H_HOST_TRIPLE in
+    x86_64-unknown-linux-gnu)
+        RUSTUP_SHA256=dda7234360b7f578ca8b0ddcb80145646fa61a67c1720a5abc7051b35c9fcb71
+        L4H_CARGO_SHA256=53dc95e6912a58ae1106a6c59b6e2c48d790cbee81dd379246097ee547966609
+        ;;
+    aarch64-unknown-linux-gnu)
+        RUSTUP_SHA256=15f6e4ce9f583b929c996c91562bad6d4454f3281de858b02cdfdef615fac433
+        L4H_CARGO_SHA256=47ccde54a8ad148dc81e7bb21afff6a2f33fd3a470fb1619f242352311b987f2
+        ;;
+    *)
+        RUSTUP_SHA256=
+        L4H_CARGO_SHA256=
+        ;;
+esac

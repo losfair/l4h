@@ -246,6 +246,7 @@ pub const BLKD_VIRTIO: u32 = 0;
 pub const BLKD_NVME: u32 = 1;
 pub const BLKD_VIRTIO_SCSI: u32 = 2;
 pub const BLKD_AHCI: u32 = 3;
+pub const BLKD_SAS3008: u32 = 4;
 
 /// Configuration of one persistent physical-controller driver.
 #[repr(C)]
@@ -254,7 +255,7 @@ pub struct BlkdConfig {
     /// Legacy virtio device: base of its I/O BAR 0, reached with the
     /// capability in BLKD_SLOT_IOPORT; 0 for a modern device.
     pub legacy_io: u32,
-    /// Controller registers: NVMe BAR0, AHCI BAR5.
+    /// Controller registers: NVMe BAR0, AHCI BAR5, SAS3008 BAR1.
     pub bar0: PciRegion,
     pub pci_bdf: u32,
     /// Controller interrupt: MSI-X entry zero, or plain MSI for AHCI.

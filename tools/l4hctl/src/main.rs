@@ -19,6 +19,7 @@ struct CreateOpts {
     disks: Vec<(u64, u64, u64, u64)>,
     volumes: Vec<(u64, u64, Vec<(u64, u64)>)>,
     io_pool: u64,
+    vspaces: u64,
     nics: Vec<NicSpec>,
     gpu: Option<(u64, u64)>,
     usbs: Vec<u64>,
@@ -54,6 +55,7 @@ fn cmd_create(ctl: &Ctl, o: &CreateOpts) -> Result<u64> {
         disks: o.disks.clone(),
         volumes: o.volumes.clone(),
         io_pool: o.io_pool,
+        vspaces: o.vspaces,
         nics: o.nics.clone(),
         gpu: o.gpu,
         usbs: o.usbs.clone(),
@@ -200,6 +202,8 @@ const USAGE: &str = "usage: l4hctl <command>
                                ip add), and act as no router or DHCP server
          [--io-pool MB]        device I/O buffer pool (power of two, 1-256;
                                default 4, or room for the GPU's buffers)
+         [--vspaces N]         process VSpace pool size for a PV guest (64-512;
+                               default 64)
          [--gpu WxH]           a virtio-gpu display of W x H pixels
          [--usb BUS:DEV.FN|I]... a whole xHCI controller, its ports and
                                every device behind them (see usb); the
@@ -784,6 +788,15 @@ fn run(args: &[String]) -> Result<i32> {
             println!("memory: {} MiB free of {} MiB", info.free >> 20, info.total >> 20);
             println!("disks:  {}", info.disks);
             println!("vms:    {}", info.vms);
+            if info.caps != 0 {
+                let mut names = Vec::new();
+                if info.caps & HOST_CAP_ARM64_PAUTH_FULL != 0 {
+                    names.push("arm64-pauth-full");
+                }
+                if !names.is_empty() {
+                    println!("caps:   {}", names.join(", "));
+                }
+            }
             // A host that predates CTL_IOMMU_INFO: no line.
             if let Ok(i) = ctl.iommu_info() {
                 let irq = if i.state != IOMMU_ON { "" } else if i.intremap { ", interrupts remapped" } else { ", interrupts not remapped" };
@@ -843,6 +856,7 @@ fn run(args: &[String]) -> Result<i32> {
                     // Target and LUN.
                     2 => format!("virtio-scsi {}:{}", addr & 0xff, addr >> 8),
                     3 => format!("ahci port {addr}"),
+                    4 => format!("sas3008 handle {addr:#06x}"),
                     _ => "virtio-blk".to_string(),
                 };
                 let failed = if r.vals[2] != 0 { ", failed (quarantined)" } else { "" };
@@ -968,6 +982,7 @@ fn run(args: &[String]) -> Result<i32> {
                 disks: Vec::new(),
                 volumes: Vec::new(),
                 io_pool: 0,
+                vspaces: 0,
                 nics: Vec::new(),
                 gpu: None,
                 usbs: Vec::new(),
@@ -983,6 +998,7 @@ fn run(args: &[String]) -> Result<i32> {
                     "--mem" => o.mem = parse_mib(&val()?)?,
                     "--vcpus" => o.vcpus = parse_num(&val()?)?,
                     "--io-pool" => o.io_pool = parse_mib(&val()?)?,
+                    "--vspaces" => o.vspaces = parse_num(&val()?)?,
                     "--cmdline" => cmdline = Some(val()?),
                     "--hvm" => hvm = true,
                     "--kernel" => o.kernel = Some(val()?),

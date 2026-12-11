@@ -4,15 +4,19 @@
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 source "$root/tools/source-pins.sh"
-out=$root/build/cargo-$L4H_CARGO_DATE
+if [ -z "$L4H_CARGO_SHA256" ]; then
+    echo "tools/cargo.sh: no pinned Cargo for build host $L4H_HOST_TRIPLE" >&2
+    exit 1
+fi
+out=$root/build/cargo-$L4H_CARGO_DATE-$L4H_HOST_TRIPLE
 if [ ! -x "$out/cargo" ]; then
     mkdir -p "$out" "$root/build/dl"
-    archive=$root/build/dl/cargo-$L4H_CARGO_DATE.tar.xz
+    archive=$root/build/dl/cargo-$L4H_CARGO_DATE-$L4H_HOST_TRIPLE.tar.xz
     [ -f "$archive" ] || curl -sSfL -o "$archive" \
-        "https://static.rust-lang.org/dist/$L4H_CARGO_DATE/cargo-nightly-x86_64-unknown-linux-gnu.tar.xz"
+        "https://static.rust-lang.org/dist/$L4H_CARGO_DATE/cargo-nightly-$L4H_HOST_TRIPLE.tar.xz"
     echo "$L4H_CARGO_SHA256  $archive" | sha256sum -c --quiet
     tar -xJf "$archive" -C "$out" --strip-components=3 \
-        cargo-nightly-x86_64-unknown-linux-gnu/cargo/bin/cargo
+        "cargo-nightly-$L4H_HOST_TRIPLE/cargo/bin/cargo"
 fi
 export RUSTC=${RUSTC:-$(rustup which rustc)}
 export RUSTDOC=${RUSTDOC:-$(rustup which rustdoc)}
