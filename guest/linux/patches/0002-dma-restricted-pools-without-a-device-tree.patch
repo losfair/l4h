@@ -107,7 +107,7 @@ own count; swiotlb_search_area() skips areas a pool does not have.
  			dev_warn_ratelimited(dev,
  	"swiotlb buffer is full (sz: %zd bytes), total %lu (slots), used %lu (slots)\n",
  				 size, mem->nslabs, mem_used(mem));
-@@ -1812,6 +1818,117 @@ bool swiotlb_free(struct device *dev, st
+@@ -1824,6 +1830,117 @@ bool swiotlb_free(struct device *dev, st
  	return true;
  }
  
@@ -222,9 +222,9 @@ own count; swiotlb_search_area() skips areas a pool does not have.
 +EXPORT_SYMBOL_GPL(swiotlb_dev_init_pool);
 +
 +#ifdef CONFIG_OF_RESERVED_MEM
+ static DEFINE_MUTEX(rmem_swiotlb_mutex);
+ 
  static int rmem_swiotlb_device_init(struct reserved_mem *rmem,
- 				    struct device *dev)
- {
 @@ -1904,4 +2021,5 @@ static int __init rmem_swiotlb_setup(str
  }
  
