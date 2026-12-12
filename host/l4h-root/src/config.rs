@@ -98,6 +98,8 @@ pub const UPLINK2_AUTO: u32 = u32::MAX;
 pub struct Config {
     pub dom0_mem_mb: usize,
     pub dom0_vcpus: usize,
+    /// L4H CPU whose physical core is reserved for dom0's first vCPU.
+    pub dom0_cpu0_core: Option<usize>,
     /// dom0's I/O pool (a power of two, 1-256 MiB); 0, the default: room
     /// for full receive rings on its vNICs (host::iopool::for_nics), at
     /// least 4 MiB.
@@ -118,6 +120,8 @@ pub struct Config {
     pub dom0_disk0_windows: Option<&'static str>,
     /// vNICs of dom0 on switch 0, which has the first NIC as its uplink.
     pub dom0_nics: usize,
+    /// Receive GSO on dom0's vNIC that uses the primary uplink MAC.
+    pub dom0_uplink_rx_gso: bool,
     /// Internal switches, after switch 0 and the second uplink's (1..=n, or
     /// 2..=n+1), created at first boot, each with one more vNIC of dom0 (a
     /// normal port, for routing between it and isolated guests).
@@ -181,12 +185,14 @@ impl Config {
         let mut c = Config {
             dom0_mem_mb: parse_usize(option_env!("L4H_DOM0_MEM_MB"), 256),
             dom0_vcpus: parse_usize(option_env!("L4H_DOM0_VCPUS"), 1),
+            dom0_cpu0_core: None,
             dom0_io_pool_mb: parse_usize(option_env!("L4H_DOM0_IO_POOL_MB"), 0),
             dom0_vspaces: parse_usize(option_env!("L4H_DOM0_VSPACES"), 0),
             dom0_disks: parse_usize(option_env!("L4H_DOM0_DISKS"), 64),
             dom0_disk0_mb: parse_usize(option_env!("L4H_DOM0_DISK0_MB"), 0),
             dom0_disk0_windows: option_env!("L4H_DOM0_DISK0_WINDOWS"),
             dom0_nics: parse_usize(option_env!("L4H_DOM0_NICS"), 1),
+            dom0_uplink_rx_gso: true,
             dom0_internal_switches: parse_usize(option_env!("L4H_DOM0_INTERNAL_SWITCHES"), 0),
             dom0_cmdline: option_env!("L4H_DOM0_CMDLINE").unwrap_or("console=hvc0"),
             uplink_nic: parse_bdf(option_env!("L4H_UPLINK_NIC")),
@@ -240,6 +246,7 @@ impl Config {
         match key {
             "dom0_mem_mb" => num(&mut self.dom0_mem_mb),
             "dom0_vcpus" => num(&mut self.dom0_vcpus),
+            "dom0_cpu0_core" => try_parse_usize(value).map(|n| self.dom0_cpu0_core = Some(n)).is_some(),
             "dom0_io_pool_mb" => num(&mut self.dom0_io_pool_mb),
             "dom0_vspaces" => num(&mut self.dom0_vspaces),
             "dom0_disks" => num(&mut self.dom0_disks),
@@ -251,6 +258,7 @@ impl Config {
                 true
             }
             "dom0_nics" => num(&mut self.dom0_nics),
+            "dom0_uplink_rx_gso" => flag(&mut self.dom0_uplink_rx_gso),
             "dom0_internal_switches" => num(&mut self.dom0_internal_switches),
             "dom0_cmdline" => {
                 self.dom0_cmdline = value;

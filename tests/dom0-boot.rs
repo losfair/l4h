@@ -149,7 +149,7 @@ impl Vmmgr {
         self.disks.push(None);
         Ok(())
     }
-    fn create_nic(&mut self, _: usize, switch: u32, _: u64, _: u64) -> Result<(), Errno> {
+    fn create_nic(&mut self, _: usize, switch: u32, _: u64, _: u64, _: bool) -> Result<(), Errno> {
         self.add_device()?;
         self.nics.push(switch);
         Ok(())
@@ -199,7 +199,7 @@ fn fixture(builtins: usize, windows: usize, other_disks: usize, nics: usize) -> 
         cfg.dom0_disk[windows + i] = Dom0Disk { disk: (i + 1) as u64, start: 0, sectors: 0 };
     }
     cfg.dom0_nics = nics as u64;
-    for i in 0..nics { cfg.dom0_nic[i] = Dom0Nic { switch: i as u64, mac: 0 }; }
+    for i in 0..nics { cfg.dom0_nic[i] = Dom0Nic { switch: i as u64, mac: 0, no_rx_gso: 0 }; }
     Vmmgr {
         cfg: Box::leak(cfg), kernel: Some(Kernel { ram_base: 0, end: KERNEL_END }), dom0_initrd: INITRD,
         alloc: Alloc { slots: BOOT_SLOTS, reservable: BOOT_BYTES },

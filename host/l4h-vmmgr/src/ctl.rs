@@ -475,7 +475,7 @@ fn execute(h: &mut Vmmgr, caller: usize, req: &abi::CtlReq, resp: &mut abi::CtlR
                 return Err(EINVAL);
             }
             let switch = u32::try_from(a[1]).map_err(|_| EINVAL)?;
-            resp.vals[0] = h.create_nic(id, switch, a[2], a[3])?;
+            resp.vals[0] = h.create_nic(id, switch, a[2], a[3], false)?;
             Ok(())
         }
         abi::CTL_VM_SET_SCHED => {
