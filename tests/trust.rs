@@ -199,3 +199,61 @@ fn tpm_mmio_range_isolation() {
     assert!(!tpm_range_allowed(0xfe01_f000, 0x2000, &pci_bars));
     assert!(!tpm_range_allowed(0x80_0000_2000, 0x1000, &pci_bars));
 }
+
+/// trustd's candidates from its kick bits, guest g on bit g % 64: of 128
+/// ids, those of the bits kicked, existing or not.
+fn kicked(bits: &[usize]) -> u128 {
+    let mut c = 0u128;
+    for &b in bits {
+        for g in kicked_by(b) {
+            c |= 1 << g;
+        }
+    }
+    c
+}
+
+#[test]
+fn only_guests_that_ask_contend_for_trustd() {
+    assert_eq!(MAX_RECORDS, 128);
+    // Guest 5 asks for a quote; 69 shares its kick bit but does not exist.
+    // 70 exists and shares bit 6 with 6, which asks, but has nothing new.
+    let exists = |g: usize| [5, 6, 70].contains(&g);
+    // Page seq, and the seq answered, per guest (all the same instance).
+    let seq = |g: usize| match g { 5 => 3, 6 => 1, 70 => 4, _ => 0 };
+    let answered = |g: usize| match g { 5 => 2, 70 => 4, _ => 0 };
+    let waiting = |g: usize| exists(g) && new_request(seq(g), 1, 1, answered(g));
+    let candidates = kicked(&[5, 6]);
+    assert_eq!(candidates, 1 << 5 | 1 << 69 | 1 << 6 | 1 << 70);
+    let c = contenders(candidates, waiting);
+    assert_eq!(c, 1 << 5 | 1 << 6);
+    // trustd's others_waiting for guest 5, as the others were still to be
+    // looked at: 6 waits.
+    let others = |id: usize, c: u128| c & !(1 << id) != 0;
+    assert!(others(5, c));
+    // Alone with ids that share its bit and ask nothing, 5 keeps the slot;
+    // counting candidates would have made it give way.
+    let c = contenders(kicked(&[5]), waiting);
+    assert_eq!(c, 1 << 5);
+    assert!(!others(5, c));
+    assert!(others(5, kicked(&[5])), "what the candidate count did");
+    // Every bit kicked, none of the others there: nobody contends.
+    let c = contenders(u128::MAX, |g| g == 127);
+    assert_eq!(c, 1 << 127);
+    assert!(!others(127, c));
+    // Only candidates are asked about, once each.
+    let mut asked = Vec::new();
+    contenders(kicked(&[63]), |g| { asked.push(g); true });
+    assert_eq!(asked, [63, 127]);
+}
+
+#[test]
+fn a_request_is_new_by_its_instance() {
+    // Answered seq 4 of instance 7: 4 again is not new, 5 is.
+    assert!(!new_request(4, 7, 7, 4));
+    assert!(new_request(5, 7, 7, 4));
+    // A new guest on the id (instance 8) starts from seq 1: its page's 0 is
+    // no request, whatever the last instance was answered.
+    assert!(!new_request(0, 8, 7, 4));
+    assert!(new_request(4, 8, 7, 4));
+    assert!(new_request(1, 8, 7, 4));
+}

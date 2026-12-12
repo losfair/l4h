@@ -41,6 +41,9 @@ const _: () = assert!(
     l4h_partition::LINK_CHANNEL_SIZE as usize % PAGE == 0 && l4h_partition::LINK_CHANNEL_SIZE as usize <= net::LINK_CHANNEL_MAX
 );
 const NETD_ID: u32 = 0x200;
+/// A step of netd's frame pool (net::pool_grow_va): its frames and, past
+/// them, their mapping capabilities.
+const POOL_KEEP_BITS: usize = (2 * net::POOL_STEP_PAGES).next_power_of_two().trailing_zeros() as usize;
 
 pub struct PortInfo {
     pub vm: usize,
@@ -98,8 +101,8 @@ pub struct Netd {
     removals: [Option<Removal>; RING],
     /// Ports being removed: netd may still use them (held), and the
     /// removal may wait for room in the ring (backlog), with its zombie.
-    held: u64,
-    backlog: u64,
+    held: net::PortSet,
+    backlog: net::PortSet,
     /// Uplink removals waiting for room in the ring (bit n: uplink n).
     uplink_backlog: u32,
     zombies: [Option<usize>; net::MAX_PORTS],
@@ -108,6 +111,9 @@ pub struct Netd {
     pub ports: [Option<PortInfo>; net::MAX_PORTS],
     /// Switches 0..switches exist (they are never deleted).
     pub switches: u32,
+    /// Steps of netd's frame pool mapped (net::pool_grow_va): reserves for
+    /// that many ports beyond net::POOL_BASE_PORTS.  Never unmapped.
+    pool_steps: usize,
     /// Mirrors of netd's steering tables, by id.
     pub endpoints: [Option<Endpoint>; net::MAX_STEER_ENDPOINTS],
     pub rules: [Option<SteerRule>; net::MAX_STEER_RULES],
@@ -138,6 +144,12 @@ pub fn inject_hang(h: &mut Host) {
 
 /// Start netd, which has no device: uplinks come as nicds start.
 pub fn spawn(alloc: &mut Alloc, win: &mut Window, asids: &mut AsidPools, info: &HostInfo) -> Netd {
+    // On a service CPU (§7.8) if there are any: it switches every frame
+    // of every uplink and vNIC.
+    let core = info.service.assign().map_or(0, |p| p.core);
+    if core != 0 {
+        log!("l4h-root: netd on CPU {}", core);
+    }
     let mut arena = alloc.arena(16 << 20).expect("netd arena");
     let args = SpawnArgs {
         id: NETD_ID,
@@ -154,7 +166,7 @@ pub fn spawn(alloc: &mut Alloc, win: &mut Window, asids: &mut AsidPools, info: &
     };
     let comp = component::create(
         &args, alloc, &mut arena, win, &mut |alloc, vspace| asids.assign(alloc, vspace),
-        &info.spawn_context(0),
+        &info.spawn_context(core),
     );
     let keep_bits = keep_bits(host::mailbox::MAILBOX_PAGES);
     let keep = arena.object_cap::<cap_type::CNode>(alloc, ObjectBlueprint::CNode { size_bits: keep_bits });
@@ -172,13 +184,14 @@ pub fn spawn(alloc: &mut Alloc, win: &mut Window, asids: &mut AsidPools, info: &
         mailbox,
         removals: [None; RING],
         failed: false,
-        held: 0,
-        backlog: 0,
+        held: net::PortSet::EMPTY,
+        backlog: net::PortSet::EMPTY,
         uplink_backlog: 0,
         zombies: [None; net::MAX_PORTS],
         uplinks: [None; net::MAX_UPLINKS],
         ports: [const { None }; net::MAX_PORTS],
         switches: 0,
+        pool_steps: 0,
         endpoints: [None; net::MAX_STEER_ENDPOINTS],
         rules: [None; net::MAX_STEER_RULES],
         links: ArrayVec::new(),
@@ -354,7 +367,7 @@ impl Netd {
             return Err(ctl::ENOENT);
         }
         // A port being removed is netd's until it says it is done.
-        let p = (0..net::MAX_PORTS).find(|&p| self.ports[p].is_none() && self.held & (1 << p) == 0).ok_or(ctl::ENOSPC)?;
+        let p = (0..net::MAX_PORTS).find(|&p| self.ports[p].is_none() && !self.held.has(p)).ok_or(ctl::ENOSPC)?;
         Ok(p)
     }
 
@@ -372,11 +385,54 @@ impl Netd {
     }
 
     /// Room in netd's arena for the page tables of a port's mapping
-    /// (`add_port`), whose allocations panic: false if it cannot grow.
-    /// Taken before the guest's device; what it grew by stays netd's.
+    /// (`add_port`), whose allocations panic, and the frame pool's reserve
+    /// for one more port (`grow_pool`): false if it cannot grow.  Taken
+    /// before the guest's device; what it grew by stays netd's.
     pub fn port_room(&mut self, alloc: &mut Alloc) -> bool {
+        // Ports netd may still hold (being removed), and the new one.
+        let ports = self.ports.iter().flatten().count() + self.held.len() + 1;
         // Global, as the tables are: they outlive the guest.
-        alloc.global(|alloc| self.arena.reserve(alloc, host::map_tables(net::PORT_PAGES)))
+        self.grow_pool(alloc, ports) && alloc.global(|alloc| self.arena.reserve(alloc, host::map_tables(net::PORT_PAGES)))
+    }
+
+    /// Map steps of netd's frame pool until it has reserves for `ports`
+    /// guest ports: a reserve's worth of fresh frames each, from netd's
+    /// arena, at net::pool_grow_va.  They are netd's for good, as its port
+    /// page tables are.  False if the arena cannot grow, with that step's
+    /// frames left in the arena, unmapped.  A failed netd needs none.
+    fn grow_pool(&mut self, alloc: &mut Alloc, ports: usize) -> bool {
+        const PAGES: usize = net::POOL_STEP_PAGES;
+        while !self.failed && net::POOL_BASE_PORTS + self.pool_steps < ports.min(net::MAX_PORTS) {
+            let k = self.pool_steps;
+            let (comp, arena) = (&self.comp, &mut self.arena);
+            let mapped = alloc.global(|alloc| {
+                if !arena.reserve(alloc, (32 << POOL_KEEP_BITS) + PAGES * PAGE + host::map_tables(PAGES)) {
+                    return false;
+                }
+                let Some(slot) = arena.try_object(alloc, ObjectBlueprint::CNode { size_bits: POOL_KEEP_BITS }) else {
+                    return false;
+                };
+                let keep = cap::CNode::from_bits(slot as u64);
+                // What the CNode's alignment took may leave too little.
+                if !arena.reserve(alloc, PAGES * PAGE + host::map_tables(PAGES))
+                    || arena.retype(alloc, &FRAME_BP, PAGES, Dest { cnode: abs_of(keep), offset: 0 }).is_none() {
+                    let _ = alloc.slots.cnode().absolute_cptr(keep).delete();
+                    alloc.slots.free(slot);
+                    return false;
+                }
+                for i in 0..PAGES {
+                    let f = keep.absolute_cptr_from_bits_with_depth(i as u64, POOL_KEEP_BITS);
+                    let dst = keep.absolute_cptr_from_bits_with_depth((PAGES + i) as u64, POOL_KEEP_BITS);
+                    comp.map_copy(alloc, arena, &f, net::pool_grow_va(k) + i * PAGE, CapRights::read_write(), VmAttributes::DEFAULT, dst);
+                }
+                true
+            });
+            if !mapped {
+                return false;
+            }
+            self.pool_steps += 1;
+        }
+        true
     }
 
     /// Connect a guest device of `g` to `switch` as port `p` (free_port,
@@ -440,7 +496,7 @@ impl Netd {
             | if ip_filter { net::NETD_PORT_IP_FILTER } else { 0 }
             | if physical { net::NETD_PORT_UPLINK } else { 0 };
         // The caller made sure of room in the ring (`room`).
-        if self.post(Request::AddPort { port: p, switch: switch as usize, mac, flags, alias }).is_err() {
+        if self.post(Request::AddPort { port: p, switch: switch as usize, mac, flags, alias, pool: self.pool_steps }).is_err() {
             log!("l4h-root: netd has no room for port {}", p);
         }
         self.ports[p] = Some(PortInfo { vm: g.id, switch, mac, ip_filter, ips: [None; net::MAX_PORT_IPS] });
@@ -456,14 +512,16 @@ impl Netd {
             crate::vmmgr::zombie_done(h, zombie, true);
             return;
         }
-        // The port leaves every rule; netd does the same.
+        // The port leaves every rule; netd does the same.  Only the first
+        // MAX_STEER_TARGETS ports can be targets.
+        let bit = 1u64.checked_shl(p as u32).unwrap_or(0);
         for r in n.rules.iter_mut() {
-            if r.is_some_and(|r| r.targets & (1 << p) != 0) {
+            if r.is_some_and(|r| r.targets & bit != 0) {
                 *r = None;
             }
         }
-        n.held |= 1 << p;
-        n.backlog |= 1 << p;
+        n.held.add(p);
+        n.backlog.add(p);
         n.zombies[p] = zombie;
         n.flush_backlog();
     }
@@ -477,11 +535,10 @@ impl Netd {
             self.removals[k as usize % RING] = Some(Removal::Uplink(nic));
             self.uplink_backlog &= !(1 << nic);
         }
-        while self.backlog != 0 && !self.failed {
-            let p = self.backlog.trailing_zeros() as usize;
+        while let Some(p) = self.backlog.first().filter(|_| !self.failed) {
             let Some(k) = self.mailbox.send(&Request::RemovePort { port: p }) else { break };
             self.removals[k as usize % RING] = Some(Removal::Port(p, self.zombies[p].take()));
-            self.backlog &= !(1 << p);
+            self.backlog.remove(p);
         }
     }
 
@@ -503,9 +560,8 @@ impl Netd {
             h.netd.uplink_backlog &= !(1 << nic);
             crate::nicd::netd_released(h, nic);
         }
-        while h.netd.failed && h.netd.backlog != 0 {
-            let p = h.netd.backlog.trailing_zeros() as usize;
-            h.netd.backlog &= !(1 << p);
+        while let Some(p) = h.netd.backlog.first().filter(|_| h.netd.failed) {
+            h.netd.backlog.remove(p);
             let zombie = h.netd.zombies[p].take();
             Self::released(h, p, zombie);
         }
@@ -515,7 +571,7 @@ impl Netd {
     /// netd no longer uses port `p`'s memory.
     fn released(h: &mut Host, p: usize, zombie: Option<usize>) {
         h.netd.take_port_done(p);
-        h.netd.held &= !(1 << p);
+        h.netd.held.remove(p);
         crate::vmmgr::zombie_done(h, zombie, true);
     }
 
@@ -689,6 +745,10 @@ impl Netd {
     pub fn ep_set(&mut self, switch: u32, mac: u64, peer: u64) -> Result<usize, Errno> {
         if switch >= self.switches {
             return Err(ctl::ENOENT);
+        }
+        // netd steers on the first switches only (it would ignore this).
+        if switch as usize >= net::MAX_STEER_SWITCHES {
+            return Err(ctl::EINVAL);
         }
         if !is_unicast_mac(mac) || !is_unicast_mac(peer) || mac == peer {
             return Err(ctl::EINVAL);

@@ -506,19 +506,26 @@ pub fn start(
         "l4h-root: cannot start disk {:02x}:{:02x}.{}: reset failed",
         disk.pci.bus, disk.pci.dev, disk.pci.func
     );
+    // Its CPU: a service CPU (§7.8), its MSIs routed there too, so the
+    // interrupt wakes blkd where it runs; else core 0, MSIs to root's CPU.
+    let place = host_info.service.assign();
+    let (core, dest) = place.map_or((0, crate::partition::msi_dest()), |p| (p.core, p.dest));
     // The interrupt first, its vector (MSI vector n: CPU vector 0x30 + n
     // on x86, ITS event and LPI n or GICv2m SPI 80 + n on aarch64) with
     // it: without one (no vector or MSI controller left, or the ITS is
     // full) the controller stays disabled, nothing else is made and the
     // vector is free for another device.
     let p = disk.pci;
+    if place.is_some() {
+        log!("l4h-root: disk {:02x}:{:02x}.{}: blkd on CPU {}, MSIs to APIC ID {}", p.bus, p.dev, p.func, core, dest);
+    }
     let use_msix = pci::has_msix_support() && p.msix.is_some();
     let use_intx = pci::has_intx_support()
         && matches!(disk.kind, blk::BLKD_VIRTIO | blk::BLKD_VIRTIO_SCSI)
         && disk.legacy_io().is_none();
     let irq = if use_intx {
         let irq_slot = alloc.slots.global(|s| s.alloc());
-        match pci::intx_irq(&p, 0, &abs_of(sel4::init_thread::Slot::<cap_type::Null>::from_index(irq_slot).cap())) {
+        match pci::intx_irq(&p, core, &abs_of(sel4::init_thread::Slot::<cap_type::Null>::from_index(irq_slot).cap())) {
             Ok(()) => Ok((None, irq_slot)),
             Err(why) => {
                 alloc.slots.global(|s| s.free(irq_slot));
@@ -586,7 +593,7 @@ pub fn start(
     cfg.bar0 = blk::PciRegion { va: bar_va(register_bar) as u64, len: d.bars[register_bar as usize].size };
     cfg.pci_bdf = bdf(d);
     if let Some(vector) = vector {
-        (cfg.msi_address, cfg.msi_data) = iommu.msi(dom, vector);
+        (cfg.msi_address, cfg.msi_data) = iommu.msi_to(dom, vector, dest);
     }
     if let Some(VirtioRegions { common, notify, notify_mult, isr, device, .. }) = regions {
         cfg.common = common;
@@ -619,7 +626,7 @@ pub fn start(
     };
     let comp = component::create(
         &args, alloc, &mut arena, win, &mut |alloc, vspace| asids.assign(alloc, vspace),
-        &host_info.spawn_context(0),
+        &host_info.spawn_context(core),
     );
 
     // Mapping caps are kept in a CNode of the arena, sized for the BARs.

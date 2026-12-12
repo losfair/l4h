@@ -34,20 +34,26 @@ mod barsize;
 mod boot;
 mod conf;
 mod cpu;
+mod elf;
 mod entry;
 mod io;
 mod kvm_clock;
 mod madt;
 mod mem;
 mod pci;
+// The CPU split, shared with l4hctl mk-check (BSD-2-Clause), which alone
+// assumes a boot CPU (split::Boot::Assumed).
+#[path = "../../../tools/l4hctl/src/split.rs"]
+#[allow(dead_code)]
+mod split;
 
 use core::fmt::Write as _;
 
 use l4h_partition::{self as part, Descriptor, MAX_PARTITIONS};
 
 use crate::boot::{BootInfo, E820_RAM, E820_RESERVED, Module};
-use crate::conf::{Conf, Cpus};
-use crate::io::{Str, Vec, align_up, phys, phys_mut, rd16, rd32, rd64};
+use crate::conf::Conf;
+use crate::io::{Str, Vec, align_up, phys, phys_mut, rd32, rd64};
 use crate::mem::{Range, Ranges};
 
 const MIB: u64 = 1 << 20;
@@ -134,11 +140,15 @@ struct Plan {
     channels: Vec<part::Channel, { part::MAX_CHANNELS }>,
     /// APIC IDs for the kernel's peers= list.
     peers: Vec<u32, { MAX_PARTITIONS - 1 }>,
-    /// The NUMA node of its boot CPU.
-    node: u32,
+    /// Its CPUs' NUMA nodes, its boot CPU's first: where its RAM comes
+    /// from (a `node:` list may name several).
+    nodes: Vec<u32, { split::MAX_NODES }>,
     /// Other partitions' functions it may read (Descriptor::upstream).
     upstream: Vec<u16, { part::MAX_UPSTREAM }>,
 }
+
+// A partition's CPUs fit Plan::cpus, the MADT's acpi::Acpi::cpus.
+const _: () = assert!(split::MAX_CPUS <= 256 && split::MAX_MADT == 1024 && split::MAX_PARTITIONS == MAX_PARTITIONS);
 
 /// Per partition: [0, 64K) multiboot information, [64K, 192K) ACPI copy,
 /// [192K, 256K) console ring, [256K, ...) descriptor.
@@ -193,13 +203,21 @@ extern "C" fn shim_main(magic: u32, info: u64) -> ! {
             block: 0,
             channels: Vec::new(),
             peers: Vec::new(),
-            node: 0,
+            nodes: Vec::new(),
             upstream: Vec::new(),
         }) {
             unreachable!();
         }
     }
-    assign_cpus(&conf, &cpus, bsp_index, &mut plans);
+    // Physical cores from APIC IDs, by the boot CPU's SMT width: without
+    // it the shim cannot keep siblings together, and says so to every
+    // partition by not setting FLAG_WHOLE_CORES, whose root would
+    // otherwise take the threads it has for whole cores.
+    let smt = split::smt_shift(io::cpuid);
+    if smt.is_none() && n > 1 {
+        println!("warning: CPUID gives no SMT width: partitions may share physical cores (core ownership unverified)");
+    }
+    assign_cpus(&conf, &cpus, bsp_index, smt.unwrap_or(0), &mut plans);
     // The requester IDs AMD-Vi takes functions' DMA as (IVRS aliases):
     // root's domains follow them (amdvi.rs).
     let aliases = acpi.find(b"IVRS").map(|t| acs::IvrsAliases::parse(acpi::table(t))
@@ -218,9 +236,14 @@ extern "C" fn shim_main(magic: u32, info: u64) -> ! {
     // Modules for each partition: their sizes size the low chunks, and
     // place_memory may move a module out of a kernel slot, so the bytes
     // are taken again after it.
+    // What seL4 moves root's image into (elf::root_size), in the low
+    // chunk and then after the kernel in its slot.
     let root_memsz = {
         let root = bi.module("l4h-root").unwrap_or_else(|| fail(format_args!("no l4h-root module")));
-        elf_span(root.bytes()).1
+        if !elf::valid(root.bytes()) {
+            fail(format_args!("l4h-root is not an ELF file"));
+        }
+        elf::root_size(root.bytes()).unwrap_or_else(|| fail(format_args!("l4h-root has no image seL4 loads")))
     };
     collect_modules(&bi, &mut plans);
     let out = place_memory(&mut bi, &conf, &acpi, &mut plans, root_memsz);
@@ -309,7 +332,10 @@ extern "C" fn shim_main(magic: u32, info: u64) -> ! {
         d.size = core::mem::size_of::<Descriptor>() as u32;
         d.index = k as u32;
         d.count = n as u32;
-        d.flags = if k == 0 { part::FLAG_PRIMARY } else { 0 };
+        d.flags = if k == 0 { part::FLAG_PRIMARY } else { 0 }
+            // One partition has every CPU: its root's own CPUID topology
+            // is the whole machine's.
+            | if smt.is_some() || n == 1 { part::FLAG_WHOLE_CORES } else { 0 };
         d.boot_apic = parts_info[k].boot_apic;
         d.tsc_khz = tsc_khz;
         d.apic_khz = apic_khz;
@@ -364,7 +390,7 @@ extern "C" fn shim_main(magic: u32, info: u64) -> ! {
         let mut name: Str<16> = Str::new();
         let _ = write!(name, "kernel-s{}", k);
         let kernel_mod = bi.module(name.as_str()).unwrap_or_else(|| fail(format_args!("no {} module", name.as_str())));
-        entries[k] = load_kernel(kernel_mod, plans[k].slot);
+        entries[k] = load_kernel(kernel_mod, plans[k].slot, root_memsz);
         let desc_bytes = unsafe {
             core::slice::from_raw_parts((&raw const DESCS[k]) as *const u8, core::mem::size_of::<Descriptor>())
         };
@@ -433,83 +459,28 @@ fn num(s: &str) -> Option<u64> {
     }
 }
 
-/// Split the CPUs: as configured, partition 0 always with the boot CPU,
-/// the rest evenly in APIC ID order (which keeps SMT siblings together).
-fn assign_cpus(conf: &Conf, cpus: &[acpi::Cpu], bsp: usize, plans: &mut [Plan]) {
-    let n = plans.len();
-    let mut owner = [u8::MAX; 1024];
+/// Split the CPUs as split::split does (mk-check makes the same split
+/// from Linux), with the CPU this runs on as the boot CPU.  The shim is
+/// built with its slot kernels (tools/build-mkshim.sh), and knows from
+/// their L4H_LAPIC_MODE whether they run their local APICs in xAPIC mode:
+/// then it refuses a CPU they cannot start, as `mk-check --xapic` does.
+fn assign_cpus(conf: &Conf, cpus: &[acpi::Cpu], bsp: usize, smt: u32, plans: &mut [Plan]) {
+    let mut table: Vec<split::Cpu, { split::MAX_MADT }> = Vec::new();
+    for c in cpus {
+        table.must_push(split::Cpu { apic: c.apic_id, node: c.node });
+    }
+    let parts: [split::Cpus; MAX_PARTITIONS] = core::array::from_fn(|k| conf.parts[k].cpus);
+    let xapic = split::xapic_mode(option_env!("L4H_MKSHIM_LAPIC_MODE"));
+    let s = split::split(&parts[..plans.len()], &table, smt, split::Boot::Known(bsp), xapic)
+        .unwrap_or_else(|r| fail(format_args!("{}", r)));
     for (k, p) in plans.iter_mut().enumerate() {
-        let want = |i: usize| -> bool {
-            match conf.parts[k].cpus {
-                Cpus::Default | Cpus::Count(_) => false,
-                Cpus::Range(a, b) => (a as usize..=b as usize).contains(&i),
-                Cpus::Node(node) => cpus[i].node == node,
-                Cpus::Apic(ref l) => l.contains(&cpus[i].apic_id),
-            }
-        };
-        for i in 0..cpus.len() {
-            if want(i) {
-                if owner[i] != u8::MAX {
-                    fail(format_args!("CPU {} (APIC ID {}) is in p{} and p{}", i, cpus[i].apic_id, owner[i], k));
-                }
-                owner[i] = k as u8;
-                p.cpus.must_push(i);
+        for c in s.cpus(k) {
+            p.cpus.must_push(c);
+            if !p.nodes.contains(&cpus[c].node) {
+                // Past MAX_NODES nodes, the rest is taken from any node.
+                let _ = p.nodes.push(cpus[c].node);
             }
         }
-    }
-    // Counts and defaults from what is left, in APIC ID order.
-    let mut order: Vec<usize, 1024> = Vec::new();
-    for i in 0..cpus.len() {
-        if owner[i] == u8::MAX {
-            order.must_push(i);
-        }
-    }
-    order.sort_unstable_by_key(|&i| (i != bsp, cpus[i].apic_id));
-    let defaults = (0..n).filter(|&k| matches!(conf.parts[k].cpus, Cpus::Default)).count();
-    let counted: usize = (0..n).map(|k| match conf.parts[k].cpus { Cpus::Count(c) => c as usize, _ => 0 }).sum();
-    if counted > order.len() {
-        fail(format_args!("{} CPUs asked for, {} left", counted, order.len()));
-    }
-    let share = if defaults > 0 { (order.len() - counted) / defaults } else { 0 };
-    let mut next = 0;
-    // Partition 0 first, so that it gets the boot CPU if it is left.
-    for k in 0..n {
-        let count = match conf.parts[k].cpus {
-            Cpus::Count(c) => c as usize,
-            Cpus::Default => if k == 0 { share + (order.len() - counted) % defaults.max(1) } else { share },
-            _ => 0,
-        };
-        for _ in 0..count {
-            plans[k].cpus.must_push(order[next]);
-            next += 1;
-        }
-    }
-    for (k, p) in plans.iter_mut().enumerate() {
-        if p.cpus.is_empty() {
-            fail(format_args!("partition {} has no CPU", k));
-        }
-        // The boot CPU leads partition 0; any CPU leads the others.
-        if let Some(i) = p.cpus.iter().position(|&c| c == bsp) {
-            if k != 0 {
-                fail(format_args!("the boot CPU is in partition {}, not 0", k));
-            }
-            let c = p.cpus.remove(i);
-            p.cpus.insert(0, c);
-        } else if k == 0 {
-            fail(format_args!("partition 0 does not have the boot CPU (APIC ID {})", cpus[bsp].apic_id));
-        } else {
-            let i = (0..p.cpus.len()).min_by_key(|&i| cpus[p.cpus[i]].apic_id).unwrap();
-            let c = p.cpus.remove(i);
-            p.cpus.insert(0, c);
-        }
-        // The first CPU takes the partition's device interrupts, whose
-        // destination (an MSI's address, a VT-d or AMD-Vi remapping
-        // entry as root writes them) has 8 bits.
-        let first = cpus[p.cpus[0]].apic_id;
-        if first > 0xff {
-            fail(format_args!("partition {}: its first CPU has APIC ID {}, but device interrupts reach APIC IDs up to 255 only", k, first));
-        }
-        p.node = cpus[p.cpus[0]].node;
     }
 }
 
@@ -618,54 +589,25 @@ fn assign_funcs(conf: &Conf, pci: &pci::Pci, funcs: &[pci::Func], aliases: Optio
     }
 }
 
-/// The physical span of an ELF's loadable segments: (lowest address,
-/// size in memory).
-fn elf_span(elf: &[u8]) -> (u64, u64) {
-    if elf.len() < 64 || &elf[..4] != b"\x7fELF" {
-        fail(format_args!("not an ELF file"));
-    }
-    let (lo, hi) = segments(elf).fold((u64::MAX, 0), |(lo, hi), s| (lo.min(s.paddr), hi.max(s.paddr + s.memsz)));
-    (lo, hi.saturating_sub(lo))
-}
-
-#[derive(Clone, Copy)]
-struct Segment {
-    paddr: u64,
-    offset: u64,
-    filesz: u64,
-    memsz: u64,
-}
-
-fn segments(elf: &[u8]) -> impl Iterator<Item = Segment> + '_ {
-    let is64 = elf[4] == 2;
-    let (phoff, phentsize, phnum) = if is64 {
-        (rd64(elf, 32), rd16(elf, 54) as u64, rd16(elf, 56) as u64)
-    } else {
-        (rd32(elf, 28) as u64, rd16(elf, 42) as u64, rd16(elf, 44) as u64)
-    };
-    (0..phnum).filter_map(move |i| {
-        let h = &elf[(phoff + i * phentsize) as usize..];
-        if rd32(h, 0) != 1 {
-            return None;
-        }
-        Some(if is64 {
-            Segment { offset: rd64(h, 8), paddr: rd64(h, 24), filesz: rd64(h, 32), memsz: rd64(h, 40) }
-        } else {
-            Segment { offset: rd32(h, 4) as u64, paddr: rd32(h, 12) as u64, filesz: rd32(h, 16) as u64, memsz: rd32(h, 20) as u64 }
-        })
-    })
-}
-
 /// Load a kernel's segments at their physical addresses, within its slot;
-/// returns its (physical) entry point.
-fn load_kernel(m: &Module, slot: Range) -> u64 {
+/// returns its (physical) entry point.  seL4 moves root's image (`root_memsz`
+/// bytes) to the page after the kernel, so both must fit the slot: past it
+/// is the next partition's kernel.
+fn load_kernel(m: &Module, slot: Range, root_memsz: u64) -> u64 {
     let elf = m.bytes();
-    let (lo, size) = elf_span(elf);
-    if lo < slot.start || lo + size > slot.end {
-        fail(format_args!("{} at {:#x}-{:#x} is not built for slot {:#x}-{:#x}",
-            m.name.as_str(), lo, lo + size, slot.start, slot.end));
+    if !elf::valid(elf) {
+        fail(format_args!("{} is not an ELF file", m.name.as_str()));
     }
-    for s in segments(elf) {
+    let (lo, size) = elf::phys_span(elf);
+    if lo < slot.start || lo > slot.end || size > slot.end - lo {
+        fail(format_args!("{} at {:#x} ({} KiB) is not built for slot {:#x}-{:#x}",
+            m.name.as_str(), lo, size >> 10, slot.start, slot.end));
+    }
+    if elf::root_end_in_slot(lo, size, root_memsz, slot.end).is_none() {
+        fail(format_args!("{} ({} KiB at {:#x}) and l4h-root ({} KiB) run past slot {:#x}-{:#x}",
+            m.name.as_str(), size >> 10, lo, root_memsz >> 10, slot.start, slot.end));
+    }
+    for s in elf::segments(elf) {
         let dst = unsafe { phys_mut(s.paddr, s.memsz as usize) };
         dst[..s.filesz as usize].copy_from_slice(&elf[s.offset as usize..(s.offset + s.filesz) as usize]);
         dst[s.filesz as usize..].fill(0);
@@ -688,6 +630,12 @@ fn place_memory(bi: &mut BootInfo, conf: &Conf, acpi: &acpi::Acpi, plans: &mut [
         println!("{} MiB of RAM above 512 GiB stays unused", above >> 20);
     }
     let shim = Range::new(unsafe { &raw const __shim_start } as u64, unsafe { &raw const __shim_end } as u64);
+    // link.ld puts the shim above every slot: a slot it overlapped would
+    // be overwritten by the kernel loaded there.
+    let slots_end = part::SLOT_BASE + MAX_PARTITIONS as u64 * part::SLOT_STRIDE;
+    if shim.start < slots_end {
+        fail(format_args!("the shim at {:#x} is below the kernel slots' end {:#x} (link.ld)", shim.start, slots_end));
+    }
     free.remove(shim);
     let mut slots = Ranges::new();
     for (k, p) in plans.iter_mut().enumerate() {
@@ -762,7 +710,7 @@ fn place_memory(bi: &mut BootInfo, conf: &Conf, acpi: &acpi::Acpi, plans: &mut [
     payload_ram.remove(Range::new(out, out + out_size));
     free = payload_ram;
     // The rest: secondaries first, each its configured size or an even
-    // share, preferring its CPUs' NUMA node; partition 0 the remainder.
+    // share, preferring its CPUs' NUMA nodes; partition 0 the remainder.
     let affinity = acpi.mem_affinity();
     let total = free.total() + plans.iter().map(|p| p.ram.total()).sum::<u64>();
     for k in (1..n).chain(core::iter::once(0)) {
@@ -777,11 +725,10 @@ fn place_memory(bi: &mut BootInfo, conf: &Conf, acpi: &acpi::Acpi, plans: &mut [
             fail(format_args!("p{}.mem: at least {} MiB", k, have >> 20));
         }
         let want = target.saturating_sub(have);
-        // From each of the node's ranges in turn: free RAM is merged
+        // From each of the nodes' ranges in turn: free RAM is merged
         // across node boundaries, so a free range can span nodes.
-        let node = p.node;
         let mut got = 0;
-        for a in affinity.iter().filter(|a| a.node == node) {
+        for a in p.nodes.iter().flat_map(|&node| affinity.iter().filter(move |a| a.node == node)) {
             let (lo, hi) = (a.base.max(MIB), (a.base + a.len).min(PADDR_TOP));
             if got < want && lo < hi {
                 got += free.take_pieces(want - got, 2 * MIB, lo, hi, &mut p.ram, |_| true);
@@ -790,7 +737,7 @@ fn place_memory(bi: &mut BootInfo, conf: &Conf, acpi: &acpi::Acpi, plans: &mut [
         if got < want {
             let more = free.take_pieces(want - got, 2 * MIB, MIB, PADDR_TOP, &mut p.ram, |_| true);
             if more > 0 && !affinity.is_empty() {
-                println!("partition {}: {} MiB of RAM off its NUMA node", k, more >> 20);
+                println!("partition {}: {} MiB of RAM off its NUMA nodes", k, more >> 20);
             }
             got += more;
         }

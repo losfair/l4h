@@ -44,6 +44,11 @@ pub const BLOCK_SHIFT: usize = 21;
 pub const BLOCK_SIZE: usize = 1 << BLOCK_SHIFT;
 pub const RAM_L2_BITS: usize = 9;
 pub const SLOT_RAM_L1_BASE: usize = 576;
+/// vCPUs a PV guest has at most: its vCPU slots end where the RAM CNodes
+/// begin.  An HVM guest has no such slots; its limit is
+/// l4h_host::hvm::MAX_VCPUS (64 on x86_64, MAX_VCPUS on AArch64).
+pub const PV_MAX_VCPUS: usize = (SLOT_RAM_L1_BASE - SLOT_VCPU_BASE) / VCPU_STRIDE;
+const _: () = assert!(slot_vcpu(PV_MAX_VCPUS) <= SLOT_RAM_L1_BASE && PV_MAX_VCPUS == 64 && PV_MAX_VCPUS <= MAX_VCPUS);
 pub const MAX_RAM_L1: usize = 64;
 pub const MAX_BLOCKS: usize = MAX_RAM_L1 << RAM_L2_BITS;
 pub const SLOT_BLOCKS: usize = 642;
@@ -355,9 +360,11 @@ pub struct CtlSync {
 
 /// -> vals: cores, free bytes, total bytes, nr disks, nr vms, nr NICs;
 /// data[0..8]: physical cores (u64, little-endian; 0 on older hosts);
-/// data[8..16]: host capability flags (u64, little-endian, HOST_CAP_*; 0 on older hosts).
+/// data[8..16]: host capability flags (u64, little-endian, HOST_CAP_*; 0 on older hosts);
+/// data[16..24]: the node's SMT policy (SMT_*); data[24..32]: the most vNIC
+/// ports netd serves (0 on older hosts, which serve 48).
 pub const CTL_HOST_INFO: u32 = 1;
-/// args: ram, vcpus, vspaces (0 = default 64, else 64..=512; 0 for HVM), -, I/O pool,
+/// args: ram, vcpus, vspaces (0 = default 64, fewer while ASIDs are short; else 64..=512; 0 for HVM), -, I/O pool,
 /// flags (VM_CREATE_*) -> vals[0] = vm, vals[1] = lowest GPA for the initrd
 /// (0 for an HVM guest).
 pub const CTL_VM_CREATE: u32 = 2;
@@ -639,8 +646,30 @@ pub const VM_VSPACES_MAX: usize = 512;
 pub const VM_CREATE_HVM: u64 = 1 << 0;
 /// CTL_VM_START args[5] of an HVM guest: none are defined yet.
 pub const HVM_BOOT_FLAGS: u64 = 0;
+/// SMT policies (DESIGN.md §7.3): how vCPUs share physical cores with
+/// other VMs'.  The node's is l4h.conf's `smt_policy` (CTL_HOST_INFO
+/// data[16..24]); a VM may ask for its own at CTL_VM_CREATE.
+/// SMT_SHARED: every thread runs vCPUs, a VM's taking both siblings of a
+/// core together first.
+pub const SMT_SHARED: u64 = 0;
+/// Only each core's first thread runs vCPUs and VMMs (node only).
+pub const SMT_NO_SHARING: u64 = 1;
+/// Whole cores leased to the VM, one vCPU each (latency).
+pub const SMT_EXCLUSIVE: u64 = 2;
+/// Whole cores leased to the VM, two vCPUs each on the siblings (density).
+pub const SMT_EXCLUSIVE_PAIRED: u64 = 3;
+/// CTL_VM_CREATE args[5]: the VM's own SMT policy, SMT_* + 1 at this
+/// shift (0: the node's); SMT_NO_SHARING is refused (EINVAL); on a host
+/// whose CPU topology is unverified any VM whose policy, its own or the
+/// node's, is not SMT_SHARED fails with ENODEV; and a lease that finds too
+/// few free whole cores fails with ENOSPC.
+pub const VM_CREATE_SMT_SHIFT: u32 = 1;
+pub const VM_CREATE_SMT: u64 = 7 << VM_CREATE_SMT_SHIFT;
 /// CtlVm::flags.
 pub const VM_FLAG_HVM: u32 = 1 << 0;
+/// CtlVm::flags: the VM's effective SMT policy (SMT_*) at this shift.
+pub const VM_FLAG_SMT_SHIFT: u32 = 1;
+pub const VM_FLAG_SMT: u32 = 3 << VM_FLAG_SMT_SHIFT;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]

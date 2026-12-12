@@ -153,15 +153,16 @@ impl TrustdConfig {
 }
 
 pub const TPM_VA: usize = crate::MMIO_VA;
-/// The registry page, read-only in trustd.
+/// The registry, REGISTRY_PAGES pages, read-only in trustd.
 pub const REGISTRY_VA: usize = crate::SHARED_VA;
+pub const REGISTRY_PAGES: usize = (MAX_RECORDS * core::mem::size_of::<GuestRecord>()).div_ceil(4096);
 pub const AML_VA: usize = crate::SHARED_VA + 0x100_0000;
 /// The request pages, two per guest id: trustd owns them, so that they
 /// stay mapped while it answers a guest that is being destroyed, and a
 /// new guest with the id gets the other one while trustd may still be
 /// writing an answer for the old one (Status).  The registry says which
 /// a running guest has (RECORD_PAGE_B).
-pub const PAGES_VA: usize = crate::SHARED_VA + 0x1000;
+pub const PAGES_VA: usize = REGISTRY_VA + REGISTRY_PAGES * 4096;
 pub const PAGES: usize = 2 * MAX_RECORDS;
 pub const fn page_va(page: usize) -> usize {
     PAGES_VA + page * 4096
@@ -170,16 +171,19 @@ pub const fn page_va(page: usize) -> usize {
 pub const fn page_of(guest: usize, b: bool) -> usize {
     guest + if b { MAX_RECORDS } else { 0 }
 }
-/// The kick notification: guest g signals it with badges::trustd_kick::GUEST bit g.  The
-/// bound notification (SLOT_NTFN) is trustd's timer.
+/// The kick notification: guest g signals it with badges::trustd_kick::GUEST
+/// bit kick_bit(g), which guests g and g + KICK_BITS share: kicks are only
+/// hints (trustd answers a guest whose page has a new seq), so trustd looks
+/// at every guest of a bit.  The bound notification (SLOT_NTFN) is
+/// trustd's timer.
 pub const SLOT_KICK: u64 = crate::SLOT_FIRST_FREE;
 /// The main thread's capability to the flags server (wiring::TRUSTD_FLAGS).
 pub const SLOT_FLAGS_CALL: u64 = SLOT_KICK + 1;
 /// The flags: read-only in trustd, root and vmmgr; the flags server's
 /// mapping, at the same address in its own space, is the only writable
 /// one.  The flags server also maps the registry, read-only.
-pub const FLAGS_VA: usize = crate::SHARED_VA + 0x9_0000;
-pub const FLAGS_SIZE: usize = 8192;
+pub const FLAGS_VA: usize = crate::SHARED_VA + 0x11_0000;
+pub const FLAGS_SIZE: usize = MAX_RECORDS * core::mem::size_of::<FlagsEntry>();
 /// trustd's status page (Status): it writes it, root reads it.
 pub const STATUS_VA: usize = FLAGS_VA + FLAGS_SIZE;
 
@@ -213,7 +217,7 @@ pub struct Status {
 /// While a secondary waits for an answer, it sets the outbox's `wake`, and
 /// root signals the kick on its timer too, so that trustd can send the
 /// request again or give up.
-pub const RELAY_VA: usize = crate::SHARED_VA + 0xa_0000;
+pub const RELAY_VA: usize = crate::SHARED_VA + 0x12_0000;
 pub const RELAY_SLOT_SIZE: usize = 12 * 1024;
 pub const RELAY_PAGES: usize = (1 + MAX_PARTITIONS) * RELAY_SLOT_SIZE / 4096;
 /// Partition k's inbox slot (the outbox is at RELAY_VA).
@@ -225,9 +229,9 @@ pub const MAX_PARTITIONS: usize = 8;
 /// The largest message: a reply with the evidence (EVIDENCE_MAX in
 /// trustd) and its header; it fits a channel message.
 pub const RELAY_MSG_MAX: usize = 9216;
-/// Also guest 63's kick bit: kicks are only hints (trustd answers a guest
-/// whose page has a new seq), so trustd looks at both.
-pub const RELAY_BADGE: u64 = crate::badges::trustd_kick::GUEST.nth(MAX_RECORDS - 1);
+/// Also the kick bit of guests 63 and 127: kicks are only hints (trustd
+/// answers a guest whose page has a new seq), so trustd looks at all three.
+pub const RELAY_BADGE: u64 = crate::badges::trustd_kick::GUEST.nth(KICK_BITS - 1);
 const _: () = assert!(page_va(PAGES) <= FLAGS_VA && STATUS_VA + 4096 <= RELAY_VA && RELAY_VA + RELAY_PAGES * 4096 <= AML_VA);
 const _: () = assert!(RELAY_MSG_MAX + core::mem::size_of::<RelaySlot>() <= RELAY_SLOT_SIZE);
 
@@ -378,10 +382,45 @@ pub const RECORD_DOM0: u32 = 1;
 /// The guest's request page is its second (page_of(id, true)); root sets
 /// it.
 pub const RECORD_PAGE_B: u32 = 2;
-pub const MAX_RECORDS: usize = 64;
+/// A record (and request pages, and flags) per guest id.
+pub const MAX_RECORDS: usize = crate::memd::MAX_GUESTS;
 const _: () = assert!(core::mem::size_of::<GuestRecord>() == 64);
-const _: () = assert!(MAX_RECORDS * core::mem::size_of::<GuestRecord>() <= 4096);
-const _: () = assert!(MAX_RECORDS <= 64 && page_va(PAGES) <= AML_VA);
+const _: () = assert!(PAGES_VA >= REGISTRY_VA + MAX_RECORDS * core::mem::size_of::<GuestRecord>());
+const _: () = assert!(MAX_RECORDS <= u8::MAX as usize && page_va(PAGES) <= AML_VA);
+/// Kick bits: a notification badge's 64.
+pub const KICK_BITS: usize = 64;
+/// Guest g's kick bit (badges::trustd_kick::GUEST), shared with every other
+/// guest whose id is g modulo KICK_BITS.
+pub const fn kick_bit(guest: usize) -> usize {
+    guest % KICK_BITS
+}
+/// The guests that signal kick bit `bit`: `bit`, `bit` + KICK_BITS, ...
+pub fn kicked_by(bit: usize) -> impl Iterator<Item = usize> {
+    (bit..MAX_RECORDS).step_by(KICK_BITS)
+}
+/// Of `candidates` (bit g: guest g, as trustd collects them from kick
+/// bits), the guests that contend for trustd: those `waiting` says exist and
+/// have a request not yet answered.  A kick bit stands for every guest that
+/// shares it, so a candidate may be a guest that does not exist or did not
+/// ask: counted, it would make a TDX quote's holder give up the slot for
+/// nobody (trustd's others_waiting).
+pub fn contenders(candidates: u128, mut waiting: impl FnMut(usize) -> bool) -> u128 {
+    let mut c = 0;
+    for g in (0..MAX_RECORDS).filter(|&g| candidates & 1 << g != 0) {
+        if waiting(g) {
+            c |= 1 << g;
+        }
+    }
+    c
+}
+
+/// Whether guest `id`'s request `seq`, read from its page, is new: not the
+/// `answered` one (0, no request, for an `instance` other than the
+/// `answered_instance`: a new guest starts again from seq 1).
+pub const fn new_request(seq: u32, instance: u64, answered_instance: u64, answered: u32) -> bool {
+    seq != if instance == answered_instance { answered } else { 0 }
+}
+const _: () = assert!(MAX_RECORDS <= u128::BITS as usize);
 
 /// The instance guest `id` runs as, from the registry: 0 if none.
 ///
@@ -651,7 +690,7 @@ impl FlagsEntry {
     }
 }
 const _: () = assert!(core::mem::size_of::<FlagsEntry>() == 128);
-const _: () = assert!(MAX_RECORDS * core::mem::size_of::<FlagsEntry>() == FLAGS_SIZE);
+const _: () = assert!(FLAGS_SIZE.is_multiple_of(4096));
 
 /// The `op` of trustd's root::call::hw: an access the firmware's AML
 /// makes outside trustd's own ranges.
@@ -1057,15 +1096,17 @@ pub const ATTEST_NOTICES_PER_TICK: u8 = 32;
 /// tick's allowance, is signalled once the notice is taken, or at the tick.
 pub struct AttestNotices {
     /// Guests trustd answered whose notice is not posted yet.
-    waiting: u64,
+    waiting: u128,
     /// Guests with a notice in the mailbox that vmmgr has not taken.
-    posted: u64,
+    posted: u128,
     /// 1 + the guest whose notice request k of the mailbox is, at
     /// k % RING; 0 for another request.
     at: [u8; crate::mailbox::RING],
     /// Notices each guest may still get before the next tick.
     left: [u8; MAX_RECORDS],
 }
+
+const _: () = assert!(MAX_RECORDS <= u128::BITS as usize);
 
 impl AttestNotices {
     pub const fn new() -> Self {
@@ -1564,6 +1605,17 @@ mod tests {
         assert!(!ActivateLimit { tat: u64::MAX }.allow(0, u64::MAX));
     }
 
+    /// Every guest has a kick bit, and every guest of a bit is looked at.
+    #[test]
+    fn kick_bits_cover_every_guest() {
+        for g in 0..MAX_RECORDS {
+            assert!(kick_bit(g) < KICK_BITS);
+            assert!(kicked_by(kick_bit(g)).any(|h| h == g));
+            assert!(kicked_by(kick_bit(g)).all(|h| h < MAX_RECORDS && kick_bit(h) == kick_bit(g)));
+        }
+        assert_eq!(crate::badges::trustd_kick::GUEST.nth(kick_bit(MAX_RECORDS - 1)), RELAY_BADGE);
+    }
+
     #[test]
     fn one_notice_a_guest_until_taken_and_a_tick_bounds_them() {
         let mut n = AttestNotices::new();
@@ -1601,6 +1653,18 @@ mod tests {
         assert_eq!(n.next(), Some(6));
         n.tick();
         assert_eq!(n.next(), Some(5));
+        // Guests above 63 have notices of their own.
+        let mut n = AttestNotices::new();
+        n.answered(MAX_RECORDS - 1);
+        n.answered(MAX_RECORDS - 1 - KICK_BITS);
+        assert_eq!(n.next(), Some(MAX_RECORDS - 1 - KICK_BITS));
+        n.posted(MAX_RECORDS - 1 - KICK_BITS, 1);
+        assert_eq!(n.next(), Some(MAX_RECORDS - 1));
+        n.posted(MAX_RECORDS - 1, 2);
+        assert_eq!(n.next(), None);
+        n.taken(2);
+        n.answered(MAX_RECORDS - 1);
+        assert_eq!(n.next(), Some(MAX_RECORDS - 1));
         // No guest: nothing to post.
         let mut n = AttestNotices::new();
         n.answered(MAX_RECORDS);

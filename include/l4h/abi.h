@@ -559,10 +559,13 @@ enum l4h_ctl_op {
 	/* -> vals: cores, free bytes, total bytes, nr disks, nr vms, nr NICs;
 	 * data[0..8]: physical cores (u64, little-endian; 0 on older hosts);
 	 * data[8..16]: host capability flags (u64, little-endian, L4H_HOST_CAP_*;
-	 * 0 on older hosts). */
+	 * 0 on older hosts); data[16..24]: the node's L4H_SMT_* policy;
+	 * data[24..32]: the most vNIC ports netd serves (0 on older hosts,
+	 * which serve 48). */
 	L4H_CTL_HOST_INFO = 1,
 	/* args: ram bytes (rounded up to 2 MiB), vcpus, vspaces (0 = default
-	 * L4H_VM_VSPACES_DEFAULT, else L4H_VM_VSPACES_DEFAULT..=L4H_VM_VSPACES_MAX;
+	 * L4H_VM_VSPACES_DEFAULT, or fewer, down to 8, while ASIDs are short; else
+	 * L4H_VM_VSPACES_DEFAULT..=L4H_VM_VSPACES_MAX; never below vcpus;
 	 * must be 0 for HVM), -, I/O pool bytes (0 = default, else a power of two
 	 * from 1 MiB to 256 MiB), flags (L4H_VM_CREATE_*); data: name -> vals[0] = vm,
 	 * vals[1] = lowest GPA for the initrd (the kernel lies below it; 0 for an HVM
@@ -916,8 +919,25 @@ enum l4h_vm_state {
 #define L4H_VM_CREATE_HVM	(1u << 0)
 /* L4H_CTL_VM_START args[5] of an HVM guest: none are defined yet. */
 #define L4H_HVM_BOOT_FLAGS	0u
+/* SMT policies (DESIGN.md §7.3): how vCPUs share physical cores with
+ * other VMs'.  The node's is l4h.conf's smt_policy (L4H_CTL_HOST_INFO
+ * data[16..24]); a VM may ask for its own at L4H_CTL_VM_CREATE. */
+#define L4H_SMT_SHARED			0u	/* both siblings, a VM's pairs first */
+#define L4H_SMT_NO_SHARING		1u	/* first threads only (node only) */
+#define L4H_SMT_EXCLUSIVE		2u	/* leased whole cores, one vCPU each */
+#define L4H_SMT_EXCLUSIVE_PAIRED	3u	/* leased whole cores, two vCPUs each */
+/* L4H_CTL_VM_CREATE args[5]: the VM's own SMT policy, L4H_SMT_* + 1 at
+ * this shift (0: the node's); L4H_SMT_NO_SHARING is refused (-EINVAL); on
+ * a host whose CPU topology is unverified any VM whose policy, its own or
+ * the node's, is not L4H_SMT_SHARED fails with -ENODEV; and a lease that
+ * finds too few free whole cores fails with -ENOSPC. */
+#define L4H_VM_CREATE_SMT_SHIFT	1
+#define L4H_VM_CREATE_SMT	(7u << L4H_VM_CREATE_SMT_SHIFT)
 /* struct l4h_ctl_vm flags. */
 #define L4H_VM_FLAG_HVM		(1u << 0)
+/* struct l4h_ctl_vm flags: the VM's effective L4H_SMT_* at this shift. */
+#define L4H_VM_FLAG_SMT_SHIFT	1
+#define L4H_VM_FLAG_SMT		(3u << L4H_VM_FLAG_SMT_SHIFT)
 
 struct l4h_ctl_vm {
 	l4h_u32 id;

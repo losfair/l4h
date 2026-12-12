@@ -43,7 +43,7 @@ pub const IO_POOL_DEFAULT: usize = 4 << 20;
 
 /// Where root maps the pages it shares with vmmgr.
 const STATUS_VA: usize = crate::layout::VMMGR_PAGES.base;
-const RESULT_VA: usize = STATUS_VA + PAGE;
+const RESULT_VA: usize = STATUS_VA + proto::STATUS_PAGES * PAGE;
 /// dom0's control data area (the source of CTL_BLK_WRITE).
 pub const CTL_DATA_VA: usize = crate::layout::CTL_DATA.base;
 
@@ -232,6 +232,10 @@ pub fn spawn(h: &mut Host, modules: &Modules, plan: &Dom0Plan) -> Vmmgr {
         cfg.cpu_id = h.info.cpu_id;
         let (cpus, physical, order) = h.info.topology.raw();
         (cfg.topo_cpus, cfg.topo_physical, cfg.topo_order) = (cpus as u64, physical, order);
+        cfg.topo_verified = (h.info.topology.verified() && !crate::partition::cores_unverified()) as u64;
+        cfg.service_cpus = h.info.service.mask();
+        cfg.host_cpus = crate::nicd::host_cpus(h)
+            | if h.trustd.is_some() { 1u128 << (h.info.cores - 1) } else { 0 };
         cfg.watchdog_secs = h.cfg.watchdog_secs as u64;
         cfg.trust = h.trustd.is_some() as u64;
         cfg.vtx = h.info.vtx as u64;
@@ -252,6 +256,7 @@ pub fn spawn(h: &mut Host, modules: &Modules, plan: &Dom0Plan) -> Vmmgr {
         cfg.dom0_vcpus = h.cfg.dom0_vcpus.min(h.info.cores).max(1) as u64;
         cfg.dom0_io_pool = plan.io_pool as u64;
         cfg.dom0_vspaces = h.cfg.dom0_vspaces as u64;
+        cfg.smt_policy = h.cfg.smt_policy;
         cfg.dom0_disks = plan.disks.len() as u64;
         cfg.dom0_disk[..plan.disks.len()].copy_from_slice(&plan.disks);
         cfg.dom0_nics = plan.nics.len() as u64;
@@ -335,14 +340,16 @@ pub fn spawn(h: &mut Host, modules: &Modules, plan: &Dom0Plan) -> Vmmgr {
         t.give_vmmgr(&comp, &mut h.alloc, &mut arena, &mut keep_slot);
     }
     h.memd.map_status(&comp, &mut h.alloc, &mut arena, keep_slot());
-    // The status page (vmmgr writes), the result page (root writes), both
+    // The status pages (vmmgr writes), the result page (root writes), all
     // host memory of root's.
-    for (root_va, va, rights) in [
-        (STATUS_VA, proto::STATUS_VA, CapRights::read_write()),
-        (RESULT_VA, proto::RESULT_VA, CapRights::read_only()),
-    ] {
+    let status = (0..proto::STATUS_PAGES).map(|p| (STATUS_VA + p * PAGE, proto::STATUS_VA + p * PAGE, true));
+    for (root_va, va, status) in status.chain([(RESULT_VA, proto::RESULT_VA, false)]) {
         let f = h.alloc.object_cap::<cap_type::Granule>(FRAME_BP);
-        let root_rights = if va == proto::STATUS_VA { CapRights::read_only() } else { CapRights::read_write() };
+        let (root_rights, rights) = if status {
+            (CapRights::read_only(), CapRights::read_write())
+        } else {
+            (CapRights::read_write(), CapRights::read_only())
+        };
         map_in_root(h, f, root_va, root_rights);
         comp.map_copy(&mut h.alloc, &mut arena, &abs_of(f), va, rights, VmAttributes::DEFAULT, keep_slot());
     }

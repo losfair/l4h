@@ -83,7 +83,8 @@ mod slot {
     pub const TCB: Slot = Slot;
     impl Slot { pub fn cap(&self) -> crate::cap::Tcb { crate::cap::Tcb(0) } }
 }
-struct HostInfo { timeslice_us: u64, tsc_hz: u64, cores: usize, topology: topology::Topology }
+struct HostInfo { timeslice_us: u64, tsc_hz: u64, cores: usize, topology: topology::Topology, smt: sched::Smt, usable: u128,
+    reserved: u128, service_cpus: u128 }
 impl HostInfo { fn sched_control(&self, core: usize) -> sel4::cap::SchedControl { sel4::cap::SchedControl(core) } }
 mod guest {
     use super::*;
@@ -99,7 +100,7 @@ mod guest {
     pub struct Guest {
         pub id: usize, pub vmm: Option<Component>, pub state: State, pub cpu_cap_pct: u32,
         pub vcpus: Vec<Vcpu>, pub vmm_limits: Option<(usize, sched::budget::Plan)>,
-        pub vmm_share: u32, pub vmm_usage: u32, pub vmm_boosted: bool,
+        pub vmm_share: u32, pub vmm_usage: u32, pub smt: sched::Smt, pub vmm_boosted: bool,
         pub vmm_guard: sched::budget::BoostGuard, pub vmm_limited: bool, pub events: Vec<Box<Event>>,
         /// An HVM guest (its monitor's MCP is l4h_host::hvm::MCP).
         pub hvm: Option<()>,
@@ -124,7 +125,8 @@ impl Vmmgr { fn guest(&self, id: usize) -> Option<&Guest> { self.guests.get(id)?
 fn manager() -> Vmmgr {
     MODEL.with_borrow_mut(|m| { m.limits.clear(); m.used.clear(); m.calls.clear(); m.priorities.clear();
         m.priority_calls.clear(); m.fail_priority = None; m.fail_config = None; m.suspended.clear(); m.operations.clear(); });
-    Vmmgr { info: HostInfo { timeslice_us: 5000, tsc_hz: 1_000_000, cores: 1, topology: topology::Topology::flat(1) },
+    Vmmgr { info: HostInfo { timeslice_us: 5000, tsc_hz: 1_000_000, cores: 1, topology: topology::Topology::flat(1),
+        smt: sched::Smt::Shared, usable: u128::MAX, reserved: 1, service_cpus: 0 },
         guests: (0..MAX_GUESTS).map(|_| None).collect() }
 }
 fn create(id: usize, core: usize, cap: u32, vcpus: usize) -> Guest {
@@ -132,7 +134,8 @@ fn create(id: usize, core: usize, cap: u32, vcpus: usize) -> Guest {
         vcpus: (0..vcpus).map(|v| Vcpu { sc_k: sel4::cap::SchedContext((id * 10 + v * 2 + 1) as u64),
             sc_u: Some(sel4::cap::SchedContext((id * 10 + v * 2 + 2) as u64)), core, vcore: v, host_cap: 1024, cooldown: 0,
             usage: 0, k_share: 500, kernel_divisor: 0, wall_ticks: 0, run_ticks: 0, steal_ns: 0 }).collect(),
-        vmm_limits: None, vmm_share: sched::budget::VMM_SHARE_INIT, vmm_usage: 0, vmm_boosted: true,
+        vmm_limits: None, vmm_share: sched::budget::VMM_SHARE_INIT, vmm_usage: 0, smt: sched::Smt::Shared,
+        vmm_boosted: true,
         vmm_guard: Default::default(), vmm_limited: false,
         events: (0..vcpus).map(|_| Box::new(Event { idle_ticks: 0, steal_ns: 0, host_cap: 1024, idle_since: 0, io_flags: 0, idle_seq: 0 })).collect(), hvm: None }
 }
@@ -837,10 +840,15 @@ fn smt_manager() -> Vmmgr {
 fn placement_weighs_guests_and_vmms_and_numbers_vcores() {
     let mut h = smt_manager();
     spawn(&mut h, 0, 0, 0, 1);
-    let cores = sched::place(&h, 4, 0);
+    let cores = sched::place(&h, 4, 0, sched::Smt::Shared).unwrap();
     assert_eq!(cores.as_slice(), [(2, 0), (1, 1), (3, 0), (0, 1)]);
     h.guests[0].as_mut().unwrap().stop();
-    assert_eq!(sched::place(&h, 2, 1).as_slice(), [(2, 0), (0, 1)]);
+    // Two vCPUs on an idle host: the siblings of one core, one vCore.
+    assert_eq!(sched::place(&h, 2, 1, sched::Smt::Shared).unwrap().as_slice(), [(2, 0), (3, 0)]);
+    // A lease takes whole cores but CPU 0's, and refuses what does not fit.
+    assert_eq!(sched::place(&h, 2, 0, sched::Smt::Exclusive { paired: true }).unwrap().as_slice(), [(2, 0), (3, 0)]);
+    assert_eq!(sched::place(&h, 1, 0, sched::Smt::Exclusive { paired: false }).unwrap().as_slice(), [(2, 0)]);
+    assert!(sched::place(&h, 2, 0, sched::Smt::Exclusive { paired: false }).is_none());
 }
 
 /// Guest 0: vCPUs 0 and 1 (one vCore) busy on CPUs 0 and 1, beside guest
@@ -1262,4 +1270,79 @@ fn a_vmm_arriving_beside_an_hvm_vcpu_tightens_its_pv_neighbours_first() {
             assert_eq!(h.guest(2).unwrap().vcpus[0].kernel_divisor, 0, "not starting yet");
         }
     }
+}
+
+#[test]
+fn whole_core_policies_need_a_verified_topology() {
+    let info = |topology: topology::Topology| HostInfo { timeslice_us: 5000, tsc_hz: 1_000_000, cores: 4, topology,
+        smt: sched::Smt::Shared, usable: 0, reserved: 0, service_cpus: 0 };
+    let lease = Some(sched::Smt::Exclusive { paired: false });
+    // A flat topology (no CPUID topology, or a partition sharing cores):
+    // the node keeps its policy, and every guest under a whole-core one,
+    // its own or the node's, is refused (fail-closed); dom0 still comes
+    // up, sharing.
+    for raw in [l4h_abi::SMT_NO_SHARING, l4h_abi::SMT_EXCLUSIVE, l4h_abi::SMT_EXCLUSIVE_PAIRED] {
+        let h = sched::host_policy(info(topology::Topology::flat(4)), raw, 0);
+        assert_eq!(Some(h.smt), sched::smt_of(raw), "policy {raw}");
+        assert_eq!(sched::smt_for(&h, lease, false), Err(l4h_host::errno::ENODEV));
+        assert_eq!(sched::smt_for(&h, None, false), Err(l4h_host::errno::ENODEV), "inherited {raw}");
+        assert_eq!(sched::smt_for(&h, Some(sched::Smt::Shared), true), Ok(sched::Smt::Shared), "dom0 under {raw}");
+    }
+    // Sharing needs no verified cores.
+    let h = sched::host_policy(info(topology::Topology::flat(4)), l4h_abi::SMT_SHARED, 0);
+    assert_eq!(sched::smt_for(&h, None, false), Ok(sched::Smt::Shared));
+    assert_eq!(sched::smt_for(&h, lease, false), Err(l4h_host::errno::ENODEV));
+    // Known cores: as asked.
+    let h = sched::host_policy(info(topology::Topology::from_ids(&[0, 0, 1, 1])), l4h_abi::SMT_NO_SHARING, 0);
+    assert_eq!((h.smt, h.usable), (sched::Smt::NoSharing, 0b0101));
+    assert_eq!(sched::smt_for(&h, lease, false), Ok(lease.unwrap()));
+    assert_eq!(sched::smt_for(&h, None, false), Ok(sched::Smt::NoSharing));
+    assert_eq!(sched::smt_for(&h, Some(sched::Smt::Shared), true), Ok(sched::Smt::NoSharing));
+    // A verified topology passed through vmmgr's config keeps it.
+    let t = topology::Topology::from_ids(&[0, 0, 1, 1]);
+    let (cpus, physical, order) = t.raw();
+    let passed = topology::Topology::from_raw(cpus, physical, order);
+    assert!(!passed.verified() && passed.with_verified(true).verified());
+}
+
+#[path = "../host/l4h-root/src/service.rs"]
+mod service;
+
+#[test]
+fn service_cpus_take_their_whole_core_from_guests() {
+    // 32 cores of 2 threads, CPU c and c + 32 siblings: root's automatic
+    // choice (service.rs) is 4 service CPUs, which vmmgr gets as
+    // VmmgrConfig::service_cpus.
+    let ids: Vec<u32> = (0..64).map(|c| c % 32).collect();
+    let t = topology::Topology::from_ids(&ids).with_verified(true);
+    let mask = service::select(t.physical(), service::auto_count(64), |_| true);
+    assert_eq!(mask, 0b1111 << 28);
+    let siblings = mask | mask << 32;
+    let mut h = manager();
+    h.info.cores = 64;
+    h.info.topology = t;
+    h.info.service_cpus = mask;
+    h.info = sched::host_policy(h.info, l4h_abi::SMT_SHARED, 0);
+    // The 4 service CPUs take 8 logical CPUs from guests: their siblings
+    // run no guest either, and no lease takes their cores.
+    assert_eq!(h.info.usable & siblings, 0);
+    assert_eq!(h.info.usable.count_ones(), 56);
+    assert_eq!(h.info.reserved & siblings, siblings);
+    // Every thread guests may use; a lease neither CPU 0's core: 27 cores.
+    for (smt, n) in [(sched::Smt::Shared, 56), (sched::Smt::Exclusive { paired: true }, 54),
+        (sched::Smt::Exclusive { paired: false }, 27)] {
+        assert!(sched::place(&h, n + 1, 0, smt).is_none() || smt == sched::Smt::Shared);
+        let cores = sched::place(&h, n, 0, smt);
+        let cores = cores.unwrap_or_else(|| panic!("{smt:?}: no placement"));
+        assert!(cores.iter().all(|&(cpu, _)| siblings & 1 << cpu == 0), "{smt:?}: {cores:?}");
+    }
+}
+
+#[test]
+fn every_smt_policy_round_trips_through_the_abi() {
+    for s in [sched::Smt::Shared, sched::Smt::NoSharing, sched::Smt::Exclusive { paired: false },
+        sched::Smt::Exclusive { paired: true }] {
+        assert_eq!(sched::smt_of(sched::smt_abi(s)), Some(s));
+    }
+    assert_eq!(sched::smt_of(4), None);
 }

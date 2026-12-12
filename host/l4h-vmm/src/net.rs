@@ -77,6 +77,14 @@ impl Net {
             rx_queue: rx_queue.min(QUEUE_SIZE), tx_blocked: false, more: 0, link }
     }
 
+    /// Tell netd the port has work: raise its kick word, and signal only
+    /// if netd has not been told since it last took it (net::kick_port).
+    fn notify(&self) {
+        if net::kick_port(unsafe { &(*self.chan).kick }) {
+            self.kick.signal();
+        }
+    }
+
     fn link_config(&self, config: &mut [u8]) {
         let status = if self.link.up() { VIRTIO_NET_S_LINK_UP } else { 0 };
         config[6..8].copy_from_slice(&status.to_le_bytes());
@@ -205,7 +213,7 @@ impl Net {
         if returned {
             fence(Ordering::SeqCst);
             if unsafe { addr_of!((*self.chan).rx_wanted).read_volatile() } != 0 {
-                self.kick.signal();
+                self.notify();
             }
         }
         returned
@@ -265,7 +273,7 @@ impl Backend for Net {
             TX => {
                 let (returned, queued) = self.transmit(mem, &mut queues[TX]);
                 if queued {
-                    self.kick.signal();
+                    self.notify();
                 }
                 returned
             }
@@ -283,7 +291,7 @@ impl Backend for Net {
             let (r, queued) = self.transmit(mem, &mut queues[TX]);
             returned |= r;
             if queued {
-                self.kick.signal();
+                self.notify();
             }
         }
         returned

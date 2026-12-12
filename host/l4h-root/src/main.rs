@@ -46,6 +46,7 @@ mod partition;
 mod pci;
 mod reset;
 mod rtc;
+mod service;
 mod trustd;
 mod usb;
 mod vmmgr;
@@ -84,7 +85,7 @@ static LOG: host::log::Ring = host::log::Ring::new();
 static SERIAL: host::serial::Ring = host::serial::Ring::new();
 /// Partition 0's other writers' serial lanes (unused in a secondary).
 static SERIAL_LANES: host::serial::Lanes = host::serial::Lanes::new();
-pub const MAX_GUESTS: usize = 64;
+pub use host::memd::MAX_GUESTS;
 /// What root made for vmmgr's guests, by id.
 static GUESTS: StaticCell<[Option<RootGuest>; MAX_GUESTS]> = StaticCell::new([const { None }; MAX_GUESTS]);
 static OPS: StaticCell<vmmgr::Ops> = StaticCell::new([const { None }; l4h_host::vmmgr::MAX_PENDING]);
@@ -132,6 +133,8 @@ pub struct HostInfo {
     /// GICv2's virtual CPU interface (GICV), two 4 KiB device frames,
     /// for the guests' L4H_SLOT_GICV: with `vtx` on a GICv2 host only.
     pub gicv_frames: Option<[cap::Granule; l4h_abi::GICV_PAGES]>,
+    /// CPUs for blkd, netd and the nicds, with their devices' MSIs (§7.8).
+    pub service: service::ServiceCpus,
 }
 
 impl HostInfo {
@@ -157,6 +160,20 @@ impl HostInfo {
     }
 }
 
+/// The service CPUs (§7.8) `service_cpus` asks for (None: auto): only
+/// on x86, and only CPUs whose APIC ID root read and an MSI can name.
+/// AArch64 keeps its drivers and their LPIs and SPIs on core 0.
+fn service_cpus(topology: &topology::Topology, want: Option<usize>) -> service::ServiceCpus {
+    let (cpus, physical, _) = topology.raw();
+    let want = want.unwrap_or(service::auto_count(cpus));
+    let eligible = |cpu| cfg!(target_arch = "x86_64") && topology.apic(cpu).is_some_and(|a| a <= service::MAX_MSI_APIC);
+    let s = service::ServiceCpus::new(service::select(&physical[..cpus], want, eligible), |cpu| topology.apic(cpu).unwrap_or(0));
+    if want > 0 {
+        info!("l4h-root: {} service CPU(s) of {} asked: {:#x}", s.count(), want, s.mask());
+    }
+    s
+}
+
 /// ASID pools; x86_64 seL4 has 8 pools of 512 ASIDs each in total.  Root
 /// assigns its components' ASIDs from its own (its boot pool, and more if
 /// it needs them), and makes vmmgr pools of its own (`hand_over`), which it
@@ -171,6 +188,12 @@ pub struct AsidPools {
 }
 
 const MAX_ASID_POOLS: usize = 1 << sel4::sys::seL4_NumASIDPoolsBits;
+// vmmgr can have every pool but root's boot pool, or enough for
+// MAX_GUESTS guests with the largest VSpace pools: l4h is never what
+// limits guests' ASIDs.
+const _: () = assert!(ASIDS_PER_POOL == l4h_host::vmmgr::ASIDS_PER_POOL);
+const _: () = assert!(MAX_ASID_POOLS - 1 <= l4h_host::vmmgr::MAX_ASID_POOLS
+    || l4h_host::vmmgr::MAX_ASID_POOLS * ASIDS_PER_POOL >= MAX_GUESTS * l4h_host::vmmgr::GUEST_MAX_ASIDS);
 
 const ASIDS_PER_POOL: usize = 1 << sel4::sys::seL4_ASIDPoolIndexBits;
 
@@ -594,6 +617,7 @@ fn main(bootinfo: &sel4::BootInfoPtr) -> sel4::Result<Never> {
         }
         (vtx, arm_virt, frames)
     };
+    let service = service_cpus(&topology, cfg.service_cpus);
     let info = HostInfo {
         cores,
         topology,
@@ -619,6 +643,7 @@ fn main(bootinfo: &sel4::BootInfoPtr) -> sel4::Result<Never> {
         vtx,
         arm_virt,
         gicv_frames,
+        service,
     };
     let mut asids = AsidPools::new(slot::ASID_POOL.cap(), 1);
     let dashboard = dashboard::Dashboard::new(bootinfo, &mut alloc, &mut devmem, cfg.fb_console);

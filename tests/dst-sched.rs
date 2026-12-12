@@ -20,7 +20,7 @@ mod budget;
 
 use topology::{MAX_CPUS, Topology};
 
-const MAX_GUESTS: usize = 64;
+const MAX_GUESTS: usize = 128;
 const MAX_VCPUS: usize = 64;
 const TIMESLICE_US: u64 = 5_000;
 const BALANCE_US: u64 = 100_000;
@@ -287,6 +287,7 @@ struct GuestState {
     cap_window_elapsed: u64,
     tlb_flushes: u64,
     next_guest_balance: u64,
+    smt: policy::Smt,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -324,6 +325,13 @@ struct Sim {
     // Per logical CPU scheduler state
     cpu_running: Vec<Option<(ThreadId, u64)>>,
     cpu_rr: Vec<[VecDeque<ThreadId>; 4]>,
+    /// The node's SMT policy (sched::host_policy), and the CPUs no lease
+    /// takes (CPU 0's core, the host's services').
+    node_smt: policy::Smt,
+    reserved: u128,
+    /// Time two guests ran on the siblings of one physical core at once,
+    /// summed over cores (post-warmup).
+    cross_tenant_us: u128,
 }
 
 impl Sim {
@@ -360,11 +368,59 @@ impl Sim {
             topo_drift_ticks: 0,
             cpu_running: vec![None; cpus],
             cpu_rr: (0..cpus).map(|_| Default::default()).collect(),
+            node_smt: policy::Smt::Shared,
+            reserved: 0,
+            cross_tenant_us: 0,
         }
     }
 
-    /// sched::place: vCPUs weigh one, VMMs two.
-    fn place(&mut self, nr_vcpus: usize) -> Vec<(usize, usize)> {
+    /// The CPUs of the leases (sched::leased), but `except`'s.
+    fn leased(&self, except: Option<usize>) -> u128 {
+        let mut cpus = 0u128;
+        for g in self.guests.iter().flatten().filter(|g| g.active && g.smt.exclusive() && Some(g.id) != except) {
+            for vc in &g.vcpus { cpus |= 1 << vc.core; }
+            if let Some((core, _)) = g.vmm_limits { cpus |= 1 << core; }
+        }
+        cpus
+    }
+
+    /// sched::allowed: where the balancer may move each guest's vCPUs.
+    fn allowed(&self) -> [u128; MAX_GUESTS] {
+        let usable = policy::usable(&self.topology, self.node_smt);
+        let fence = policy::whole_cores(&self.topology, self.leased(None));
+        let mut may = [0u128; MAX_GUESTS];
+        for g in self.guests.iter().flatten().filter(|g| g.active) {
+            may[g.id] = if g.smt.exclusive() { 0 } else { usable & !fence };
+        }
+        may
+    }
+
+    /// What the SMT policies promise, of every thread running now: a
+    /// leased core runs its guest's threads only, and on a strict node no
+    /// guest thread runs on a sibling.
+    fn assert_smt_invariant(&self) {
+        let fence = policy::whole_cores(&self.topology, self.leased(None));
+        for c in 0..self.cpus {
+            let Some((tid, _)) = self.cpu_running[c] else { continue };
+            let gid = thread_guest(tid);
+            let g = self.guests[gid].as_ref().unwrap();
+            if self.node_smt == policy::Smt::NoSharing {
+                assert_eq!(self.topology.core(c), c, "guest {gid} {tid:?} runs on sibling CPU {c}");
+            }
+            if fence & 1 << c != 0 && !g.smt.exclusive() {
+                let owner = self.guests.iter().flatten().find(|o| o.active && o.smt.exclusive()
+                    && o.vcpus.iter().any(|v| self.topology.same_core(v.core, c)));
+                panic!("guest {gid} {tid:?} runs on CPU {c}, a core leased to {:?}", owner.map(|o| o.id));
+            }
+            if fence & 1 << c != 0 && g.smt.exclusive() {
+                assert!(g.vcpus.iter().any(|v| self.topology.same_core(v.core, c)), "lease {gid} runs on another's core {c}");
+            }
+        }
+    }
+
+    /// sched::place: vCPUs weigh one, VMMs two; None if a lease finds too
+    /// few free cores.
+    fn place(&mut self, nr_vcpus: usize, smt: policy::Smt) -> Option<Vec<(usize, usize)>> {
         let mut load = [0usize; MAX_CPUS];
         for g in self.guests.iter().flatten().filter(|g| g.active) {
             for vc in &g.vcpus {
@@ -374,10 +430,12 @@ impl Sim {
                 load[core] += 2;
             }
         }
+        let usable = policy::usable(&self.topology, self.node_smt);
+        let allowed = policy::candidates(&self.topology, &load, usable, self.leased(None), self.reserved, smt);
         let mut out = vec![(0, 0); nr_vcpus];
-        policy::place(&self.topology, &load, self.guest_stagger_cursor, &mut out);
+        let ok = policy::place(&self.topology, &load, self.guest_stagger_cursor, allowed, smt, &mut out);
         self.guest_stagger_cursor += 1;
-        out
+        ok.then_some(out)
     }
 
     fn spawn_guest(
@@ -389,7 +447,24 @@ impl Sim {
         tasks: Vec<Task>,
         fairness_group: u8,
     ) {
-        let placements = self.place(nr_vcpus);
+        assert!(self.spawn_guest_smt(id, nr_vcpus, cpu_cap_pct, vmm_pattern, tasks, fairness_group, None));
+    }
+
+    /// spawn_guest with the guest's own SMT policy (None: the node's):
+    /// false if it leases cores and too few are free.
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_guest_smt(
+        &mut self,
+        id: usize,
+        nr_vcpus: usize,
+        cpu_cap_pct: u32,
+        vmm_pattern: VmmPattern,
+        tasks: Vec<Task>,
+        fairness_group: u8,
+        own: Option<policy::Smt>,
+    ) -> bool {
+        let smt = policy::Smt::effective(self.node_smt, own);
+        let Some(placements) = self.place(nr_vcpus, smt) else { return false };
 
         let has_vmm = !matches!(vmm_pattern, VmmPattern::None);
         let p0 = budget::plan(TIMESLICE_US, 0, cpu_cap_pct, 500, has_vmm.then_some(budget::VMM_SHARE_INIT), false);
@@ -454,9 +529,11 @@ impl Sim {
             cap_window_elapsed: 0,
             tlb_flushes: 0,
             next_guest_balance: self.now + GUEST_BALANCE_US,
+            smt,
         };
         self.guests[id] = Some(g);
         self.protect_vmms();
+        true
     }
 
     /// Guest `id` as an HVM guest: one thread per vCPU, on SC_K at
@@ -548,16 +625,16 @@ impl Sim {
     }
 
     fn protect_vmms(&mut self) {
-        let mut occupied = [0u64; MAX_CPUS];
+        let mut occupied = [0u128; MAX_CPUS];
         for g in self.guests.iter().flatten().filter(|g| g.active) {
             for v in &g.vcpus {
-                occupied[v.core] |= 1u64 << g.id;
+                occupied[v.core] |= 1u128 << g.id;
             }
         }
         let mut backgrounds = [0usize; MAX_CPUS];
         for g in self.guests.iter_mut().flatten().filter(|g| g.active && g.has_vmm) {
             let core = g.vmm_limits.unwrap().0;
-            g.vmm_limited = !g.vmm_boosted && (occupied[core] & !(1u64 << g.id)) != 0;
+            g.vmm_limited = !g.vmm_boosted && (occupied[core] & !(1u128 << g.id)) != 0;
             if g.vmm_limited {
                 backgrounds[core] += 1;
             }
@@ -999,6 +1076,16 @@ impl Sim {
     fn advance(&mut self, dt: u64) {
         let now = self.now;
         let record = now >= self.warmup_us;
+        self.assert_smt_invariant();
+        if record {
+            for &p in &self.phys_cores {
+                let mut guests = 0u128;
+                for c in (0..self.cpus).filter(|&c| self.topology.core(c) == p) {
+                    if let Some((tid, _)) = self.cpu_running[c] { guests |= 1 << thread_guest(tid); }
+                }
+                if guests.count_ones() >= 2 { self.cross_tenant_us += dt as u128; }
+            }
+        }
 
         let mut active_phys = [0u64; MAX_CPUS];
         for c in 0..self.cpus {
@@ -1257,18 +1344,18 @@ impl Sim {
                     cpu: vc.core,
                     used: c,
                     wanted,
-                    movable: vc.cooldown == 0,
+                    movable: vc.cooldown == 0 && !g.smt.exclusive(),
                 });
             }
         }
 
         // Production BoostGuard
         let hvm = self.hvm_cpus();
-        let mut occupied = [0u64; MAX_CPUS];
+        let mut occupied = [0u128; MAX_CPUS];
         let mut guarded_vmms = [0usize; MAX_CPUS];
         for g in self.guests.iter().flatten().filter(|g| g.active) {
             for v in &g.vcpus {
-                occupied[v.core] |= 1u64 << g.id;
+                occupied[v.core] |= 1u128 << g.id;
             }
             if g.has_vmm && !g.vmm_boosted {
                 guarded_vmms[g.vmm_limits.unwrap().0] += 1;
@@ -1276,7 +1363,7 @@ impl Sim {
         }
         for g in self.guests.iter_mut().flatten().filter(|g| g.active && g.has_vmm) {
             let core = g.vmm_limits.unwrap().0;
-            let contended = (occupied[core] & !(1u64 << g.id)) != 0
+            let contended = (occupied[core] & !(1u128 << g.id)) != 0
                 || core == 0
                 || core_vmm[core].saturating_sub(vmm_used[g.id]) >= TIMESLICE_US
                 || guarded_vmms[core] > usize::from(!g.vmm_boosted);
@@ -1295,7 +1382,7 @@ impl Sim {
         self.protect_vmms();
 
         if self.strategy.balance && self.cpus >= 2 {
-            match policy::choose(&self.topology, &samples, elapsed_us, &core_vmm) {
+            match policy::choose(&self.topology, &samples, elapsed_us, &core_vmm, &self.allowed()) {
                 Some(policy::Action::IntraCore { guest, vcpu, src, dst }) => {
                     assert_eq!(self.topology.core(src), self.topology.core(dst));
                     self.apply_single_move(guest, vcpu, dst, record);
@@ -1343,7 +1430,8 @@ impl Sim {
     fn apply_vcore_swap(&mut self, gid: usize, ps: usize, pd: usize, samples: &[policy::Sample], elapsed_us: u64,
         vmm_load: &[u64; MAX_CPUS], record: bool) {
         let mut moves = Vec::new();
-        policy::swap_moves(&self.topology, samples, elapsed_us, vmm_load, gid, ps, pd, |v, dst| moves.push((v, dst)));
+        let allowed = self.allowed()[gid];
+        policy::swap_moves(&self.topology, samples, elapsed_us, vmm_load, gid, allowed, ps, pd, |v, dst| moves.push((v, dst)));
         let all: Vec<_> = moves.iter().map(|&(v, dst)| (gid, v, dst)).collect();
         if !self.guests[gid].as_ref().is_some_and(|g| g.active) { return; }
         let div = self.kernel_divisors(&all);
@@ -2132,7 +2220,12 @@ macro_rules! scenarios {
 }
 
 // Balancing never costs more than a few percent against static placement,
-// and recovers stacked guests (3, 9) by a quarter or more.
+// and recovers stacked guests (3) by a quarter or more.  Placement pairs a
+// guest's vCPUs on siblings (Smt::Shared): the 8-vCPU guests of 9 no longer
+// stack their hogs on one core to begin with (static 17.4 -> 25.9 s of
+// work), so balancing has nothing left to recover there, and on the hybrid
+// host (8) the 2-vCPU guests' pairs share the two SMT cores, which costs
+// 1.5% of work and leaves SMT waste at 5.6% instead of 4.0%.
 scenarios! {
     single_8v_bursty: "1_single_8v_8bursty", 0.97, 0.99, 0.0, 4.0;
     single_8v_fork_churn: "2_single_8v_fork_churn", 0.97, 0.99, 0.0, 3.0;
@@ -2141,8 +2234,8 @@ scenarios! {
     three_8v_heavy: "5_three_8v_heavy", 0.95, 0.99, 0.5, 6.0;
     asymmetric_6v_and_hogs: "6_asym_6v_plus_smalls", 0.95, 0.99, 0.7, 4.0;
     single_16v_over_ht: "7_single_16v_over_ht", 0.97, 0.99, 0.0, 3.0;
-    hybrid_topology: "8_hybrid_topo", 0.95, 0.99, 0.6, 5.0;
-    caps_hostile_vmm_clock_jitter: "9_caps_vmm_attack", 1.25, 0.99, 0.7, 2.0;
+    hybrid_topology: "8_hybrid_topo", 0.95, 0.99, 0.6, 6.0;
+    caps_hostile_vmm_clock_jitter: "9_caps_vmm_attack", 0.99, 0.99, 0.7, 2.0;
     random_chaos: "10_random_chaos", 0.95, 0.7, 0.03, 6.0;
 }
 
@@ -2155,5 +2248,110 @@ fn survey() {
         for st in STRATEGIES {
             measure(sc, st, seeds());
         }
+    }
+}
+
+// ---- SMT policies (DESIGN.md §7.2) ----
+
+/// Each steady hog's share of one thread, by guest.
+fn hog_shares(sim: &Sim) -> Vec<(usize, f64)> {
+    sim.guests.iter().flatten().filter(|g| g.active)
+        .flat_map(|g| g.tasks.iter().filter(|t| matches!(t.pattern, TaskPattern::SteadyHog)).map(move |t| (g.id, t)))
+        .map(|(id, t)| (id, t.effective_work as f64 / (sim.now as f64 * 1000.0)))
+        .collect()
+}
+
+fn hogs(n: usize) -> Vec<Task> {
+    (0..n).map(|i| make_task(TaskPattern::SteadyHog, i, None, 0)).collect()
+}
+
+fn bursty(n: usize, rng: &mut Rng) -> Vec<Task> {
+    (0..n).map(|i| make_task(TaskPattern::Bursty { run_min: 5_000, run_max: 40_000, sleep_min: 5_000,
+        sleep_max: 60_000, random_wake_cpu: true }, i, None, rng.range(0, 30_000))).collect()
+}
+
+const SMT_STRATEGY: Strategy = Strategy { balance: true, guest: GuestModel::Cap };
+
+/// Strict node: 3x overcommitted guests with busy VMMs, balanced for 3 s:
+/// nothing ever runs on a sibling (assert_smt_invariant, every step), and
+/// no hog starves on the first threads.
+#[test]
+fn strict_node_never_runs_a_guest_on_a_sibling() {
+    for seed in 0..seeds() {
+        let topo = Topology::from_ids(&[0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7]);
+        let mut sim = Sim::new(SMT_STRATEGY, topo, seed, 500_000);
+        sim.node_smt = policy::Smt::NoSharing;
+        let mut rng = Rng::new(seed);
+        // The lease first, while its cores are free.
+        for id in [5, 0, 1, 2, 3, 4] {
+            let tasks = if id % 2 == 0 { hogs(2) } else { bursty(4, &mut rng) };
+            let vmm = VmmPattern::HonestIo { burst_us: 2_000, period_us: 20_000 };
+            // A density lease asked for becomes a latency one.
+            let own = (id == 5).then_some(policy::Smt::Exclusive { paired: true });
+            assert!(sim.spawn_guest_smt(id, 4, 0, vmm, tasks, 1, own));
+        }
+        assert_eq!(sim.guests[5].as_ref().unwrap().smt, policy::Smt::Exclusive { paired: false });
+        sim.run_until(3_000_000);
+        for (id, share) in hog_shares(&sim) {
+            assert!(share >= 0.15, "seed {seed}: guest {id}'s hog starved: {share:.3}");
+        }
+    }
+}
+
+/// Leases beside an overcommitted shared pool: the leases' cores run only
+/// their own threads (every step), their vCPUs never move, their hogs get
+/// the whole of their threads, and the pool balances around them.  A
+/// lease that finds no free core is refused and takes nothing.
+#[test]
+fn leases_stay_isolated_while_the_pool_balances_around_them() {
+    for seed in 0..seeds() {
+        let topo = Topology::from_ids(&[0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7]);
+        let mut sim = Sim::new(SMT_STRATEGY, topo, seed, 500_000);
+        sim.reserved = policy::whole_cores(&sim.topology, 1);
+        let mut rng = Rng::new(seed ^ 0xabc);
+        // dom0 on the reserved core's threads.
+        sim.spawn_guest(0, 1, 0, VmmPattern::HonestIo { burst_us: 1_000, period_us: 10_000 }, bursty(1, &mut rng), 0);
+        let split = Some(policy::Smt::Exclusive { paired: false });
+        let paired = Some(policy::Smt::Exclusive { paired: true });
+        assert!(sim.spawn_guest_smt(1, 2, 0, VmmPattern::None, hogs(2), 2, split));
+        assert!(sim.spawn_guest_smt(2, 4, 0, VmmPattern::None, hogs(4), 2, paired));
+        let before: Vec<_> = (1..=2).flat_map(|g| sim.guests[g].as_ref().unwrap().vcpus.iter().map(|v| v.core).collect::<Vec<_>>()).collect();
+        // The pool: 3 guests, 12 vCPUs on the 3 cores left (and dom0's).
+        for id in 3..6 {
+            let tasks = if id == 3 { hogs(4) } else { bursty(4, &mut rng) };
+            assert!(sim.spawn_guest_smt(id, 4, 0, VmmPattern::HonestIo { burst_us: 2_000, period_us: 20_000 }, tasks, 1, None));
+        }
+        // Every core is taken: one more lease is refused.
+        assert!(!sim.spawn_guest_smt(6, 1, 0, VmmPattern::None, hogs(1), 2, split));
+        assert!(sim.guests[6].is_none());
+        sim.run_until(3_000_000);
+        let after: Vec<_> = (1..=2).flat_map(|g| sim.guests[g].as_ref().unwrap().vcpus.iter().map(|v| v.core).collect::<Vec<_>>()).collect();
+        assert_eq!(before, after, "seed {seed}: a lease moved");
+        for (id, share) in hog_shares(&sim) {
+            match id {
+                // A latency lease's hogs have their thread and an idle
+                // sibling.
+                1 => assert!(share >= 0.9, "seed {seed}: latency lease hog {share:.3}"),
+                2 => assert!(share >= 0.5, "seed {seed}: density lease hog {share:.3}"),
+                _ => assert!(share >= 0.1, "seed {seed}: pool guest {id}'s hog starved: {share:.3}"),
+            }
+        }
+    }
+}
+
+/// The shared pool, not overcommitted, guests of even size: pairing gives
+/// each guest whole cores, and with the balancer moving only whole vCores
+/// two guests never run on one core's siblings at once.
+#[test]
+fn shared_pool_pairs_keep_guests_off_each_others_siblings() {
+    for seed in 0..seeds() {
+        let topo = Topology::from_ids(&[0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7]);
+        let mut sim = Sim::new(SMT_STRATEGY, topo, seed, 500_000);
+        let mut rng = Rng::new(seed ^ 0x5a5a);
+        for (id, n) in [2, 4, 2, 6, 2].into_iter().enumerate() {
+            sim.spawn_guest(id, n, 0, VmmPattern::None, bursty(n, &mut rng), 1);
+        }
+        sim.run_until(3_000_000);
+        assert_eq!(sim.cross_tenant_us, 0, "seed {seed}: guests shared a core for {} us", sim.cross_tenant_us);
     }
 }

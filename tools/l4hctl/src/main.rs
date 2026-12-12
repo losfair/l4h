@@ -9,6 +9,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use l4hctl::*;
 
 mod mkcheck;
+mod split;
 
 struct CreateOpts {
     name: String,
@@ -25,6 +26,8 @@ struct CreateOpts {
     usbs: Vec<u64>,
     /// An HVM guest's kernel (--hvm --kernel).
     kernel: Option<String>,
+    /// Its own SMT policy (--smt), SMT_*; None: the host's.
+    smt: Option<u64>,
 }
 
 /// Where the PV on `disk` starts: dom0's only window on it, which holds
@@ -46,7 +49,7 @@ fn cmd_create(ctl: &Ctl, o: &CreateOpts) -> Result<u64> {
         Some(p) => Some(read_file(p)?),
         None => None,
     };
-    let (vm, macs) = ctl.create_vm(&VmSpec {
+    let (vm, macs) = ctl.create_vm_smt(&VmSpec {
         name: &o.name,
         mem: o.mem,
         vcpus: o.vcpus,
@@ -60,7 +63,7 @@ fn cmd_create(ctl: &Ctl, o: &CreateOpts) -> Result<u64> {
         gpu: o.gpu,
         usbs: o.usbs.clone(),
         kernel: kernel.as_deref(),
-    })?;
+    }, o.smt)?;
     for (n, mac) in o.nics.iter().zip(macs) {
         eprintln!("vm {vm}: nic on switch {}, mac {}", n.switch, fmt_mac(mac));
     }
@@ -161,9 +164,13 @@ const USAGE: &str = "usage: l4hctl <command>
                                where `create --hvm` loads these files in a
                                VM of MB: the addresses in its launch digest
                                (tools/l4h-attest.py measure --hvm)
-  mk-check [L4H-MK.CONF]       check a multikernel split against this
+  mk-check [--xapic] [L4H-MK.CONF]
+                               check a multikernel split against this
                                machine, from native Linux (default
-                               /boot/efi/l4h/l4h-mk.conf)
+                               /boot/efi/l4h/l4h-mk.conf); --xapic for the
+                               xAPIC kernel variants
+  mk-check --cpus              the machine's CPUs as the split counts them
+                               (MADT order, APIC ID, SRAT domain, Linux node)
   rtc-set [UNIX_SECONDS]       set the machine RTC in UTC (default: dom0's
                                current time, e.g. after NTP synchronizes)
   dashboard-title [TITLE]      text of the title bar on the host's screen
@@ -186,6 +193,12 @@ const USAGE: &str = "usage: l4hctl <command>
                                create and start a VM, which runs the
                                host's kernel; prints its id (volatile: the
                                guest sees no write cache and never flushes)
+         [--smt shared|exclusive-core|exclusive-core-paired]
+                               how its vCPUs share physical cores (default:
+                               the host's l4h.conf smt_policy); exclusive-core
+                               leases whole cores no other VM uses, one vCPU
+                               each (-paired: two, on the siblings), and fails
+                               when too few cores are free
          [--hvm --kernel F]    an HVM VM (x86-64, VT-x or AMD-V), which runs
                                the unmodified kernel F (a bzImage or an ELF
                                vmlinux) with virtio-pci disks and NICs and a
@@ -788,6 +801,8 @@ fn run(args: &[String]) -> Result<i32> {
             println!("memory: {} MiB free of {} MiB", info.free >> 20, info.total >> 20);
             println!("disks:  {}", info.disks);
             println!("vms:    {}", info.vms);
+            println!("smt:    {}", smt_name(info.smt));
+            println!("max ports: {}", info.max_ports);
             if info.caps != 0 {
                 let mut names = Vec::new();
                 if info.caps & HOST_CAP_ARM64_PAUTH_FULL != 0 {
@@ -959,6 +974,12 @@ fn run(args: &[String]) -> Result<i32> {
                     let seal = ctl.vm_trust(vm.id as u64).map(|(_, seal)| seal).unwrap_or(0);
                     let seal = if seal != 0 { format!(" seal={}", attest::format_bits(&seal.to_le_bytes())) } else { String::new() };
                     let mode = if vm.flags & VM_FLAG_HVM != 0 { " hvm" } else { "" };
+                    // Only a lease is worth a word: shared is the default.
+                    let mode = match u64::from((vm.flags & VM_FLAG_SMT) >> VM_FLAG_SMT_SHIFT) {
+                        SMT_EXCLUSIVE => format!("{mode} exclusive-core"),
+                        SMT_EXCLUSIVE_PAIRED => format!("{mode} exclusive-core-paired"),
+                        _ => mode.to_string(),
+                    };
                     println!(
                         "{:>3} {:<16} {:>5} {:>7}M {}{}{}",
                         vm.id,
@@ -987,6 +1008,7 @@ fn run(args: &[String]) -> Result<i32> {
                 gpu: None,
                 usbs: Vec::new(),
                 kernel: None,
+                smt: None,
             };
             let mut hvm = false;
             let mut cmdline = None;
@@ -1002,6 +1024,10 @@ fn run(args: &[String]) -> Result<i32> {
                     "--cmdline" => cmdline = Some(val()?),
                     "--hvm" => hvm = true,
                     "--kernel" => o.kernel = Some(val()?),
+                    "--smt" => {
+                        let v = val()?;
+                        o.smt = Some(smt_policy(&v).ok_or(Error(format!("--smt: {v}: not one of {}", SMT_NAMES.join(", "))))?);
+                    }
                     "--disk" => {
                         // DISK[,ro][,volatile][,start=SECTOR][,sectors=N] (or DISK:ro),
                         // or DISK[,ro][,volatile],extents=START:N+...

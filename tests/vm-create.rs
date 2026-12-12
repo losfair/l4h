@@ -133,6 +133,7 @@ struct Windows {
 
 struct HostInfo {
     vtx: bool,
+    smt: sched::Smt,
 }
 
 impl HostInfo {
@@ -161,6 +162,8 @@ struct GuestConfig<'a> {
     io_pool: usize,
     vspaces: usize,
     hvm: bool,
+    dom0: bool,
+    smt: Option<sched::Smt>,
 }
 
 struct Guest {
@@ -170,6 +173,7 @@ struct Guest {
     kernel_asids: Vec<usize>,
     asids: usize,
     destroyed: bool,
+    smt: sched::Smt,
 }
 
 impl Guest {
@@ -204,8 +208,16 @@ impl Vmmgr {
 
 mod sched {
     use super::Vmmgr;
-    pub fn place(_: &Vmmgr, vcpus: usize, _: usize) -> Vec<(usize, usize)> {
-        (0..vcpus).map(|i| (i, i)).collect()
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Smt { Shared }
+    impl Smt {
+        pub fn effective(node: Smt, own: Option<Smt>) -> Smt { own.unwrap_or(node) }
+    }
+    pub fn smt_for(info: &super::HostInfo, own: Option<Smt>, _dom0: bool) -> Result<Smt, l4h_host::errno::Errno> {
+        Ok(Smt::effective(info.smt, own))
+    }
+    pub fn place(_: &Vmmgr, vcpus: usize, _: usize, _: Smt) -> Option<l4h_host::fixed::ArrayVec<(usize, usize), { l4h_abi::MAX_VCPUS }>> {
+        Some((0..vcpus).map(|i| (i, i)).collect())
     }
 }
 
@@ -267,7 +279,7 @@ mod guest {
                 let bytes = cfg.ram + (1 << 20);
                 alloc.take_bytes(bytes);
                 alloc.slots.alloc(5);
-                let mut g = Guest { id, bytes, kernel_asids: Vec::new(), asids: 0, destroyed: false };
+                let mut g = Guest { id, bytes, kernel_asids: Vec::new(), asids: 0, destroyed: false, smt: sched::Smt::Shared };
                 for _ in 0..(cfg.vspaces + extra_asids) {
                     if let Err(e) = assign_tracked(asids, &mut g.kernel_asids) {
                         return Err((Some(g), asid_errno(e)));
@@ -279,7 +291,7 @@ mod guest {
                 let bytes = cfg.ram + (1 << 20);
                 alloc.take_bytes(bytes);
                 alloc.slots.alloc(5);
-                let mut g = Guest { id, bytes, kernel_asids: Vec::new(), asids: 0, destroyed: false };
+                let mut g = Guest { id, bytes, kernel_asids: Vec::new(), asids: 0, destroyed: false, smt: sched::Smt::Shared };
                 for _ in 0..cfg.vspaces {
                     if let Err(e) = assign_tracked(asids, &mut g.kernel_asids) {
                         return Err((Some(g), asid_errno(e)));
@@ -315,7 +327,7 @@ mod hvm {
         let bytes = cfg.ram + (1 << 20);
         alloc.take_bytes(bytes);
         alloc.slots.alloc(4);
-        let mut g = Guest { id, bytes, kernel_asids: Vec::new(), asids: 0, destroyed: false };
+        let mut g = Guest { id, bytes, kernel_asids: Vec::new(), asids: 0, destroyed: false, smt: sched::Smt::Shared };
         let count = match mode {
             CreateMode::ExhaustMidGuest { extra_asids } => 1 + extra_asids,
             _ => 1,
@@ -340,7 +352,7 @@ fn fixture(free_bytes: usize, free_slots: usize) -> Vmmgr {
     pools.must_push((cap::AsidPool(0), 0));
     pools.must_push((cap::AsidPool(1), 0));
     Vmmgr {
-        info: HostInfo { vtx: false },
+        info: HostInfo { vtx: false, smt: sched::Smt::Shared },
         alloc: Alloc { free: free_bytes, slots: Slots::new(free_slots) },
         wins: Windows { a: () },
         asids: AsidPools::new(pools),
@@ -351,11 +363,11 @@ fn fixture(free_bytes: usize, free_slots: usize) -> Vmmgr {
 }
 
 fn pv_cfg(name: &'static str, vspaces: usize) -> GuestConfig<'static> {
-    GuestConfig { name, ram: 8 << 20, vcpus: 1, io_pool: 1 << 20, vspaces, hvm: false }
+    GuestConfig { name, ram: 8 << 20, vcpus: 1, io_pool: 1 << 20, vspaces, hvm: false, dom0: false, smt: None }
 }
 
 fn hvm_cfg(name: &'static str) -> GuestConfig<'static> {
-    GuestConfig { name, ram: 8 << 20, vcpus: 1, io_pool: 1 << 20, vspaces: 0, hvm: true }
+    GuestConfig { name, ram: 8 << 20, vcpus: 1, io_pool: 1 << 20, vspaces: 0, hvm: true, dom0: false, smt: None }
 }
 
 #[test]

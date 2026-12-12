@@ -129,6 +129,8 @@ pub struct GuestConfig<'a> {
     pub dom0: bool,
     /// An HVM guest (hvm.rs): `ram_base` and `vspaces` do not apply.
     pub hvm: bool,
+    /// Its own SMT policy (abi::VM_CREATE_SMT); None: the node's.
+    pub smt: Option<crate::sched::Smt>,
 }
 
 /// How the guest kicks a device (Guest::add_device_with).
@@ -342,6 +344,9 @@ pub struct Guest {
     pub vmm_share: u32,
     /// VMM CPU used in the last balancer period, permille of a core.
     pub vmm_usage: u32,
+    /// How its vCPUs share physical cores (sched::Smt::effective), fixed
+    /// at creation.
+    pub smt: crate::sched::Smt,
     /// Elevated I/O priority, withdrawn when VMMs dominate their core.
     pub vmm_boosted: bool,
     /// Backoff after repeated priority abuse.
@@ -442,6 +447,7 @@ impl Guest {
             vmm_limits: None,
             vmm_share: crate::sched::budget::VMM_SHARE_INIT,
             vmm_usage: 0,
+            smt: crate::sched::Smt::Shared,
             vmm_boosted: true,
             vmm_guard: Default::default(),
             vmm_limited: false,
@@ -1237,7 +1243,7 @@ pub struct Plan {
 /// that cannot be.
 pub fn plan(cfg: &GuestConfig, host_info: &HostInfo, kernel: &Kernel) -> Option<Plan> {
     // Every value comes from the control API: check before computing.
-    if cfg.vcpus < 1 || cfg.vcpus > abi::MAX_VCPUS || cfg.ram < RAM_MIN || cfg.ram > RAM_MAX {
+    if cfg.vcpus < 1 || cfg.vcpus > abi::PV_MAX_VCPUS || cfg.ram < RAM_MIN || cfg.ram > RAM_MAX {
         return None;
     }
     // Each vCPU may run a thread of another process at once, each pinning

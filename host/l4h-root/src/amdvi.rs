@@ -866,16 +866,19 @@ impl AmdVi {
     }
 
     /// The MSI data that makes device `d` raise CPU vector `vector` (as
-    /// `pci::msi_data` numbers them), at the address `pci::msi_address`
-    /// (APIC ID 0).  Remapped: the index of an entry of the device's
-    /// interrupt table; else the vector itself.
-    pub fn msi_data(&mut self, d: Domain, vector: u64) -> u32 {
+    /// `pci::msi_data` numbers them) on APIC ID `dest`, at the address
+    /// `pci::msi_address_to(dest)`.  Remapped: the index of an entry of
+    /// the device's interrupt table, which names `dest`; else the vector
+    /// itself.
+    pub fn msi_data(&mut self, d: Domain, vector: u64, dest: u32) -> u32 {
         let data = pci::msi_data(vector);
         if d.irt == 0 {
             return data;
         }
         let table = self.table(d.irt as u64) as *mut u32;
-        let entry = (data & 0xff) << 16 | (crate::partition::msi_dest() & 0xff) << 8 | IRTE_REMAP_EN;
+        // The 32-bit entry format (no XTEn/GA) has 8 destination bits.
+        assert!(dest <= crate::service::MAX_MSI_APIC, "l4h-root: amd-vi: MSI to APIC ID {dest}, beyond 8-bit destinations");
+        let entry = (data & 0xff) << 16 | dest << 8 | IRTE_REMAP_EN;
         let free = (0..IRT_ENTRIES).find(|&i| {
             let e = unsafe { table.add(i).read_volatile() };
             e == entry || e & IRTE_REMAP_EN == 0

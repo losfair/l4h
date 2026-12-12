@@ -78,7 +78,8 @@ for v in "${variants[@]}"; do
         cp "$mk/kernel-s$k.elf" "$debug/l4h-debug-x86_64/kernel-$name-s$k.elf"
     done
 done
-# The shim does not depend on the variant.
+# The generic variant's shim (each application carries its variant's,
+# which checks the split against its kernels' local APIC mode).
 cp "$root/build/mkshim-generic/l4h-mkshim.elf" "$debug/l4h-debug-x86_64/"
 l4h_tar -C "$debug" -cJf "$out/l4h-debug-x86_64.tar.xz" l4h-debug-x86_64
 bios=$debug/l4h-bios-x86_64

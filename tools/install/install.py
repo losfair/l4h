@@ -46,6 +46,14 @@ CPU_FLAGS = set("lm nx syscall sse sse2 apic msr pae pse pdpe1gb fsgsbase xsave 
 DOM0_MIN_MB = 512
 DOM0_MAX_MB = 61440
 HOST_RESERVE_MB = 256
+# The highest APIC ID the xAPIC kernel variants start (tools/l4hctl/src/split.rs
+# MAX_XAPIC_APIC): their INIT/STARTUP IPIs carry the 8-bit xAPIC destination,
+# so a CPU of a larger ID cannot be started. The generic (x2APIC) variant
+# starts any.
+XAPIC_MAX_APIC = 254
+# The verified release package this installer belongs to: its bin/l4hctl
+# checks a multikernel split (mk-check) with the shim's own rules.
+PACKAGE = Path(__file__).resolve().parent.parent
 
 
 class Incompatible(RuntimeError):
@@ -60,7 +68,7 @@ def need(condition, message):
 def run(*args):
     result = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                             text=True, env=dict(os.environ, LC_ALL="C"))
-    need(result.returncode == 0, "{}: {}".format(" ".join(map(str, args)), result.stderr.strip()))
+    need(result.returncode == 0, "{}: {}".format(" ".join(map(str, args)), result.stderr.strip() or result.stdout.strip()))
     return result.stdout.strip()
 
 
@@ -158,8 +166,8 @@ def grub_entry(plan, default):
 
 
 class Preflight:
-    def __init__(self, args, root=Path("/"), command=run):
-        self.args, self.root, self.run = args, root, command
+    def __init__(self, args, root=Path("/"), command=run, package=PACKAGE):
+        self.args, self.root, self.run, self.package = args, root, command, package
         self.variants = {}
 
     def path(self, path):
@@ -202,9 +210,11 @@ class Preflight:
                   "assumes a stable TSC without verifying it", file=sys.stderr)
         need(all(cpu.get("vendor_id") in ("GenuineIntel", "AuthenticAMD") for cpu in processors),
              "only Intel and AMD CPUs are supported by this installer")
-        need(all(int(cpu.get("apicid", "256")) < 256 for cpu in processors),
-             "APIC IDs above 255 are not supported by the shipped interrupt routing")
+        apics = [int(cpu["apicid"]) for cpu in processors if "apicid" in cpu]
+        need(len(apics) == len(processors), "cannot read the CPUs' APIC IDs")
         if requested == FL4 or requested is None and partitions <= 1:
+            # FL4 is not checked here for x2APIC CPUs: keep it to 8-bit IDs.
+            need(max(apics) < 256, "APIC IDs above 255 are not supported by the shipped interrupt routing")
             return FL4, len(processors)
         # Linux's PTI protects Linux only. Affected or unknown CPUs need
         # L4H's own isolation. Without ARCH_CAPABILITIES an Intel CPU also
@@ -222,6 +232,12 @@ class Preflight:
              "this CPU requires the skim-xapic-nopcid variant for Meltdown isolation")
         if variant == "generic":
             need(PCID_FLAGS <= flags, "generic requires PCID, INVPCID and x2APIC")
+        # Linux shows its online CPUs; for a multikernel split, mk-check
+        # checks every CPU of the MADT, and each partition's first CPU,
+        # which takes its device interrupts (MSIs reach APIC IDs up to 254).
+        need(variant == "generic" or max(apics) <= XAPIC_MAX_APIC,
+             "{} runs the local APIC in xAPIC mode, which starts CPUs of APIC ID up to {} only, and this machine's "
+             "go up to {}: use generic".format(variant, XAPIC_MAX_APIC, max(apics)))
         return variant, len(processors)
 
     def hardware(self):
@@ -547,7 +563,16 @@ class Preflight:
         """The machine's NUMA nodes and its NVMe controllers and NICs, as
         mk_configuration takes them."""
         need(plan["firmware"] == "uefi", "--partitions needs UEFI: the BIOS release has no multikernel boot")
-        nodes = sorted(int(p.name[4:]) for p in self.path("/sys/devices/system/node").glob("node[0-9]*")) or [0]
+        # The CPUs the shim splits, as it counts them: every one the MADT
+        # enables (not only those Linux has online), by SRAT proximity domain,
+        # the namespace of node: lists. Linux numbers its nodes its own way,
+        # PCI devices' numa_node included: map them through Linux's CPUs.
+        l4hctl = str(self.package / "bin/l4hctl")
+        limits, cpus, boot_domain = mk_cpus(self.run(l4hctl, "mk-check", "--cpus"))
+        nodes = {}
+        for domain, _ in cpus:
+            nodes[domain] = nodes.get(domain, 0) + 1
+        domain_of = {linux: domain for domain, linux in cpus if linux is not None}
         devices, groups = [], {}
         for p in sorted(self.path("/sys/bus/pci/devices").glob("0000:*")):
             cls = int((p / "class").read_text().strip(), 16)
@@ -559,11 +584,23 @@ class Preflight:
                 groups.setdefault(group, set()).add(p.name[5:])
             if cls >> 8 == 0x0108 or cls >> 16 == 0x02:
                 node = int((p / "numa_node").read_text().strip()) if (p / "numa_node").is_file() else -1
-                devices.append(dict(bdf=p.name[5:], cls=cls, node=node, group=group))
+                devices.append(dict(bdf=p.name[5:], cls=cls, node=domain_of.get(node, -1), group=group))
         for d in devices:
             d["group"] = groups[d["group"]]
         taken = {plan["boot_disk"]} | {n["bdf"] for n in plan["uplinks"]}
-        return mk_configuration(self.args.partitions, nodes, devices, taken)
+        text = mk_configuration(self.args.partitions, nodes, devices, taken, limits, boot_domain)
+        # The shim's verdict on it, from the same release's mk-check: the
+        # split of every CPU (counts, whole cores, the boot CPU, APIC IDs
+        # the variant starts and MSIs reach), devices and isolation groups.
+        with tempfile.NamedTemporaryFile("w", prefix="l4h-mk.", suffix=".conf") as conf:
+            conf.write(text)
+            conf.flush()
+            try:
+                self.run(l4hctl, "mk-check", *(() if plan["variant"] == "generic" else ("--xapic",)), conf.name)
+            except Incompatible as error:
+                raise Incompatible("--partitions {}: the shim would not boot this l4h-mk.conf:\n{}{}".format(
+                    self.args.partitions, text, error))
+        return text
 
     def update(self):
         """Update an existing deployment without reinterpreting dom0 as its host."""
@@ -737,11 +774,72 @@ def configuration(plan):
             'ro net.ifnames=0 {net_cmdline}{lsm}"\n').format(**plan, nic_config=nic_config, net_cmdline=net_cmdline)
 
 
-def mk_configuration(partitions, nodes, devices, taken):
+def mk_cpus(table):
+    """`l4hctl mk-check --cpus`: the split's limits, (CPUs, NUMA nodes) a
+    partition may have, each CPU the MADT enables as (SRAT domain, Linux
+    NUMA node or None where Linux does not show it), and the boot CPU's
+    SRAT domain (None if mk-check does not know it)."""
+    limits, cpus, boot_domain = {}, [], None
+    for line in table.splitlines():
+        words = line.split()
+        if len(words) == 2 and words[0] in ("max-cpus", "max-nodes"):
+            limits[words[0]] = int(words[1])
+        elif len(words) == 2 and words[0] == "boot-domain":
+            boot_domain = int(words[1])
+        elif len(words) == 8 and words[0::2] == ["cpu", "apic", "domain", "linux-node"]:
+            cpus.append((int(words[5]), None if words[7] == "-" else int(words[7])))
+        else:
+            raise Incompatible("l4hctl mk-check --cpus: cannot read " + repr(line))
+    need(len(limits) == 2 and cpus, "l4hctl mk-check --cpus: no CPUs")
+    return (limits["max-cpus"], limits["max-nodes"]), cpus, boot_domain
+
+
+def cpu_groups(partitions, nodes, limits):
+    """Each partition's NUMA nodes, every node with CPUs in one partition:
+    contiguous runs, the split whose largest partition has the fewest CPUs,
+    of those the one with the fewest CPUs in partition 0, then 1, and so on.
+    With fewer such nodes than partitions, none (the shim shares the CPUs
+    out evenly). None if no split keeps every partition within `limits`
+    (mk_cpus): its kernel's CPUs and the shim's nodes per list."""
+    max_cpus, max_nodes = limits
+    order = sorted(n for n, cpus in nodes.items() if cpus > 0)
+    if len(order) < partitions:
+        share = -(-sum(nodes.values()) // partitions)
+        return [()] * partitions if share <= max_cpus else None
+    sums = [0]
+    for n in order:
+        sums.append(sums[-1] + nodes[n])
+
+    def fits(i, j):
+        return j - i <= max_nodes and sums[j] - sums[i] <= max_cpus
+
+    # best[k][i]: the fewest CPUs of the largest of k partitions made of
+    # order[i:], each a non-empty run that fits (None: no such split).
+    best = [[None] * (len(order) + 1) for _ in range(partitions + 1)]
+    best[0][len(order)] = 0
+    for k in range(1, partitions + 1):
+        for i in range(len(order)):
+            options = [max(sums[j] - sums[i], best[k - 1][j]) for j in range(i + 1, len(order) + 1)
+                       if fits(i, j) and best[k - 1][j] is not None]
+            best[k][i] = min(options) if options else None
+    largest = best[partitions][0]
+    if largest is None:
+        return None
+    groups, i = [], 0
+    for k in range(partitions, 0, -1):
+        j = next(j for j in range(i + 1, len(order) + 1)
+                 if fits(i, j) and sums[j] - sums[i] <= largest and best[k - 1][j] is not None and best[k - 1][j] <= largest)
+        groups.append(tuple(order[i:j]))
+        i = j
+    return groups
+
+
+def mk_configuration(partitions, nodes, devices, taken, limits, boot_domain=None):
     """l4h-mk.conf for --partitions (DESIGN.md §11.4): partition 0 keeps the
     installed system; each other partition gets one NVMe controller and one
-    NIC of its own, from its NUMA node where it has one, and every partition
-    a node of its own when there are enough.
+    NIC of its own, from its NUMA nodes where it has them, and every
+    partition one or more whole nodes when there are enough (cpu_groups),
+    so that no node's CPUs are left out.
 
     A device goes to another partition only if no other function shares
     its isolation group (`group`: the BDFs of its IOMMU group, every one
@@ -749,29 +847,48 @@ def mk_configuration(partitions, nodes, devices, taken):
     the IOMMU in two partitions: a dual-port NIC without ACS stays whole
     in partition 0.
 
-    nodes: the NUMA node numbers; devices: dicts with bdf, cls, node and
+    nodes: SRAT proximity domain -> the CPUs the MADT enables on it;
+    devices: dicts with bdf, cls, node (its domain, -1 if unknown) and
     optionally group; taken: BDFs partition 0 uses (its boot disk and
-    uplinks)."""
+    uplinks); limits: a partition's CPUs and nodes at most (mk_cpus);
+    boot_domain: the boot CPU's SRAT domain, whose group goes to partition 0
+    (the shim refuses a partition 0 without the boot CPU), if known. The
+    shim's rules on the CPUs themselves (whole cores, the boot CPU, APIC
+    IDs) are l4hctl mk-check's to check (Preflight.multikernel)."""
     need(2 <= partitions <= 8, "--partitions must be 2 to 8")
+    need(sum(nodes.values()) >= partitions,
+         "--partitions {}: the machine has {} CPUs, and every partition needs one".format(partitions, sum(nodes.values())))
+    groups = cpu_groups(partitions, nodes, limits)
+    if groups is None:
+        fits = [p for p in range(partitions + 1, 9) if cpu_groups(p, nodes, limits) is not None]
+        raise Incompatible("--partitions {}: a partition would have more than {} CPUs, which its kernel cannot start, "
+                           "or more than {} NUMA nodes (NUMA node CPUs: {}); {}".format(
+                               partitions, *limits,
+                               ", ".join("{}: {}".format(n, c) for n, c in sorted(nodes.items())),
+                               "try --partitions {}".format(fits[0]) if fits else
+                               "write l4h-mk.conf by hand with CPU ranges (DESIGN.md §11.4)"))
+    # Partition 0 must have the boot CPU: its group first (the same sizes,
+    # so the split still fits).
+    owner = next((k for k, g in enumerate(groups) if boot_domain in g), 0)
+    groups[0], groups[owner] = groups[owner], groups[0]
     free = [d for d in sorted(devices, key=lambda d: d["bdf"])
             if d["bdf"] not in taken and set(d.get("group", ())) <= {d["bdf"]}]
-    by_node = len(nodes) >= partitions
     lines = ["# Generated by the L4H Linux installer (--partitions {}).".format(partitions),
              "# Partitions 1-{} each need /l4h/pN/l4h.conf and /l4h/pN/dom0/initrd.".format(partitions - 1),
              "partitions = {}".format(partitions)]
-    if by_node:
-        lines.append("p0.cpus = node:{}".format(nodes[0]))
+    cpus = lambda k: "p{}.cpus = node:{}".format(k, ",".join(map(str, groups[k])))
+    if groups[0]:
+        lines.append(cpus(0))
     for k in range(1, partitions):
-        node = nodes[k] if by_node else None
         picked = []
         for kind, test in (("no NVMe controller", lambda c: c >> 8 == 0x0108), ("no NIC", lambda c: c >> 16 == 0x02)):
             fits = [d for d in free if test(d["cls"])]
             need(fits, "--partitions {}: {} left for partition {}".format(partitions, kind, k))
-            d = next((d for d in fits if d["node"] == node), fits[0])
+            d = next((d for d in fits if d["node"] in groups[k]), fits[0])
             free.remove(d)
             picked.append("0000:" + d["bdf"])
-        if by_node:
-            lines.append("p{}.cpus = node:{}".format(k, node))
+        if groups[k]:
+            lines.append(cpus(k))
         lines.append("p{}.pci = {}".format(k, ", ".join(picked)))
     return "\n".join(lines) + "\n"
 
@@ -797,18 +914,50 @@ def verify_elf(path, multiboot2=False):
          path.name + " has no multiboot2 header")
 
 
+def manifest_entry(manifest, name, release=None):
+    """name's SHA-256 and size from a release's manifest.json
+    (tools/release-manifest.py): listed exactly once, under any architecture,
+    and, given release, of that release."""
+    need(isinstance(manifest, dict) and manifest.get("schema") == 1 and isinstance(manifest.get("architectures"), dict),
+         "manifest.json: unknown format")
+    need(release is None or manifest.get("version") == release,
+         "manifest.json is for {}, not {}".format(manifest.get("version"), release))
+    entries = [files[name] for files in manifest["architectures"].values() if isinstance(files, dict) and name in files]
+    need(len(entries) == 1, "missing/duplicate manifest entry for " + name)
+    entry = entries[0]
+    need(isinstance(entry, dict) and isinstance(entry.get("sha256"), str) and re.fullmatch(r"[a-f0-9]{64}", entry["sha256"])
+         and type(entry.get("size")) is int and entry["size"] >= 0, "invalid manifest entry for " + name)
+    return entry["sha256"], entry["size"]
+
+
 def release_file(args, name, dest):
-    sums = [line.split() for line in args.checksums.read_text().splitlines()]
-    hashes = [line[0] for line in sums if len(line) == 2 and line[1] == name]
-    need(len(hashes) == 1 and re.fullmatch(r"[a-f0-9]{64}", hashes[0]), "missing/duplicate checksum for " + name)
-    if getattr(args, "artifacts", None) is not None:
-        source = args.artifacts / name
+    """Fetch a release file and verify it against the release's manifest.json
+    (--manifest) and SHA256SUMS (--checksums), whichever are given: both
+    must list it, and agree."""
+    artifacts = getattr(args, "artifacts", None)
+    hashes, size = [], None
+    if getattr(args, "checksums", None) is not None:
+        sums = [line.split() for line in args.checksums.read_text().splitlines()]
+        found = [line[0] for line in sums if len(line) == 2 and line[1] == name]
+        need(len(found) == 1 and re.fullmatch(r"[a-f0-9]{64}", found[0]), "missing/duplicate checksum for " + name)
+        hashes.append(found[0])
+    if getattr(args, "manifest", None) is not None:
+        manifest = json.loads(args.manifest.read_text())
+        # A downloaded manifest must be the tag's; a local artifact
+        # directory may carry a build of its own name.
+        sha, size = manifest_entry(manifest, name, None if artifacts is not None else args.release)
+        hashes.append(sha)
+    need(hashes, "no manifest.json or SHA256SUMS to verify " + name)
+    need(len(set(hashes)) == 1, name + ": manifest.json and SHA256SUMS disagree")
+    if artifacts is not None:
+        source = artifacts / name
         need(source.is_file() and not source.is_symlink(), "release artifact missing: " + name)
         shutil.copyfile(source, dest)
     else:
         run("curl", "--fail", "--silent", "--show-error", "--location", "--proto", "=https",
             "--proto-redir", "=https", "--retry", "3", "--output", str(dest),
             "https://github.com/losfair/l4h/releases/download/" + args.release + "/" + name)
+    need(size is None or dest.stat().st_size == size, name + ": download size mismatch")
     need(digest(dest) == hashes[0], name + ": download checksum mismatch")
 
 
@@ -1234,7 +1383,9 @@ def arguments(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check", action="store_true")
     parser.add_argument("--release")
-    parser.add_argument("--checksums", type=Path)
+    parser.add_argument("--checksums", type=Path, help="the release's SHA256SUMS")
+    parser.add_argument("--manifest", type=Path,
+                        help="the release's manifest.json (default with --artifacts: the one in that directory)")
     parser.add_argument("--artifacts", type=Path,
                         help="read release artifacts from this directory instead of downloading them")
     parser.add_argument("--esp")
@@ -1256,7 +1407,6 @@ def arguments(argv=None):
 def main():
     args = arguments()
     need(os.geteuid() == 0, "run as root to read PCI configuration, disks and EFI variables")
-    package = Path(__file__).resolve().parent.parent
     preflight = Preflight(args)
     plan = preflight.check()
     boot = plan["esp"] if plan["firmware"] == "uefi" else "BIOS GRUB " + plan["grubdir"]
@@ -1275,7 +1425,9 @@ def main():
         print("Firmware behavior and application compatibility still require a boot test.")
     if args.check:
         return
-    need(args.release and re.fullmatch(r"v[A-Za-z0-9][A-Za-z0-9._-]*", args.release) and args.checksums,
+    if args.manifest is None and args.artifacts is not None and (args.artifacts / "manifest.json").is_file():
+        args.manifest = args.artifacts / "manifest.json"
+    need(args.release and re.fullmatch(r"v[A-Za-z0-9][A-Za-z0-9._-]*", args.release) and (args.checksums or args.manifest),
          "install through tools/install.sh with a verified release package")
     with tempfile.TemporaryDirectory() as work:
         if plan["firmware"] == "uefi":
@@ -1287,7 +1439,7 @@ def main():
         with open("/run/l4h-install.lock", "w") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             need(preflight.check() == plan, "system changed during download; rerun the installer")
-            commit(plan, package, payload, args.release, args.make_default)
+            commit(plan, PACKAGE, payload, args.release, args.make_default)
 
 
 if __name__ == "__main__":

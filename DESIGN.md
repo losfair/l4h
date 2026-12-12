@@ -505,7 +505,8 @@ hooks (§10.2), the Android features of §5.8 and x86's
   each guest gets a fixed pool of pre-assigned VSpace roots (default 64;
   dom0's `dom0_vspaces` config takes up to 512 and raises values below its
   vCPU count to `vcpus`; `CTL_VM_CREATE` `args[2]` for PV guests accepts `0`
-  for `max(64, vcpus)` or an explicit `64..=512` at least `vcpus`, refuses
+  for `max(64, vcpus)`, down to `max(8, vcpus)` when ASIDs run short
+  (§7.5), or an explicit `64..=512` at least `vcpus`, refuses
   non-zero on HVM with `-EINVAL`, and returns `-ENOSPC` on ASID exhaustion),
   recycled least recently activated first. A running task pins its VSpace and reuses
   it between user stops. An mm that loses its VSpace simply refaults.
@@ -1645,7 +1646,7 @@ Global on each core, with `P_K` = `PRIO_KERNEL` = 100:
 | Priority | Components |
 |----------|------------|
 | root task | l4h-root |
-| `P_K + 4` | l4h-netd (switches and NIC drivers), l4h-blkd (disk drivers), l4h-memd and l4h-vmmgr (both on core 0) |
+| `P_K + 4` | l4h-netd (switches and NIC drivers), l4h-blkd (disk drivers): on service CPUs on large hosts (§7.8), else core 0 (nicds on cores 1..); l4h-memd and l4h-vmmgr (both on core 0) |
 | `P_K + 3` | boosted l4h-vmm instances; l4h-trustd (last core, at most 5 ms per 20 ms) |
 | `P_K + 2` | l4h-logd (core 0, at most 1 ms per 5 ms), strictly above throttled VMMs |
 | `P_K + 1` | VMMs whose boost was withdrawn; their budgets are limited while other running guests have vCPUs assigned to their core, including blocked vCPUs |
@@ -1849,14 +1850,59 @@ seL4 does no load balancing, so `l4h-vmmgr` runs a balancer every 100 ms.
   idle cores before siblings; without the flag each vCPU is its own core.
   HVM guests get the same from l4h-hvm's CPUID, local APIC IDs and MADT
   (§5.11).
-- **Initial placement** (`policy::place`) fills one thread of every
-  physical core with the new guest before a second, choosing among equal
-  depths the core least loaded relative to its threads (each vCPU of a
-  guest not stopped weighs one, a VMM two), ties rotated per guest; within
-  the core, a CPU without this guest's vCPUs, then the least loaded.
+- **SMT policies** (`policy::Smt`). SMT siblings share caches, buffers and
+  execution ports, so what one thread runs can be observed from its
+  sibling. The node's policy is l4h.conf's `smt_policy` (reported by
+  `CTL_HOST_INFO` and `l4hctl info`); a VM may ask for its own at creation
+  (`CTL_VM_CREATE` `args[5]` `VM_CREATE_SMT`, `l4hctl create --smt`; its
+  effective policy is in `CtlVm::flags`). dom0 always shares. Whole-core
+  policies need the cores to be known (`Topology::verified`: root read
+  every CPU's core with CPUID, and the multikernel shim gave no core's
+  siblings to two partitions, `FLAG_WHOLE_CORES`): on an unverified
+  topology, where every CPU would pass for a whole core, the configured
+  policy stays, and every VM it would place on whole cores or first
+  threads, by its own request or the node's, fails with `ENODEV`
+  (fail-closed, logged); only dom0 comes up, sharing.
+  - Service CPUs' cores (§7.8) run no guest under any policy.
+  - `shared`, the default: every thread runs vCPUs, overcommitted, and a
+    guest's vCPUs take the siblings of one physical core together before
+    another core (*sibling packing*), so its vCores are whole cores and
+    two guests share a core only where one has an odd vCPU or the host is
+    overcommitted. The topology the guest sees is the true one (vCores).
+  - `no-smt-sharing` (node only): only the first thread of each physical
+    core runs vCPUs, HVM monitors and VMMs; the siblings stay idle. A
+    VM's lease on such a node is a latency lease.
+  - `exclusive-core` / `exclusive-core-paired`: the VM leases whole free
+    physical cores (no thread with a vCPU or VMM of anyone; never CPU 0's
+    core, where root, logd and vmmgr run, a service CPU's, §7.8, nor one
+    where root runs trustd or, without service CPUs, a nicd), one vCPU
+    each with the sibling idle (latency), or two on the siblings
+    (density). Creation fails with `ENOSPC` when too few are free, taking
+    nothing. No other guest is placed, balanced or has its monitor on a
+    leased core while the VM lives; its own HVM monitor stays on its cores
+    (an idle sibling of a latency lease). A lease is pinned: no other
+    tenant shares its cores, so a move gains it nothing, and pinning keeps
+    its safe occupancy with no window where a destination is half taken.
+    Host code still runs there briefly (the balancer's reads, interrupts
+    of the host's own), as on any core. Shared guests are not compacted
+    to free whole cores for later leases.
+- **Initial placement** (`policy::place`, among `policy::candidates`)
+  fills the allowed threads of one physical core with the new guest's
+  vCPUs before the next, choosing the core least loaded relative to its
+  threads (each vCPU of a guest not stopped weighs one, a VMM two), ties
+  rotated per guest; within the core, a CPU without this guest's vCPUs,
+  then the least loaded. Only with more vCPUs than allowed threads do
+  they stack, evenly. The vCPUs are then numbered as x86 firmware numbers
+  CPUs, the first thread of every vCore before the second threads, so a
+  guest that does not know its topology, and fills its low vCPUs first,
+  spreads over cores before it pairs siblings.
 - **Balancing.** Each period vmmgr reads `SchedContext_Consumed` for both
-  SCs of every vCPU, over the measured interval (root work can delay a
-  period).
+  SCs of every vCPU of a running guest (and every VMM that can run), over
+  the measured interval (root work can delay a period), from CPU 0. The
+  vCPUs of a guest that is not running and VMMs that cannot run have not
+  run since their last read and are not read at all. Moves only
+  take a vCPU to CPUs its guest's policy allows, and a host where nothing
+  may move skips the search.
   - A vCPU is *busy* if it wanted at least half of its fair share among
     the vCPUs active on its core, which still counts a starved vCPU on a
     crowded core. What it wanted is what it used plus what it waited for
@@ -1966,10 +2012,40 @@ period, including its VMM's consumption.
   for what it makes for the guest (§10.3). Every size and address in a
   control request is range-checked before any arithmetic on it, and a
   request that fails half way gives back what it took.
-- x86_64 seL4 has 4096 ASIDs, 3584 of them (seven pools) vmmgr's, the
-  rest root's, and a guest holds 66: its kernel VSpace, 64 process
-  VSpaces and its VMM (74 with VT-x's EPT roots). That allows about 54
-  guests (48 with EPT roots); `MAX_GUESTS` is 64.
+- `MAX_GUESTS` is 128 (dom0 included), in root, vmmgr and memd alike:
+  guest ids, memd's CNode slots, the VMMs' log and serial lanes, trustd's
+  records, request pages and flags, and vmmgr's status pages (two) are
+  sized for it, and the scheduler's guest sets are `u128`. Static memory
+  grows (x86_64 debug build, against 64): root by 0.8 MiB of .data (its
+  guest and zombie tables) and 2.5 MiB of .bss (the VMMs' serial lanes,
+  1 MiB; the slot owner table, now `u16` for root's guests, zombies and
+  nicds, and zero-initialised so it moved from .data to .bss; the VMMs'
+  log lanes), vmmgr by 2.3 MiB of .data (its guest table, 41 KiB a guest)
+  and 1 MiB of .bss (scheduler samples, slot owner table), memd by 128 KiB
+  (`HP_HEADS`); root's image, which carries vmmgr's, by 3.6 MiB. trustd's
+  is unchanged; root gives it 128 more request pages (512 KiB).
+- vmmgr gets every ASID pool the kernel has but root's boot pool
+  (`vmmgr_asid_pools`), up to `l4h_host::vmmgr::MAX_ASID_POOLS`, 256: all
+  of C seL4's (8 on x86_64, 128 on AArch64), and of FL4's 2048 on x86_64
+  enough for 128 guests with 512-VSpace pools, so l4h never limits ASIDs
+  below the kernel. Root makes them when it starts vmmgr, 4 KiB each
+  (508 KiB on AArch64, 1 MiB on FL4 x86_64).
+  x86_64 C seL4 has 4096 ASIDs (8 pools of 512): 3584 of them (seven
+  pools) are vmmgr's, the rest root's. vmmgr counts a PV guest's VSpace
+  pool and 4 more (its kernel VSpace and VMM, and margin), 12 more with
+  VT-x's EPT roots: 68 (76) with the default pool of 64. At that size only
+  about 52 guests (47 with EPT roots) would fit, so a guest created with the
+  default pool (`CTL_VM_CREATE` `args[2]` 0) gets 64 only while that
+  leaves every other free guest id the ASIDs of a guest with
+  `MIN_DEFAULT_VSPACES` (8; its vCPU count if higher), and less once it
+  would not (`vmmgr::default_vspaces`). On x86_64 C seL4 with dom0's 64,
+  the first 35 guests after dom0 get 64 VSpaces (17 with EPT roots), one a
+  partial pool, and the rest 8, so all 127 others fit (with 2-vCPU guests:
+  `default_vspaces_shrink_before_asids_run_out`). A smaller pool only
+  costs the guest's processes refaults (§5, "VSpace pool"); an explicit
+  pool size is taken as it is and fails `ENOSPC` when it does not fit.
+  AArch64 C seL4 (127 pools for vmmgr) and FL4 (256) have ASIDs for 128
+  guests at the default.
 - Free root CNode slots are kept in a bitmap, so the slot ranges of vNIC
   ports and disk DMA buffers can be allocated again as ranges after
   destroy.
@@ -2011,6 +2087,68 @@ as integers like every host op. Root keeps the title until dom0 sets
 another or the host reboots, also while dom0 restarts; none restores
 "l4h". The op fails with `ENODEV` on a host without a dashboard. dom0 can
 draw nothing else on the screen.
+
+### 7.8 Service CPUs and MSI routing
+
+Root starts every blkd, netd and nicd, and before this every device MSI
+went to the partition's first CPU (`partition::msi_dest`, the BSP's APIC
+ID). On a 64- to 128-CPU host all I/O drivers and their interrupts then
+shared CPU 0 with root, memd, vmmgr, logd and whatever guest vCPUs landed
+there. Instead root reserves a few *service CPUs* (`service.rs`):
+
+- **Count.** `service_cpus` in `l4h.conf` (`L4H_SERVICE_CPUS` at build
+  time): a number, or `auto` (the default): none below 8 CPUs, then one
+  per 16 CPUs, from 1 to 4. At most 8, and at most half the physical
+  cores. `service_cpus=0` keeps the old placement on any host; hosts
+  below 8 CPUs, every QEMU test but the one below included, keep it by
+  default.
+- **Which.** The first thread of each of the last physical cores (the
+  topology of §7.3), one per core, never CPU 0's core. A service CPU takes
+  its whole core: the driver runs on the chosen thread, its SMT siblings
+  run neither another driver nor any guest (see Guests), so on an SMT2
+  host 4 service CPUs take 8 logical CPUs from guests. On x86 only, and
+  only CPUs whose APIC ID root read through CPUID on that CPU during the
+  topology visit and that is at most 254 (0xff is the xAPIC broadcast,
+  `service::MAX_MSI_APIC`): VT-d's IRTEs are in xAPIC format
+  (no EIME), AMD-Vi's in the 32-bit format (no XTEn/GA) and unremapped
+  MSIs carry 8 destination bits. A host without CPUID topology (flat)
+  gets none.
+- **Assignment.** Round-robin over the selection in a fixed order: netd,
+  then each disk controller's blkd as it starts at boot, then each NIC's
+  nicd at its first bind. The choice is made once and kept: blkd and netd
+  never restart, and a NIC keeps its CPU and MSI across nicd restarts and
+  rebinds (`Nic::place`). Without service CPUs blkd and netd stay on core
+  0 and the nicds spread over cores 1.. with their MSIs on CPU 0, as
+  before.
+- **MSI routing.** The device's MSI or MSI-X destination is the APIC ID
+  of its driver's CPU (`Iommu::msi_to`): in the MSI address without
+  remapping (`pci::msi_address_to`), in the IRTE with VT-d remapping, or
+  in the group's interrupt table entry with AMD-Vi. The kernel (seL4 or
+  FL4) handles an MSI vector on whichever core takes it, signals the
+  notification and ends it on that core's local APIC, so the interrupt
+  wakes the driver without a cross-core IPI. The I/O APIC entries root
+  remaps (`Vtd::ioapic_irq`), usbd (claimed rarely, mostly idle), logd's
+  virtio console and the inter-partition doorbells stay on the
+  partition's first CPU, and root, logd, memd and vmmgr stay on core 0.
+- **AArch64.** No service CPUs: the ITS LPIs and GICv2m SPIs root asks
+  for target core 0 (FL4's GetMSI and `IRQControl_GetTriggerCore` could
+  name another core, which is not wired up), so drivers stay where they
+  were.
+- **Guests.** vmmgr gets the set as `VmmgrConfig::service_cpus` (bit n:
+  CPU n) and keeps it in `HostInfo::service_cpus` (a `u128`): no guest
+  vCPU, VMM or HVM monitor is placed or balanced onto a service CPU's
+  physical core, its SMT siblings included, and no lease takes one
+  (`sched::host_policy`, §7.3); root logs the selection
+  (`l4h-root: N service CPU(s) of M asked`) and vmmgr the mask.
+
+A service CPU is shared by its drivers at `PRIO_SERVICE`, above every
+guest, as core 0 was; what changes is that they no longer queue behind
+root and vmmgr, and that guests placed elsewhere no longer take their
+interrupts. `tests/run-acstest.sh` checks the selection
+(`tests/service-cpus.rs`); `tests/run-vtdtest.sh --qemu` runs the NVMe
+block test and the network test with `service_cpus=1` under VT-d
+remapping, which puts blkd, netd and the nicd on CPU 3 of the 4 with
+their MSI-X remapped there.
 
 ---
 
@@ -2844,11 +2982,11 @@ firewalling belong in a VM.
   is driven by its own nicd: modern and legacy virtio-net, gVNIC, Amazon
   ENA, Intel X550, ConnectX-5 and Realtek RTL8125.
 - **vNICs.** Each vNIC is on one switch and appears as a separate `ethN`.
-  There are 48 guest ports in all. Guest vNICs have one RX/TX queue pair.
+  There are 256 guest ports in all. Guest vNICs have one RX/TX queue pair.
   A VMM processes at most 32 chains per RX or TX batch, counting malformed
   or empty chains too. Remaining work gets another IPC turn without a new
   kick, so a producer on another vCPU cannot keep a handler from returning.
-- **Switches and uplinks.** The API creates switches dynamically, up to 64
+- **Switches and uplinks.** The API creates switches dynamically, up to 272
   (one per guest port and uplink, of which there are 16); switches are not deleted. Each is an L2
   broadcast domain with its own learned MAC table. A physical NIC can be
   the uplink of one switch; a switch without one is internal. VLAN tags pass
@@ -2866,6 +3004,43 @@ firewalling belong in a VM.
   The shared counts wrap as `u32`; each producer and consumer also keeps
   its slot privately (`l4h_host::spsc`), advancing modulo the ring size.
   A counter wrap therefore preserves unread entries in the 24-slot rings.
+- **Port kicks.** netd's notification has one badge bit per group of 8
+  ports (`badges::netd::PORT`, bits 0-31; the uplinks' bit 48, the links'
+  52-58 and root's 62 are unchanged), not one per port, which had held
+  the ports to 48. A client (the VMM, or l4h-hvm) raises the kick word in
+  its own port page (`net::kick_port`, an atomic swap after the ring
+  index it published) and signals its group's bit only if the word was
+  clear. For each group bit it wakes with, netd swaps to zero the kick
+  word of every port of the group it serves (`net::take_kicks`) and
+  serves the ports whose words were raised; the word is cleared before
+  the port is served, so a kick during the service raises it again and
+  signals, and no wakeup is lost. A raised word netd has not taken means
+  it will (it is taken after the signal that raised it), so the client's
+  skipped signal is safe and saves a syscall per batch. A word is only a
+  hint: netd still checks the rings as before, a client writes only its
+  own port's word, and a signal costs netd one swap of each of the
+  group's 8 words: a busy port among idle ones costs 9 atomic
+  read-modify-writes a wakeup (the notification's and 8), where groups
+  of 64 cost 65; groups of 4 would need 64 badge bits, past the
+  uplinks'. A group is not a word of `PortSet`, which keeps a bit per
+  port in four 64-bit words. AddPort clears the word (a kick from before
+  netd served the port is served as one). The passes over the kicked ports
+  still start where the last pass's first served port left off
+  (`turns.rs`), over all 256, so high-numbered ports take their turns
+  first as low ones do. `tests/net-ports.rs` checks the interleavings,
+  concurrent clients in every group, the 9 read-modify-writes and the
+  fairness of passes.
+- **Publishing.** netd's counters (a word per port, uplink and rule,
+  over a thousand) are only reported by root, so netd does not write
+  `net::Published` on every pass of its loop: it polls its notification
+  first and publishes only before it waits (nothing signalled and nothing
+  deferred), after it served root's commands (before it signals root),
+  and otherwise once 10 ms of `host::ticks` have passed since it last did
+  (`publish.rs`); a client that keeps sending has kicked again by the end
+  of each pass, so its traffic publishes on the clock. An uplink's state, generation or
+  link, which root acts on, is published on the pass that changed it. A
+  netd kept busy thus publishes 100 times a second; an idle one has
+  published all it counted.
 - **Offloads.** Checksum and TSO metadata pass through in the virtio-net
   header. netd validates flags, checksum offsets and GSO type, including
   that a GSO frame is TCP over IPv4/IPv6 and that no checksum starts in
@@ -2895,11 +3070,19 @@ firewalling belong in a VM.
   the port and polls on its next turn, so it need not wait for a lost kick.
   Frames for an
   uplink without a free TX buffer wait in a per-NIC backlog (512 frames,
-  4 MiB). All backlogs share one pool of 2 KiB chunks, 16 MiB, fixed in
+  4 MiB). All backlogs share one pool of 2 KiB chunks, 16 MiB fixed in
   netd's image. The pool keeps 136 KiB for each backlog (two frames of any
   size), and a backlog takes more of the rest only while it holds no more
   of it than is left (`pool::Pool::push`): however many ports stall, each
-  other backlog keeps its reserve and a share of what remains. Only beyond
+  other backlog keeps its reserve and a share of what remains. The image's
+  pool has the reserves of the 16 uplinks and 48 guest ports, and 7.5 MiB
+  to share. For each port beyond 48 that exists at once, root maps 136 KiB
+  of fresh frames from netd's arena into the pool before it adds the port
+  (`AddPort`'s `pool`, `net::pool_grow_va`); NicAdd fails with `ENOMEM`,
+  before anything else is set up, if it cannot. That memory stays netd's
+  for good, as a port's page tables do: a host pays for the most ports it
+  has had (27.6 MiB more at 256), one with 48 or fewer nothing. netd
+  refuses a port its pool has no reserve for. Only beyond
   those bounds is a frame dropped, so a guest that stops reading costs
   nobody else more than that share. Dropping instead costs a TCP
   retransmission timeout per burst.
@@ -2945,7 +3128,10 @@ dom0's external IP, or owns a cloud alias IP outright.
   (`L4H_CTL_STEER_SET`) matches (IP, proto, port), where proto and port may
   be wildcards and a port needs TCP or UDP, and names one target port. The
   most specific rule wins: (IP, proto, port), then (IP, proto, \*), then
-  (IP, \*, \*). Up to 16 endpoints and 128 rules.
+  (IP, \*, \*). Up to 16 endpoints and 128 rules. An endpoint is on one of
+  the first 64 switches and a target one of the first 64 ports
+  (`net::MAX_STEER_SWITCHES`, `MAX_STEER_TARGETS`: netd's masks, and the
+  port mask `L4H_CTL_STEER_SET` takes); root refuses others.
 - **Inbound.** A frame on the endpoint's switch, from the peer to the
   endpoint MAC, that matches (dst IP, proto, dst port) and does not come
   from the target, goes to the target with the target's MAC as destination.
@@ -3424,6 +3610,24 @@ root restarts. Root and netd know no device kind. The design is issue
   domain), multiqueue, measuring dom0-loaded drivers and firmware into
   the attestation event log, and isolation groups and confinement on aarch64 (which has no
   IOMMU support).
+- **Not yet: several netds.** One netd switches every port, on one
+  thread. Sharding it would give each instance a set of switches (a
+  switch never spans instances: its FDB, flooding and steering stay in
+  one address space): root would pick the instance when it creates a
+  switch, spawn each as a component of its own (`KIND_NETD`, its own
+  mailbox, `Published`, port and uplink VA ranges, and CNode), and route
+  `AddPort`, `AttachUplink` and steering commands by the switch's
+  instance; a port's kick and done capabilities name its instance's
+  notification, so the guest ABI and the port page do not change. An
+  uplink stays on one switch and hence one instance. Steering between
+  switches of different instances (an endpoint on one, a target on
+  another) would need a channel between them, like a link (§11.4), or
+  the rule is refused; so would a bonded dom0's two uplink switches,
+  which would be kept together. CPU placement of the instances is the
+  spawn context's (`HostInfo::spawn_context`). Not done: the port
+  groups above already lift the port limit, and splitting the frame
+  pool, the steering tables and root's per-netd state is more change than
+  one thread's throughput has needed so far.
 
 ### 9.4 Console and other devices
 
@@ -3494,7 +3698,8 @@ Common behaviour:
   apart; root logs each device's shared requester at attach. Other groups
   stay isolated.
 - **Interrupt remapping** (`iommu_intremap`, on by default). Each entry
-  permits exactly one vector, delivered to APIC ID 0: AMD-Vi gives each
+  permits exactly one vector, delivered to one APIC ID (the partition's
+  first CPU, or the driver's service CPU, §7.8): AMD-Vi gives each
   group its own table, and VT-d has one table per remapping unit whose
   entries each also name one requester ID. The common `Iommu::msi` interface returns the MSI address and
   data: VT-d puts the table index in the remappable MSI address, AMD-Vi in
@@ -4149,8 +4354,10 @@ one way to do each part of it:
   the space's constant; there are no other names for them. The guest
   vCPUs' badges are the guest ABI's (`L4H_BADGE_*`). memd's timer moved
   from bit 0 to bit 40 when its space was declared (bit 0 lay in the VMMs'
-  guest field), and trustd's kick shares guest 63's bit with the relay
-  (`trust::RELAY_BADGE`) by design, as one range.
+  guest field), and trustd's kick bits are shared by design, as one range:
+  guest g signals bit `g % 64` (`trust::kick_bit`), so guests g and g + 64
+  share one, and the relay (`trust::RELAY_BADGE`) shares bit 63 with
+  guests 63 and 127; trustd looks at every guest of a bit it sees.
 - **Protocols.** Every request one component makes of another is a call
   of a protocol (`protocol!`): its label, typed arguments and reply
   (`wire::Wire`: integers that reject a word too wide instead of
@@ -4764,7 +4971,8 @@ The chain has four links.
      in the host TCB for this: whoever builds a guest can make it run
      anything.
    - vmmgr passes the digest to root (`TRUST_REGISTER`), which writes
-     {instance, RAM, vCPUs, dom0, digest} into a registry page that trustd
+     {instance, RAM, vCPUs, dom0, digest} into a registry (two pages, a
+     64-byte record per guest id) that trustd
      maps read-only, once per guest (a second registration is `EEXIST`): a
      running guest's record never changes, and its instance, written last,
      never reads as 0 before the guest is destroyed. Root writes a record
@@ -5043,8 +5251,8 @@ runs the secondary's ActivateCredential calls (the relay):
 - **Transport.** trustd writes a request into a relay page it shares with
   root and calls root (`root::call::relay`), which sends it over the control
   channel (`MSG_TPM_REQUEST`); the other root writes it into the sender's
-  inbox slot there and kicks trustd (badge bit 63, also guest 63's kick,
-  which is only a hint). Answers go back as `MSG_TPM_REPLY`. Channels
+  inbox slot there and kicks trustd (badge bit 63, also guests 63's and
+  127's kick, which is only a hint). Answers go back as `MSG_TPM_REPLY`. Channels
   never wait and can lose messages, so a request carries an id and is sent
   again every second (key) or five seconds (ActivateCredential) until its
   answer comes, for at most two minutes or 20 s; partition 0 answers a
@@ -5665,7 +5873,20 @@ injects these failures in a host built with `L4H_TEST_INJECT=1`;
     `vmlinux`, plus `l4h-hvm.elf` on aarch64), with the source commit in
     `fl4-revision`;
   - `l4h-attest.py`, the attestation verifier (§10.2);
-  - `l4h-manual.pdf`, the user manual.
+  - `l4h-manual.pdf`, the user manual;
+  - `manifest.json` (`tools/release-manifest.py`): every artifact above,
+    grouped by architecture (`x86_64`, `aarch64`, `any`), with its kind
+    (`efi`, `bios`, `dom0`, `debug`, `attest-verifier`, `manual`), kernel
+    variant where it has one, SHA-256 and size, and the release's version
+    and `SOURCE_DATE_EPOCH` (sorted keys, no other time; `SHA256SUMS` lists
+    it too, so `tools/check-reproducible.sh` compares it). The installer
+    verifies what it fetches against it (`--manifest`, or `manifest.json`
+    in `--artifacts`) and `SHA256SUMS`, whichever it has, refusing a
+    downloaded manifest of another version. `tools/install.sh` verifies
+    against `SHA256SUMS` alone, which already covers `manifest.json`, so
+    releases with and without it install alike; the x86_64 dom0 package's
+    `install/install.py` is the installer and updater. Downstream image
+    builders verify artifacts by it instead of a hash table of their own.
 - **Version.** Host builds use `L4H_VERSION` when set, otherwise `git
   describe --tags --match 'v*' --always --dirty`, or `unknown` without Git
   metadata; release builds set it to the tag. `l4hctl version` appends the
@@ -5896,7 +6117,7 @@ tables, devices and the shared pages another partition writes.
 
 **Boot shim.** `boot/l4h-mkshim` (built with `tools/build-mkshim.sh`) is a
 freestanding multiboot1/multiboot2 image that GRUB (or QEMU's `-kernel`)
-loads at 272 MiB with these modules, each named by its last word:
+loads at 528 MiB with these modules, each named by its last word:
 `kernel-s0` … `kernel-s7`, `l4h-root`, `l4h-mk.conf`, and `guest-kernel`,
 `guest-sdk`, `dom0-initrd`, `l4h-config` for every partition, where
 `pN:ROLE` replaces ROLE for partition N. It runs once on the boot CPU:
@@ -5920,14 +6141,33 @@ partition's `/l4h/pN/dom0/initrd` and `/l4h/pN/l4h.conf` (or the shared
 `/l4h/dom0/initrd` and `/l4h/l4h.conf`). `tools/build-efi.sh` builds the
 shim into every shipped UEFI application. The installer's `--partitions
 N` (UEFI only) writes a NUMA-aligned `l4h-mk.conf` that gives each other
-partition an NVMe controller and a NIC of its own; their dom0s need their
-own `pN/` files.
+partition an NVMe controller and a NIC of its own, from its nodes where it
+can; their dom0s need their own `pN/` files. With at least as many NUMA
+nodes (with CPUs) as partitions, each partition takes a contiguous run of
+whole nodes (`node:0,1`), so that every node's CPUs are in one: of the
+runs that keep every partition within `split::MAX_CPUS` CPUs and
+`split::MAX_NODES` nodes, the one whose largest partition has the fewest
+CPUs (nodes of 32, 32 and 64 CPUs in two partitions are `node:0,1` and
+`node:2`), the earlier partitions smaller on a tie; with fewer, the
+shim's even shares. It refuses a split that would give a partition more
+CPUs or nodes than that, naming a `--partitions` that fits, and more
+partitions than CPUs. It counts the CPUs as the shim does, from the
+release's own `l4hctl mk-check --cpus`: every CPU the MADT enables, by
+SRAT proximity domain (the namespace of `node:`), with the limits, so
+that a CPU Linux keeps offline (`nosmt`) is counted, as the shim will
+boot it. Linux's node numbers are its own: a PCI device's `numa_node`
+reaches a domain through the APIC IDs of Linux's CPUs on that node. It
+then has the same `mk-check` check the generated file (`--xapic` for
+the xAPIC variants), with `--check` and again before writing anything,
+and refuses with its words: the rules of the split itself (whole cores,
+the boot CPU, APIC IDs) are the shim's alone.
 
 **Configuration.** `/l4h/l4h-mk.conf`, `key = value` lines:
 
 ```
 partitions = 2               # 1..8
-p0.cpus = node:0             # or: 4 (count), 0-15 (CPU numbers), apic:0,2,4
+p0.cpus = node:0             # or: node:0,2 (nodes), 4 (count), 0-15 (CPU
+                             # numbers), apic:0,2,4; at most 64 CPUs
 p0.mem  = 60G                # partition 0 takes the rest by default
 p1.cpus = node:1
 p1.mem  = 64G                # others: an even share by default
@@ -5963,7 +6203,45 @@ or buses between), the shim uses the first and warns that the buses only
 the others decode are left out, their functions in no partition. It never
 reads or writes configuration space outside its window's buses.
 
-**CPUs.** Each partition's MADT lists only its own LAPIC/x2APIC entries,
+**CPUs.** `pN.cpus` lists CPUs (a range, NUMA nodes, at most 32, or APIC
+IDs) or counts them; a partition without it gets an even share of what
+the others leave, the boot CPU's core first, then in APIC ID order. CPUs
+go to partitions in whole physical cores: each partition's root learns
+its topology from CPUID on its own CPUs only (§7.3), so a partition
+holding one SMT thread of a core would take it for a whole core, and its
+vmmgr would lease it as one no other code runs on while the sibling ran
+another partition. The shim takes a CPU's core from its APIC ID without
+the thread bits, by the boot CPU's SMT width (CPUID 1F or 0B at the SMT
+level, else AMD's 8000_001E threads per core, as `l4h-task`'s topology
+reads them; `split::smt_shift`). Even shares are in cores, the first such
+partitions one core more each until none is left over; a count must be a
+whole number of cores from where it starts (`p1.cpus = 3` on two-thread
+cores is refused), and a list must name every thread of each core it
+names (`CPU x and its SMT sibling CPU y are in p0 and p1`). Without an
+SMT width, or on a hybrid CPU (CPUID 07H EDX[15]: its other cores may
+have another width), the shim boots each CPU as its own core and warns
+that core ownership is unverified. Only a shim that read the width sets
+`FLAG_WHOLE_CORES` in the descriptors (or that runs one partition); a
+partition without it, from such a shim or an older one, is taken by root
+to share cores with another (`partition::cores_unverified`), and its
+vmmgr refuses whole-core SMT policies (§7.3). It refuses a partition of no CPU (a list or count
+of none, or fewer cores left than partitions to share them). A partition
+has at most `split::MAX_CPUS` CPUs: its seL4 starts no more than
+`KernelMaxNumNodes` (64), which `split.rs` reads from
+`kernel/configs/l4h-x86_64.cmake` as it compiles, so the shim refuses a
+partition listed, counted or shared beyond that rather than leave the
+rest halted in no partition; a machine of more CPUs per partition needs
+more partitions or `pN.cpus`.
+
+The split is one source, `tools/l4hctl/src/split.rs` (`split::split`:
+lists, cores, counts and shares, the boot CPU, first CPUs, APIC IDs),
+BSD-2-Clause and `core` only: the shim includes it by path, and
+`l4hctl mk-check` applies it from native Linux to the MADT and SRAT
+`/sys/firmware/acpi/tables` shows, with the SMT width from CPUID on the
+CPU it runs on and Linux's CPU 0 as the boot CPU (the CPU the firmware
+started, as at the shim's boot). Where Linux does not show CPU 0's APIC
+ID, `mk-check` lays the split out as if the MADT's first CPU booted but
+leaves where the boot CPU lands to the shim, saying so. Each partition's MADT lists only its own LAPIC/x2APIC entries,
 its first CPU first, so seL4 starts exactly those. Partition 0 keeps the
 interrupt source overrides and the PCAT_COMPAT flag; the others have none
 and use MSI/MSI-X only. Every partition keeps the I/O APIC entries: the
@@ -5972,14 +6250,25 @@ page out of user device memory (patch 0046, FL4) and know of it only from
 the MADT. Root programs every MSI (and IRTE) for
 the partition's first CPU (`partition::msi_dest`): the boot CPU in
 partition 0, the one with the lowest APIC ID in the others. MSI addresses
-and the IRTEs root writes have 8-bit destinations, so the shim refuses a
-partition whose first CPU has an APIC ID above 255.
+and the IRTEs root writes have 8-bit destinations, 0xff the xAPIC
+broadcast, so the shim and `l4hctl mk-check` refuse a partition whose
+first CPU has an APIC ID of 255 or more (`split::MAX_MSI_APIC`). Its other
+CPUs may have any APIC ID under the generic (x2APIC) kernels; seL4 built
+for xAPIC (the xapic-nopcid and skim-xapic-nopcid variants) sends its
+INIT/STARTUP IPIs with the 8-bit xAPIC destination, so it cannot start a
+CPU whose ID needs more (the MADT lists those in x2APIC entries) and
+starts none above 254 (`split::MAX_XAPIC_APIC`). Each variant's shim is
+built with its slot kernels' local APIC mode (`tools/build-mkshim.sh`,
+`split::xapic_mode`) and refuses such a CPU in any partition for the
+xAPIC variants at boot, as `mk-check --xapic` and the installer do
+before.
 
 **Memory.** seL4 x86_64 is linked at a physical address: kernel *k* is
-built for slot *k* at 16 MiB + *k* × 32 MiB (`L4H_KERNEL_SLOT`), where root's
-image follows it. Each partition's RAM is its slot, a low chunk below 4 GiB
+built for slot *k* at 16 MiB + *k* × 64 MiB (`L4H_KERNEL_SLOT`), where root's
+image follows it; the shim refuses to boot a kernel and root image that
+overrun their slot (they would run into the next partition's kernel). Each partition's RAM is its slot, a low chunk below 4 GiB
 for its modules (seL4 loads root above them and copies them again), and
-its share of the rest, carved from its CPUs' NUMA node where it can. Its
+its share of the rest, carved from its CPUs' NUMA nodes where it can. Its
 multiboot2 memory map lists only its own RAM as available; everyone else's
 RAM, and a shared region the shim keeps (8 MiB of IOMMU state, 8 MiB of
 per-partition blocks, and the channels), are reserved. RAM above 512 GiB
@@ -6693,7 +6982,7 @@ machine and guests of 256–512 MiB.
 | `tests/run-novtxtest.sh` | builds the host and Linux guest with `KernelVTX=OFF` headers and boots the guest self-test with 1 and 4 vCPUs; Linux KVM stays disabled and root never probes a VCPU object |
 | `tests/run-fl4test.sh` | builds the pinned public FL4 revision (or a frozen `L4H_FL4_SOURCE` override); tests 1- and 4-vCPU Linux with VMX/SVM hidden, 4-vCPU disk I/O, networking and balloon reporting; `L4H_RELEASE=1` also checks the ABI and guest build SDK; tests KVM inside 1- and 4-vCPU Linux guests when host nesting is available (`L4H_FL4_KVM=1` requires it, `0` skips it) |
 | `tests/run-flagstest.sh` | focused flags-only boot: console/display seals, kernel taints, userspace gates and instance reuse, on either architecture |
-| `tests/run-acstest.sh` | PCIe ACS setup against a model of configuration space: implemented bits only, firmware bits kept, bits that do not stick, hostile capability lists, read-only checks; ECAM window block planning |
+| `tests/run-acstest.sh` | PCIe ACS setup against a model of configuration space: implemented bits only, firmware bits kept, bits that do not stick, hostile capability lists, read-only checks; ECAM window block planning; service CPU selection (§7.8) |
 | `tests/run-trusttest.sh` | taint/seal permissions, atomic gates, instances, seqlock snapshots and verifier policy |
 | `tests/run-alloctest.sh` | host allocator growth under fragmentation, reclaim, fixed-container panic safety and memd grant validation |
 | `tests/run-devicetest.sh [--qemu]` | console ordering, bounded sequence gaps, cursor wrap, draining and writer wakeups; endpoint fairness and malformed replies; bounded VMM network batches; VMM CPU accounting, caps and priority protection; checked wiring cannot be replaced; memory-hotplug completion and timed retry scheduling; USB attachment failures and DMA ownership on failed halt/disable; control completions after manager failure; block replies across nested calls; host log wraparound and concurrent writers; with QEMU, hypercalls under continuous console output and VMM priority enforcement |

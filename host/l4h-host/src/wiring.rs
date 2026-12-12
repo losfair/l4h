@@ -115,13 +115,15 @@ pub enum At {
 }
 
 /// The badge: one value, a value with a field (instance i: base |
-/// field.put(i)), or one bit of a range of signals (instance i: the
-/// range's bit i).
+/// field.put(i)), one bit of a range of signals (instance i: the range's
+/// bit i), or one bit a group of instances shares (instance i: the
+/// range's bit i / n, Group(range, n)).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Badge {
     Fixed(u64),
     Field(u64, Bits),
     Bit(Bits),
+    Group(Bits, usize),
 }
 
 impl Badge {
@@ -130,6 +132,7 @@ impl Badge {
             Badge::Fixed(b) => b,
             Badge::Field(base, f) => base | f.put(i as u64),
             Badge::Bit(r) => r.nth(i),
+            Badge::Group(r, n) => r.nth(i / n),
         }
     }
 
@@ -138,7 +141,7 @@ impl Badge {
         match self {
             Badge::Fixed(b) => b,
             Badge::Field(base, f) => base | f.mask(),
-            Badge::Bit(r) => r.mask(),
+            Badge::Bit(r) | Badge::Group(r, _) => r.mask(),
         }
     }
 }
@@ -333,7 +336,7 @@ const fn shared(e: Edge) -> Edge {
 }
 
 use At::{Bound, Chosen, Fault as AtFault, Slots};
-use Badge::{Bit, Field, Fixed};
+use Badge::{Bit, Field, Fixed, Group};
 use Object::{Endpoint, Kick, Notification, Vcpu};
 use Party::*;
 use Rights::{Bind, Call, Fault, KeeperFault, Post, Signal};
@@ -438,11 +441,11 @@ const VMM_KICKS: At = Slots(crate::VMM_KICK_SLOT_BASE, crate::MAX_GUEST_DEVICES)
 pub const VMM_BLKD_KICK: E<p::Vmm, p::Blkd, o::Notification> = E::new(shared(edge("VMM_BLKD_KICK", Vmm, VMM_KICKS, Blkd, Notification, Signal,
     Fixed(badges::blkd::KICK), 1, Root, "a disk channel has requests (in its device's kick slot)")));
 pub const VMM_NETD_KICK: E<p::Vmm, p::Netd, o::Notification> = E::new(shared(edge("VMM_NETD_KICK", Vmm, VMM_KICKS, Netd, Notification, Signal,
-    Bit(badges::netd::PORT), net::MAX_PORTS, Root, "port p has frames to send (in its device's kick slot)")));
+    Group(badges::netd::PORT, net::PORT_GROUP), net::MAX_PORTS, Root, "port p has frames to send or freed room, in its kick word (in its device's kick slot)")));
 pub const HVM_BLKD_KICK: E<p::Hvm, p::Blkd, o::Notification> = E::new(shared(edge("HVM_BLKD_KICK", Hvm, VMM_KICKS, Blkd, Notification, Signal,
     Fixed(badges::blkd::KICK), 1, Root, "a disk channel has requests (in its device's kick slot; root mints it for the guest's VMM)")));
 pub const HVM_NETD_KICK: E<p::Hvm, p::Netd, o::Notification> = E::new(shared(edge("HVM_NETD_KICK", Hvm, VMM_KICKS, Netd, Notification, Signal,
-    Bit(badges::netd::PORT), net::MAX_PORTS, Root, "port p has frames to send (in its device's kick slot)")));
+    Group(badges::netd::PORT, net::PORT_GROUP), net::MAX_PORTS, Root, "port p has frames to send or freed room, in its kick word (in its device's kick slot)")));
 pub const GUEST_USBD_KICK: E<p::Guest, p::Usbd, o::Notification> = E::new(shared(edge("GUEST_USBD_KICK", Guest, Chosen, Usbd, Notification, Signal,
     Fixed(badges::usbd::KICK), 1, Root, "the guest's USB queues have requests (in its device CNode, passed on by vmmgr)")));
 pub const BLKD_VMM_DONE: E<p::Blkd, p::Vmm, o::Notification> = E::new(shared(edge("BLKD_VMM_DONE", Blkd, Slots(blk::BLKD_SLOT_CLIENT_DONE, blk::MAX_CLIENTS), Vmm,
@@ -480,11 +483,11 @@ pub const NETD_LINK_RING: E<p::Netd, p::Root, o::Notification> = E::new(edge("NE
 
 // ---- Attestation.
 pub const GUEST_TRUSTD: E<p::Guest, p::Trustd, o::Kick> = E::new(shared(edge("GUEST_TRUSTD", Guest, Chosen, Trustd, Kick, Signal,
-    Bit(badges::trustd_kick::GUEST), trust::MAX_RECORDS, Root, "guest g made a request in its attestation page")));
+    Bit(badges::trustd_kick::GUEST), trust::KICK_BITS, Root, "guest g made a request in its attestation page (instance trust::kick_bit(g))")));
 pub const HVM_TRUSTD: E<p::Hvm, p::Trustd, o::Kick> = E::new(shared(copy(edge("HVM_TRUSTD", Hvm, Slots(hvm::SLOT_TRUSTD_KICK, 1), Trustd, Kick, Signal,
-    Bit(badges::trustd_kick::GUEST), trust::MAX_RECORDS, Root, "HVM guest g's attestation port took a request (GUEST_TRUSTD's copy, which vmmgr passes on)"), "GUEST_TRUSTD")));
+    Bit(badges::trustd_kick::GUEST), trust::KICK_BITS, Root, "HVM guest g's attestation port took a request (GUEST_TRUSTD's copy, which vmmgr passes on)"), "GUEST_TRUSTD")));
 pub const ROOT_TRUSTD_RELAY: E<p::Root, p::Trustd, o::Kick> = E::new(shared(edge("ROOT_TRUSTD_RELAY", Root, Chosen, Trustd, Kick, Signal,
-    Fixed(trust::RELAY_BADGE), 1, Root, "another partition's trustd answered or asked, or root's timer while trustd waits (trust::Status::wake; guest 63's bit too)")));
+    Fixed(trust::RELAY_BADGE), 1, Root, "another partition's trustd answered or asked, or root's timer while trustd waits (trust::Status::wake; guests 63's and 127's bit too)")));
 
 // ---- vmmgr, the VMMs and the guests.
 pub const GUEST_CTL: E<p::Guest, p::Vmmgr, o::Notification> = E::new(edge("GUEST_CTL", Guest, Chosen, Vmmgr, Notification, Signal,
@@ -815,6 +818,8 @@ const fn check(edges: &[Edge]) -> Result<(), &'static str> {
     while i < edges.len() {
         let e = &edges[i];
         let last = e.instances - 1;
+        // Every instance's bit is in its range (Bits::nth).
+        let _ = e.badge.at(last);
         match e.rights {
             Rights::Call => {
                 if !accepts(e.target, e.object, e.badge.at(0)) || !accepts(e.target, e.object, e.badge.at(last)) {
@@ -873,7 +878,7 @@ const fn has_badge(e: &Edge, x: u64) -> bool {
     match e.badge {
         Badge::Fixed(b) => b == x,
         Badge::Field(base, f) => x & !f.mask() == base && f.get(x) < e.instances as u64,
-        Badge::Bit(r) => x & !r.mask() == 0 && x.count_ones() == 1,
+        Badge::Bit(r) | Badge::Group(r, _) => x & !r.mask() == 0 && x.count_ones() == 1,
     }
 }
 
@@ -895,7 +900,7 @@ const fn field_mask(b: Badge) -> u64 {
     match b {
         Badge::Fixed(_) => 0,
         Badge::Field(_, f) => f.mask(),
-        Badge::Bit(r) => r.mask(),
+        Badge::Bit(r) | Badge::Group(r, _) => r.mask(),
     }
 }
 

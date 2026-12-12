@@ -8,7 +8,12 @@ mod topology;
 #[path = "../host/l4h-vmmgr/src/sched/budget.rs"]
 mod budget;
 
-use policy::{Action, Sample, choose, swap_moves};
+use policy::{Action, Sample, Smt, choose, swap_moves};
+/// The host's guests (l4h_host::memd::MAX_GUESTS), which policy.rs takes
+/// from the module that builds it.
+const MAX_GUESTS: usize = 128;
+/// Every guest may use every CPU (policy::choose's `allowed`).
+const ALL: [u128; MAX_GUESTS] = [u128::MAX; MAX_GUESTS];
 /// No VMM load on any CPU (policy::choose's `vmm_load`).
 const NO_VMM: [u64; topology::MAX_CPUS] = [0; topology::MAX_CPUS];
 use topology::Topology;
@@ -180,10 +185,16 @@ fn vcores(t: &Topology, mut s: Vec<Sample>) -> Vec<Sample> {
 
 /// Apply `a` as sched.rs does; the `(src, dst)` CPUs of the moved vCPUs.
 fn apply(t: &Topology, s: &mut [Sample], a: Action) -> Vec<(usize, usize)> {
+    apply_in(t, s, a, &ALL)
+}
+
+/// `apply`, each guest's moves within its `allowed` CPUs.
+fn apply_in(t: &Topology, s: &mut [Sample], a: Action, allowed: &[u128; MAX_GUESTS]) -> Vec<(usize, usize)> {
     let mut moves = Vec::new();
     match a {
         Action::IntraCore { guest, vcpu, dst, .. } => moves.push((guest, vcpu, dst)),
-        Action::VcoreSwap { guest, ps, pd } => swap_moves(t, s, PERIOD, &NO_VMM, guest, ps, pd, |v, dst| moves.push((guest, v, dst))),
+        Action::VcoreSwap { guest, ps, pd } =>
+            swap_moves(t, s, PERIOD, &NO_VMM, guest, allowed[guest], ps, pd, |v, dst| moves.push((guest, v, dst))),
     }
     let mut cpus = Vec::new();
     for (g, v, dst) in moves {
@@ -195,7 +206,7 @@ fn apply(t: &Topology, s: &mut [Sample], a: Action) -> Vec<(usize, usize)> {
 }
 
 fn step(t: &Topology, s: &[Sample]) -> Option<(usize, usize)> {
-    let a = choose(t, s, PERIOD, &NO_VMM)?;
+    let a = choose(t, s, PERIOD, &NO_VMM, &ALL)?;
     let mut copy: Vec<_> = s.iter().map(|x| Sample { ..*x }).collect();
     let moved = apply(t, &mut copy, a);
     assert_eq!(moved.len(), 1, "{a:?}");
@@ -225,21 +236,21 @@ fn busy_smt_siblings_use_an_idle_physical_core() {
 fn one_busy_vcpu_per_physical_core_stays_put() {
     let t = Topology::from_ids(&[0, 0, 1, 1]);
     let s = [vcpu(0, 0, 0, PERIOD), vcpu(1, 0, 2, PERIOD)];
-    assert_eq!(choose(&t, &s, PERIOD, &NO_VMM), None);
+    assert_eq!(choose(&t, &s, PERIOD, &NO_VMM, &ALL), None);
 }
 
 #[test]
 fn all_threads_busy_and_balanced_stay_put() {
     let t = Topology::from_ids(&[0, 0, 1, 1]);
     let s: Vec<_> = (0..4).map(|cpu| vcpu(cpu, 0, cpu, PERIOD)).collect();
-    assert_eq!(choose(&t, &s, PERIOD, &NO_VMM), None);
+    assert_eq!(choose(&t, &s, PERIOD, &NO_VMM, &ALL), None);
 }
 
 #[test]
 fn balance_within_a_physical_core_when_no_spare_core() {
     let t = Topology::from_ids(&[0, 0, 1, 1]);
     let s = [vcpu(0, 0, 0, PERIOD / 2), vcpu(1, 0, 0, PERIOD / 2), vcpu(2, 0, 2, PERIOD), vcpu(3, 0, 3, PERIOD)];
-    assert!(matches!(choose(&t, &s, PERIOD, &NO_VMM), Some(Action::IntraCore { src: 0, dst: 1, .. })));
+    assert!(matches!(choose(&t, &s, PERIOD, &NO_VMM, &ALL), Some(Action::IntraCore { src: 0, dst: 1, .. })));
 }
 
 #[test]
@@ -254,9 +265,9 @@ fn cooldown_vcpus_are_counted_but_not_moved() {
     let t = Topology::from_ids(&[0, 0, 1, 1]);
     let mut s = [vcpu(0, 0, 0, PERIOD), vcpu(1, 0, 1, PERIOD)];
     s[0].movable = false;
-    assert_eq!(choose(&t, &s, PERIOD, &NO_VMM), Some(Action::VcoreSwap { guest: 1, ps: 0, pd: 2 }));
+    assert_eq!(choose(&t, &s, PERIOD, &NO_VMM, &ALL), Some(Action::VcoreSwap { guest: 1, ps: 0, pd: 2 }));
     s[1].movable = false;
-    assert_eq!(choose(&t, &s, PERIOD, &NO_VMM), None);
+    assert_eq!(choose(&t, &s, PERIOD, &NO_VMM, &ALL), None);
 }
 
 #[test]
@@ -264,9 +275,9 @@ fn equivalent_destinations_prefer_moving_a_vcore_to_swapping_it() {
     let t = Topology::from_ids(&[0, 0, 1, 1, 2, 2]);
     // Only guest 0 may move; trading places with its idle vCore on core 1
     // would gain as much as taking the empty core 2.
-    let mut s = vcores(&t, vec![vcpu(0, 0, 0, PERIOD), vcpu(1, 0, 1, PERIOD), vcpu(0, 1, 2, 0)]);
-    s[1].movable = false;
-    assert_eq!(choose(&t, &s, PERIOD, &NO_VMM), Some(Action::VcoreSwap { guest: 0, ps: 0, pd: 4 }));
+    let mut s = vcores(&t, vec![vcpu(0, 0, 0, PERIOD), vcpu(0, 1, 2, 0), vcpu(1, 0, 1, PERIOD)]);
+    s[2].movable = false;
+    assert_eq!(choose(&t, &s, PERIOD, &NO_VMM, &ALL), Some(Action::VcoreSwap { guest: 0, ps: 0, pd: 4 }));
     assert_eq!(step(&t, &s), Some((0, 4)));
 }
 
@@ -277,7 +288,7 @@ fn lightly_loaded_targets_and_flat_topology_keep_working() {
     assert_eq!(step(&t, &s), Some((0, 1)));
     let mut full = s;
     full[2].used = PERIOD;
-    assert_eq!(choose(&t, &full, PERIOD, &NO_VMM), None);
+    assert_eq!(choose(&t, &full, PERIOD, &NO_VMM, &ALL), None);
 }
 
 #[test]
@@ -286,10 +297,10 @@ fn starved_busy_vcpus_count_and_low_caps_do_not_trigger_migration() {
     let s: Vec<_> = (0..10).map(|g| vcpu(g, 0, 0, PERIOD / 10)).collect();
     assert_eq!(step(&t, &s), Some((0, 1)));
     let capped = [vcpu(0, 0, 0, PERIOD / 10), vcpu(1, 0, 0, PERIOD / 10)];
-    assert_eq!(choose(&t, &capped, PERIOD, &NO_VMM), None);
-    assert_eq!(choose(&t, &s, 0, &NO_VMM), None);
-    assert_eq!(choose(&Topology::flat(1), &[vcpu(0, 0, 0, PERIOD)], PERIOD, &NO_VMM), None);
-    assert_eq!(choose(&t, &[], PERIOD, &NO_VMM), None);
+    assert_eq!(choose(&t, &capped, PERIOD, &NO_VMM, &ALL), None);
+    assert_eq!(choose(&t, &s, 0, &NO_VMM, &ALL), None);
+    assert_eq!(choose(&Topology::flat(1), &[vcpu(0, 0, 0, PERIOD)], PERIOD, &NO_VMM, &ALL), None);
+    assert_eq!(choose(&t, &[], PERIOD, &NO_VMM, &ALL), None);
 }
 
 /// Two PV guests spinning on one CPU, which seL4 divided 84:16 (measured,
@@ -305,13 +316,13 @@ fn a_vcpu_starved_below_half_its_share_is_busy_by_what_it_waited() {
         s[1].wanted = wanted;
         vcores(&t, s.into())
     };
-    assert_eq!(choose(&t, &split(PERIOD * 16 / 100), PERIOD, &NO_VMM), None);
+    assert_eq!(choose(&t, &split(PERIOD * 16 / 100), PERIOD, &NO_VMM, &ALL), None);
     let s = split(PERIOD);
-    assert!(matches!(choose(&t, &s, PERIOD, &NO_VMM), Some(Action::VcoreSwap { ps: 0, pd: 2, .. })));
+    assert!(matches!(choose(&t, &s, PERIOD, &NO_VMM, &ALL), Some(Action::VcoreSwap { ps: 0, pd: 2, .. })));
     // More than the period, or less than the use (a guest's idle counters
     // are its own to write): the period, and the use.
-    assert!(choose(&t, &split(u64::MAX), PERIOD, &NO_VMM).is_some());
-    assert_eq!(choose(&t, &split(0), PERIOD, &NO_VMM), None);
+    assert!(choose(&t, &split(u64::MAX), PERIOD, &NO_VMM, &ALL).is_some());
+    assert_eq!(choose(&t, &split(0), PERIOD, &NO_VMM, &ALL), None);
 }
 
 /// A wait on a CPU with time to spare is not demand: a vCPU that used 10%
@@ -321,11 +332,11 @@ fn a_wait_on_a_cpu_with_time_to_spare_does_not_make_a_vcpu_busy() {
     let t = Topology::from_ids(&[0, 0, 1, 1]);
     let mut s = vcores(&t, vec![vcpu(0, 0, 1, PERIOD * 40 / 100), vcpu(1, 0, 1, PERIOD * 10 / 100)]);
     s[1].wanted = PERIOD;
-    assert_eq!(choose(&t, &s, PERIOD, &NO_VMM), None);
+    assert_eq!(choose(&t, &s, PERIOD, &NO_VMM, &ALL), None);
     // The same vCPU beside one that used the rest of the CPU waited for it.
     s[0].used = PERIOD * 88 / 100;
     s[0].wanted = s[0].used;
-    assert!(matches!(choose(&t, &s, PERIOD, &NO_VMM), Some(Action::VcoreSwap { ps: 0, pd: 2, .. })));
+    assert!(matches!(choose(&t, &s, PERIOD, &NO_VMM, &ALL), Some(Action::VcoreSwap { ps: 0, pd: 2, .. })));
 }
 
 #[test]
@@ -345,11 +356,11 @@ fn a_busy_vcore_trades_places_with_the_guests_idle_one_as_a_whole() {
     // busy vCPU, and an idle vCore on core 2. Core 4 runs two busy vCPUs
     // of guest 2, so core 2 is the only gain.
     let t = Topology::from_ids(&[0, 0, 1, 1, 2, 2]);
-    let s = vec![vcpu(0, 0, 0, PERIOD / 2), vcpu(0, 1, 1, PERIOD / 2), vcpu(1, 0, 0, PERIOD / 2),
-        vcpu(0, 2, 2, 0), vcpu(0, 3, 3, 0), vcpu(2, 0, 4, PERIOD), vcpu(2, 1, 5, PERIOD)];
+    let s = vec![vcpu(0, 0, 0, PERIOD / 2), vcpu(0, 1, 1, PERIOD / 2), vcpu(0, 2, 2, 0), vcpu(0, 3, 3, 0),
+        vcpu(1, 0, 0, PERIOD / 2), vcpu(2, 0, 4, PERIOD), vcpu(2, 1, 5, PERIOD)];
     let mut s = vcores(&t, s);
-    s[2].movable = false;
-    assert_eq!(choose(&t, &s, PERIOD, &NO_VMM), Some(Action::VcoreSwap { guest: 0, ps: 0, pd: 2 }));
+    s[4].movable = false;
+    assert_eq!(choose(&t, &s, PERIOD, &NO_VMM, &ALL), Some(Action::VcoreSwap { guest: 0, ps: 0, pd: 2 }));
     let moved = apply(&t, &mut s, Action::VcoreSwap { guest: 0, ps: 0, pd: 2 });
     // All four vCPUs move; the busy ones each alone on a CPU of core 2,
     // the idle ones beside guest 1's vCPU, which keeps its CPU.
@@ -366,12 +377,12 @@ fn a_split_or_cooling_vcore_does_not_move() {
     let t = Topology::from_ids(&[0, 0, 1, 1]);
     let mut s = vcores(&t, vec![vcpu(0, 0, 0, PERIOD), vcpu(0, 1, 1, PERIOD), vcpu(1, 0, 0, PERIOD)]);
     s[2].movable = false;
-    assert_eq!(choose(&t, &s, PERIOD, &NO_VMM), Some(Action::VcoreSwap { guest: 0, ps: 0, pd: 2 }));
+    assert_eq!(choose(&t, &s, PERIOD, &NO_VMM, &ALL), Some(Action::VcoreSwap { guest: 0, ps: 0, pd: 2 }));
     s[1].movable = false;
-    assert!(!matches!(choose(&t, &s, PERIOD, &NO_VMM), Some(Action::VcoreSwap { .. })));
+    assert!(!matches!(choose(&t, &s, PERIOD, &NO_VMM, &ALL), Some(Action::VcoreSwap { .. })));
     s[1].movable = true;
     s[1].vcore = 7;
-    assert!(!matches!(choose(&t, &s, PERIOD, &NO_VMM), Some(Action::VcoreSwap { .. })));
+    assert!(!matches!(choose(&t, &s, PERIOD, &NO_VMM, &ALL), Some(Action::VcoreSwap { .. })));
 }
 
 #[test]
@@ -381,35 +392,36 @@ fn hybrid_cores_do_not_take_a_wider_vcore() {
     let mut s = vcores(&t, vec![vcpu(0, 0, 0, PERIOD), vcpu(0, 1, 1, PERIOD), vcpu(1, 0, 0, PERIOD), vcpu(1, 1, 1, PERIOD)]);
     s[2].movable = false;
     s[3].movable = false;
-    assert_eq!(choose(&t, &s, PERIOD, &NO_VMM), None);
+    assert_eq!(choose(&t, &s, PERIOD, &NO_VMM, &ALL), None);
     // One vCPU wide, it fits.
     s.remove(1);
-    assert!(matches!(choose(&t, &s, PERIOD, &NO_VMM), Some(Action::VcoreSwap { guest: 0, ps: 0, pd: 2 | 3 })));
+    assert!(matches!(choose(&t, &s, PERIOD, &NO_VMM, &ALL), Some(Action::VcoreSwap { guest: 0, ps: 0, pd: 2 | 3 })));
     // A narrow core's vCore may not trade places with a wide one either.
     let mut s = vcores(&t, vec![vcpu(0, 0, 0, PERIOD), vcpu(0, 1, 1, 0), vcpu(0, 2, 2, 0), vcpu(1, 0, 0, PERIOD),
         vcpu(1, 1, 1, PERIOD), vcpu(2, 0, 3, PERIOD)]);
     for v in &mut s[3..] {
         v.movable = false;
     }
-    assert!(!matches!(choose(&t, &s, PERIOD, &NO_VMM), Some(Action::VcoreSwap { guest: 0, pd: 2, .. })));
+    assert!(!matches!(choose(&t, &s, PERIOD, &NO_VMM, &ALL), Some(Action::VcoreSwap { guest: 0, pd: 2, .. })));
 }
 
 #[test]
 fn siblings_balance_within_a_core_without_leaving_it() {
     let t = Topology::from_ids(&[0, 0, 1, 1]);
     let s = vcores(&t, vec![vcpu(0, 0, 0, PERIOD / 2), vcpu(0, 1, 0, PERIOD / 2), vcpu(0, 2, 2, PERIOD), vcpu(0, 3, 3, PERIOD)]);
-    assert!(matches!(choose(&t, &s, PERIOD, &NO_VMM), Some(Action::IntraCore { guest: 0, src: 0, dst: 1, .. })));
+    assert!(matches!(choose(&t, &s, PERIOD, &NO_VMM, &ALL), Some(Action::IntraCore { guest: 0, src: 0, dst: 1, .. })));
 }
 
 #[test]
 fn equal_vcores_do_not_ping_pong() {
-    // Two 4-vCPU guests with two busy vCPUs each on 4 cores of 2 threads.
+    // Two 4-vCPU guests with two busy vCPUs each on 4 cores of 2 threads:
+    // vCPUs 0 and 1 are the first threads of the guest's two vCores.
     let t = Topology::from_ids(&[0, 0, 1, 1, 2, 2, 3, 3]);
     let mut s = Vec::new();
     let mut load = [0usize; topology::MAX_CPUS];
     for g in 0..2 {
         let mut out = [(0, 0); 4];
-        policy::place(&t, &load, g, &mut out);
+        assert!(policy::place(&t, &load, g, u128::MAX, Smt::Shared, &mut out));
         for (v, &(cpu, vcore)) in out.iter().enumerate() {
             load[cpu] += 1;
             s.push(Sample { guest: g, vcpu: v, vcore, cpu, used: 0, wanted: 0, movable: true });
@@ -424,7 +436,7 @@ fn equal_vcores_do_not_ping_pong() {
         for v in &mut s {
             v.used = if v.vcpu < 2 { PERIOD / active[v.cpu] } else { 0 };
         }
-        let Some(a) = choose(&t, &s, PERIOD, &NO_VMM) else { break };
+        let Some(a) = choose(&t, &s, PERIOD, &NO_VMM, &ALL) else { break };
         apply(&t, &mut s, a);
         assert_vcores_whole(&t, &s);
         moves += 1;
@@ -438,14 +450,16 @@ fn equal_vcores_do_not_ping_pong() {
 }
 
 #[test]
-fn placement_spreads_and_numbers_vcores_by_physical_core() {
-    // run-smttest.sh: dom0's vCPU and VMM on CPU 0.
+fn placement_pairs_siblings_and_numbers_vcores_by_physical_core() {
+    // run-smttest.sh: dom0's vCPU and VMM on CPU 0.  The guest's vCPUs
+    // take both siblings of the idle core, then of dom0's, numbered first
+    // threads first: (0, 2) and (1, 3) are the siblings.
     let t = Topology::from_ids(&[0, 0, 1, 1]);
     let mut load = [0usize; topology::MAX_CPUS];
     load[0] = 3;
     for stagger in 0..4 {
         let mut out = [(0, 0); 4];
-        policy::place(&t, &load, stagger, &mut out);
+        assert!(policy::place(&t, &load, stagger, u128::MAX, Smt::Shared, &mut out));
         assert_eq!(out, [(2, 0), (1, 1), (3, 0), (0, 1)]);
     }
     // Guests of equal size on an idle host start on different cores.
@@ -454,7 +468,7 @@ fn placement_spreads_and_numbers_vcores_by_physical_core() {
     let mut first = Vec::new();
     for g in 0..4 {
         let mut out = [(0, 0); 1];
-        policy::place(&t, &load, g, &mut out);
+        assert!(policy::place(&t, &load, g, u128::MAX, Smt::Shared, &mut out));
         load[out[0].0] += 1;
         first.push(t.core(out[0].0));
     }
@@ -462,7 +476,7 @@ fn placement_spreads_and_numbers_vcores_by_physical_core() {
     assert_eq!(first, [0, 2, 4, 6]);
     // More vCPUs than threads: every CPU of the guest's cores, then again.
     let mut out = [(0, 0); 10];
-    policy::place(&t, &[0; topology::MAX_CPUS], 0, &mut out);
+    assert!(policy::place(&t, &[0; topology::MAX_CPUS], 0, u128::MAX, Smt::Shared, &mut out));
     let mut per_cpu = [0; 8];
     for &(cpu, vcore) in &out {
         per_cpu[cpu] += 1;
@@ -501,7 +515,7 @@ fn repeated_steps_converge_on_smt_and_flat_hosts() {
                 for v in &mut s {
                     v.used = PERIOD / counts[v.cpu];
                 }
-                let Some(a) = choose(&t, &s, PERIOD, &NO_VMM) else { break };
+                let Some(a) = choose(&t, &s, PERIOD, &NO_VMM, &ALL) else { break };
                 assert!(step < 199, "balancer did not settle: {ids:?}, {count}");
                 apply(&t, &mut s, a);
             }
@@ -647,17 +661,17 @@ fn a_vcpu_crowded_by_a_busy_monitor_moves_to_a_free_cpu() {
     let t = Topology::flat(2);
     for (monitor, used) in [(60, 30), (76, 24), (90, 10)] {
         let s = vcores(&t, vec![vcpu(0, 0, 0, PERIOD * used / 100)]);
-        assert_eq!(choose(&t, &s, PERIOD, &NO_VMM), None, "alone, {used}% is not busy");
+        assert_eq!(choose(&t, &s, PERIOD, &NO_VMM, &ALL), None, "alone, {used}% is not busy");
         let mut vmm = NO_VMM;
         vmm[0] = PERIOD * monitor / 100;
-        assert_eq!(choose(&t, &s, PERIOD, &vmm), Some(Action::VcoreSwap { guest: 0, ps: 0, pd: 1 }),
+        assert_eq!(choose(&t, &s, PERIOD, &vmm, &ALL), Some(Action::VcoreSwap { guest: 0, ps: 0, pd: 1 }),
             "{used}% beside a monitor at {monitor}%");
     }
     // Below VMM_BUSY_PCT the monitor is not a busy thread.
     let s = vcores(&t, vec![vcpu(0, 0, 0, PERIOD * 3 / 10)]);
     let mut vmm = NO_VMM;
     vmm[0] = PERIOD / 5;
-    assert_eq!(choose(&t, &s, PERIOD, &vmm), None);
+    assert_eq!(choose(&t, &s, PERIOD, &vmm, &ALL), None);
 }
 
 /// ... and no busy vCPU is brought to a CPU a busy monitor uses.
@@ -665,12 +679,12 @@ fn a_vcpu_crowded_by_a_busy_monitor_moves_to_a_free_cpu() {
 fn busy_vcpus_are_not_brought_to_a_busy_monitors_cpu() {
     let t = Topology::flat(2);
     let s = vcores(&t, vec![vcpu(0, 0, 0, PERIOD / 2), vcpu(1, 0, 0, PERIOD / 2)]);
-    assert!(choose(&t, &s, PERIOD, &NO_VMM).is_some(), "an empty CPU takes one");
+    assert!(choose(&t, &s, PERIOD, &NO_VMM, &ALL).is_some(), "an empty CPU takes one");
     let mut vmm = NO_VMM;
     vmm[1] = PERIOD * 9 / 10;
-    assert_eq!(choose(&t, &s, PERIOD, &vmm), None);
+    assert_eq!(choose(&t, &s, PERIOD, &vmm, &ALL), None);
     vmm[1] = PERIOD / 5;
-    assert!(choose(&t, &s, PERIOD, &vmm).is_some(), "a monitor below VMM_BUSY_PCT leaves room");
+    assert!(choose(&t, &s, PERIOD, &vmm, &ALL).is_some(), "a monitor below VMM_BUSY_PCT leaves room");
 }
 
 /// Beside an HVM vCPU a core is crowded above three quarters (VMMs and PV
@@ -686,4 +700,230 @@ fn crowding_beside_an_hvm_vcpu_starts_above_three_quarters() {
     assert!(!demote(77_000, Crowded::BesideHvm), "52% and a PV kernel's 25%: demoted");
     assert!(demote(77_000, Crowded::Vmms), "elsewhere 77% is not crowded");
     assert!(demote(75_000, Crowded::BesideHvm), "exactly three quarters leaves a quarter");
+}
+
+/// Place guests of `sizes` one after another under `smt` as vmmgr does
+/// (sched::place: each vCPU weighs one), the leases (Smt::Exclusive)
+/// fencing the cores they take; the samples, and each guest's policy.
+fn place_all(t: &Topology, node: Smt, sizes: &[(usize, Option<Smt>)], reserved: u128) -> (Vec<Sample>, Vec<Option<Smt>>) {
+    let mut load = [0usize; topology::MAX_CPUS];
+    let mut leased = 0u128;
+    let mut s = Vec::new();
+    let mut placed = Vec::new();
+    let usable = policy::usable(t, node);
+    for (g, &(n, own)) in sizes.iter().enumerate() {
+        let smt = Smt::effective(node, own);
+        let allowed = policy::candidates(t, &load, usable, leased, reserved, smt);
+        let mut out = vec![(0, 0); n];
+        if !policy::place(t, &load, g, allowed, smt, &mut out) {
+            placed.push(None);
+            continue;
+        }
+        placed.push(Some(smt));
+        for (v, &(cpu, vcore)) in out.iter().enumerate() {
+            assert!(allowed & 1 << cpu != 0, "guest {g} vCPU {v} on CPU {cpu}, not a candidate");
+            load[cpu] += 1;
+            if smt.exclusive() {
+                leased |= 1 << cpu;
+            }
+            s.push(Sample { guest: g, vcpu: v, vcore, cpu, used: 0, wanted: 0, movable: !smt.exclusive() });
+        }
+    }
+    (s, placed)
+}
+
+/// The guests on each physical core.
+fn tenants(t: &Topology, s: &[Sample]) -> std::collections::BTreeMap<usize, std::collections::BTreeSet<usize>> {
+    let mut m = std::collections::BTreeMap::<usize, std::collections::BTreeSet<usize>>::new();
+    for v in s {
+        m.entry(t.core(v.cpu)).or_default().insert(v.guest);
+    }
+    m
+}
+
+#[test]
+fn shared_pool_pairs_a_guests_vcpus_on_siblings() {
+    // 8 cores of 2 threads: guests of 2, 4, 2, 1, 1 and 2 vCPUs fit on
+    // whole cores of their own (the 1-vCPU guests take a free core each
+    // while there is one), so that no core has two guests.
+    let t = Topology::from_ids(&[0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7]);
+    let sizes: Vec<_> = [2, 4, 2, 1, 1, 2].iter().map(|&n| (n, None)).collect();
+    let (s, placed) = place_all(&t, Smt::Shared, &sizes, 0);
+    assert!(placed.iter().all(|p| *p == Some(Smt::Shared)));
+    assert_vcores_whole(&t, &s);
+    for (core, guests) in tenants(&t, &s) {
+        assert_eq!(guests.len(), 1, "core {core}: {guests:?}");
+    }
+    // A pair is one vCore on both siblings, never two threads apart.
+    for g in [0, 2, 5] {
+        let cpus: Vec<_> = s.iter().filter(|v| v.guest == g).map(|v| v.cpu).collect();
+        assert_eq!(t.core(cpus[0]), t.core(cpus[1]));
+        assert_ne!(cpus[0], cpus[1]);
+    }
+    // The host full: a 3-vCPU guest shares only what it must (its odd
+    // vCPU), and the overcommitted host still spreads evenly.
+    let sizes: Vec<_> = [2, 2, 2, 2, 2, 2, 2, 1, 3].iter().map(|&n| (n, None)).collect();
+    let (s, _) = place_all(&t, Smt::Shared, &sizes, 0);
+    assert_vcores_whole(&t, &s);
+    let shared = tenants(&t, &s).values().filter(|g| g.len() > 1).count();
+    assert!(shared <= 2, "{shared} cores with two guests");
+    let mut per_cpu = [0; 16];
+    for v in &s {
+        per_cpu[v.cpu] += 1;
+    }
+    assert!(per_cpu.iter().all(|&n| (1..=2).contains(&n)), "{per_cpu:?}");
+}
+
+#[test]
+fn strict_node_keeps_every_sibling_idle() {
+    let t = Topology::from_ids(&[0, 0, 1, 1, 2, 2, 3, 3]);
+    assert_eq!(policy::usable(&t, Smt::NoSharing), 0b0101_0101);
+    assert_eq!(policy::usable(&t, Smt::Shared), 0xff);
+    // A guest's own request cannot undo it: a lease is one vCPU a core.
+    assert_eq!(Smt::effective(Smt::NoSharing, None), Smt::NoSharing);
+    assert_eq!(Smt::effective(Smt::NoSharing, Some(Smt::Shared)), Smt::NoSharing);
+    assert_eq!(Smt::effective(Smt::NoSharing, Some(Smt::Exclusive { paired: true })), Smt::Exclusive { paired: false });
+    assert_eq!(Smt::effective(Smt::Shared, Some(Smt::Exclusive { paired: true })), Smt::Exclusive { paired: true });
+    // Overcommitted 3x: first threads only, evenly, one vCore each.
+    let sizes: Vec<_> = [4, 4, 4].iter().map(|&n| (n, None)).collect();
+    let (s, _) = place_all(&t, Smt::NoSharing, &sizes, 0);
+    assert_vcores_whole(&t, &s);
+    for v in &s {
+        assert_eq!(t.core(v.cpu), v.cpu, "vCPU on a sibling: {}", v.cpu);
+    }
+    // The balancer keeps them there however busy they are.
+    let allowed = [policy::usable(&t, Smt::NoSharing); MAX_GUESTS];
+    let mut s = s;
+    for step in 0..200 {
+        let mut active = [0u64; topology::MAX_CPUS];
+        for v in &s {
+            active[v.cpu] += 1;
+        }
+        for v in &mut s {
+            v.used = PERIOD / active[v.cpu];
+            v.wanted = PERIOD;
+        }
+        let Some(a) = choose(&t, &s, PERIOD, &NO_VMM, &allowed) else { break };
+        assert!(step < 199, "balancer did not settle");
+        apply_in(&t, &mut s, a, &allowed);
+        assert_vcores_whole(&t, &s);
+        assert!(s.iter().all(|v| t.core(v.cpu) == v.cpu), "{a:?} moved a vCPU to a sibling");
+    }
+}
+
+#[test]
+fn leases_take_whole_free_cores_and_fence_them() {
+    let t = Topology::from_ids(&[0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5]);
+    // Core 0 (CPUs 0, 1) is the host's: never leased.
+    let reserved = policy::whole_cores(&t, 1);
+    assert_eq!(reserved, 0b11);
+    let split = Some(Smt::Exclusive { paired: false });
+    let paired = Some(Smt::Exclusive { paired: true });
+    // dom0 (shared, 1 vCPU), a 2-vCPU latency lease, a 4-vCPU density
+    // lease, then shared guests: the leases take cores nothing else uses.
+    let sizes = [(1, None), (2, split), (4, paired), (2, None), (3, None)];
+    let (s, placed) = place_all(&t, Smt::Shared, &sizes, reserved);
+    assert!(placed.iter().all(|p| p.is_some()), "{placed:?}");
+    assert_vcores_whole(&t, &s);
+    let by_core = tenants(&t, &s);
+    for g in [1, 2] {
+        for v in s.iter().filter(|v| v.guest == g) {
+            assert_ne!(t.core(v.cpu), 0, "a lease on the host's core");
+            assert_eq!(by_core[&t.core(v.cpu)].len(), 1, "guest {g} shares core {}", t.core(v.cpu));
+        }
+    }
+    // Latency: one vCPU a core, its sibling idle; density: both siblings.
+    let cores = |g: usize| s.iter().filter(|v| v.guest == g).map(|v| t.core(v.cpu)).collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(cores(1).len(), 2);
+    assert_eq!(cores(2).len(), 2);
+    // Another lease finds no whole free core left: refused, nothing taken.
+    let (_, placed) = place_all(&t, Smt::Shared, &[(1, None), (2, split), (4, paired), (2, None), (1, split)], reserved);
+    assert_eq!(placed[4], None);
+    // On a strict node a density lease is a latency one.
+    let (s, placed) = place_all(&t, Smt::NoSharing, &[(2, paired)], reserved);
+    assert_eq!(placed[0], Some(Smt::Exclusive { paired: false }));
+    assert!(s.iter().all(|v| t.core(v.cpu) == v.cpu));
+    assert_eq!(cores_of(&t, &s).len(), 2);
+}
+
+fn cores_of(t: &Topology, s: &[Sample]) -> std::collections::BTreeSet<usize> {
+    s.iter().map(|v| t.core(v.cpu)).collect()
+}
+
+#[test]
+fn balancer_never_breaks_a_lease() {
+    // Random loads on a host with leases: nothing moves onto a leased core,
+    // and a lease's vCPUs stay where they are.
+    let t = Topology::from_ids(&[0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7]);
+    let reserved = policy::whole_cores(&t, 1);
+    let split = Some(Smt::Exclusive { paired: false });
+    let paired = Some(Smt::Exclusive { paired: true });
+    let sizes = [(2, None), (2, split), (2, paired), (3, None), (1, None), (4, None), (2, None)];
+    let (mut s, placed) = place_all(&t, Smt::Shared, &sizes, reserved);
+    let leases: u128 = s.iter().filter(|v| placed[v.guest].is_some_and(Smt::exclusive)).fold(0, |m, v| m | 1 << v.cpu);
+    let fence = policy::whole_cores(&t, leases);
+    let mut allowed = [0u128; MAX_GUESTS];
+    for (g, p) in placed.iter().enumerate() {
+        allowed[g] = if p.is_some_and(Smt::exclusive) { 0 } else { 0xffff & !fence };
+    }
+    let start: Vec<_> = s.iter().map(|v| v.cpu).collect();
+    let mut seed = 0x1234_5678u64;
+    for _ in 0..400 {
+        for v in &mut s {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            v.used = (seed >> 33) % (PERIOD + 1);
+            v.wanted = v.used.max((seed >> 13) % (PERIOD + 1));
+        }
+        let Some(a) = choose(&t, &s, PERIOD, &NO_VMM, &allowed) else { continue };
+        apply_in(&t, &mut s, a, &allowed);
+        assert_vcores_whole(&t, &s);
+        for (i, v) in s.iter().enumerate() {
+            if placed[v.guest].is_some_and(Smt::exclusive) {
+                assert_eq!(v.cpu, start[i], "{a:?} moved a lease");
+            } else {
+                assert_eq!(fence & 1 << v.cpu, 0, "{a:?} moved guest {} onto a leased core", v.guest);
+            }
+        }
+    }
+}
+
+#[test]
+fn no_legal_move_means_no_search() {
+    // Two busy vCPUs on one CPU and an idle core: a move would help, but
+    // neither guest may go anywhere.
+    let t = Topology::from_ids(&[0, 0, 1, 1]);
+    let s = [vcpu(0, 0, 0, PERIOD), vcpu(1, 0, 0, PERIOD)];
+    assert!(choose(&t, &s, PERIOD, &NO_VMM, &ALL).is_some());
+    assert_eq!(choose(&t, &s, PERIOD, &NO_VMM, &[0; MAX_GUESTS]), None);
+    let pinned: Vec<_> = s.iter().map(|v| Sample { movable: false, ..*v }).collect();
+    assert_eq!(choose(&t, &pinned, PERIOD, &NO_VMM, &ALL), None);
+    // Only CPU 1 allowed: the intra-core move there, never to core 2.
+    let mut only = [0b10u128; MAX_GUESTS];
+    only[0] = 0b11;
+    assert!(matches!(choose(&t, &s, PERIOD, &NO_VMM, &only), Some(Action::IntraCore { dst: 1, .. })));
+}
+
+
+#[test]
+fn a_128_vcpu_guest_covers_every_core_with_its_first_64_vcpus() {
+    // 64 cores of 2 threads, siblings numbered as Linux (CPU c and c + 64)
+    // or adjacent (2k and 2k + 1).  policy::place numbered only 64 vCPUs
+    // while abi::MAX_VCPUS is 128, so vCPUs 0..63 took 32 cores' siblings.
+    let split: Vec<u32> = (0..128).map(|c| c % 64).collect();
+    let adjacent: Vec<u32> = (0..128).map(|c| c / 2).collect();
+    for ids in [split, adjacent] {
+        let t = Topology::from_ids(&ids);
+        let load = [0usize; topology::MAX_CPUS];
+        let mut out = vec![(usize::MAX, usize::MAX); 128];
+        assert!(policy::place(&t, &load, 0, policy::usable(&t, Smt::Shared), Smt::Shared, &mut out));
+        let first: std::collections::BTreeSet<usize> = out[..64].iter().map(|&(cpu, _)| t.core(cpu)).collect();
+        assert_eq!(first.len(), 64, "vCPUs 0..63 on {} cores", first.len());
+        let cpus: std::collections::BTreeSet<usize> = out.iter().map(|&(cpu, _)| cpu).collect();
+        assert_eq!(cpus.len(), 128);
+        // First threads of vCores 0..63, then their second threads.
+        for v in 0..64 {
+            assert_eq!((out[v].1, out[v + 64].1), (v, v), "vCPU {v}");
+            assert!(t.same_core(out[v].0, out[v + 64].0));
+        }
+    }
 }

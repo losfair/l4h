@@ -49,7 +49,19 @@ pub const SLOT_SCHED_CONTROL: u64 = 64;
 pub const MAX_CORES: usize = 128;
 /// ASID pools: SLOT_ASID_POOL + i, `VmmgrConfig::asid_pools` of them.
 pub const SLOT_ASID_POOL: u64 = SLOT_SCHED_CONTROL + MAX_CORES as u64;
-pub const MAX_ASID_POOLS: usize = 8;
+/// Every pool C seL4 has but root's boot pool (2^seL4_NumASIDPoolsBits: 8
+/// on x86_64, 128 on AArch64), so that the kernel, not l4h, bounds vmmgr's
+/// ASIDs; FL4 on x86_64 has 2048, of which these hold MAX_GUESTS guests
+/// with the largest VSpace pools (root asserts one or the other).  Root
+/// makes them all when it starts vmmgr: 4 KiB each.
+pub const MAX_ASID_POOLS: usize = 256;
+/// ASIDs in a pool (2^seL4_ASIDPoolIndexBits, 9 in every configuration;
+/// root asserts it).
+pub const ASIDS_PER_POOL: usize = 512;
+/// The most ASIDs a guest takes: the largest VSpace pool, its kernel
+/// VSpace and VMM and margin (vmmgr's count), a high VSpace, EPT roots.
+pub const GUEST_MAX_ASIDS: usize = l4h_abi::VM_VSPACES_MAX + 4 + 1 + l4h_abi::MAX_EPT_ROOTS;
+const _: () = assert!(MAX_ASID_POOLS * ASIDS_PER_POOL >= memd::MAX_GUESTS * GUEST_MAX_ASIDS);
 
 /// How many ASID pools root makes for vmmgr when it starts it, of the
 /// `total` the kernel can have, root having made `root` (at least one,
@@ -63,12 +75,37 @@ pub const fn vmmgr_asid_pools(total: usize, root: usize) -> usize {
     let left = total.saturating_sub(root);
     if left < MAX_ASID_POOLS { left } else { MAX_ASID_POOLS }
 }
+/// The smallest VSpace pool a PV guest created with the default one
+/// (CTL_VM_CREATE's vspaces 0) gets when ASIDs run short, or its vCPU
+/// count if higher: the guest kernel needs a VSpace per running thread and
+/// recycles the rest (DESIGN.md §5, "VSpace pool"), so a smaller pool costs
+/// its processes refaults, never correctness.
+pub const MIN_DEFAULT_VSPACES: usize = 8;
+const _: () = assert!(MIN_DEFAULT_VSPACES <= l4h_abi::VM_VSPACES_DEFAULT);
+
+/// The VSpace pool of a PV guest with `vcpus` vCPUs created with the
+/// default one, when `available` ASIDs are left, `free` guest ids are (its
+/// own included) and a guest takes `other` ASIDs besides its pool (kernel
+/// VSpace, VMM, EPT roots): the default, max(VM_VSPACES_DEFAULT, vcpus),
+/// while that leaves every other free id the ASIDs of a guest with
+/// MIN_DEFAULT_VSPACES; less once it would not, so that ASIDs do not end
+/// guest creation before MAX_GUESTS does, down to max(MIN_DEFAULT_VSPACES,
+/// vcpus) (creation fails ENOSPC if not even that is left).  An explicit
+/// pool size is taken as it is.
+pub const fn default_vspaces(vcpus: usize, other: usize, available: usize, free: usize) -> usize {
+    let full = if vcpus > l4h_abi::VM_VSPACES_DEFAULT { vcpus } else { l4h_abi::VM_VSPACES_DEFAULT };
+    let floor = if vcpus > MIN_DEFAULT_VSPACES { vcpus } else { MIN_DEFAULT_VSPACES };
+    let reserve = free.saturating_sub(1).saturating_mul(MIN_DEFAULT_VSPACES + other);
+    let room = available.saturating_sub(reserve).saturating_sub(other);
+    if room > full { full } else if room < floor { floor } else { room }
+}
+
 /// memd's endpoint for guest g's l4h-vmm (badged as memd::Sender::Vmm(g)),
 /// which vmmgr copies into it: SLOT_VMM_MEMD_EP + g.
 pub const SLOT_VMM_MEMD_EP: u64 = SLOT_ASID_POOL + MAX_ASID_POOLS as u64;
 /// The guests' VMMs' serial lanes, dom0's included (serial::VMM_PAGES
 /// frames, from page 0 of serial::Lanes), each mapped into its own VMM.
-pub const SLOT_SERIAL_FRAMES: u64 = 320;
+pub const SLOT_SERIAL_FRAMES: u64 = 576;
 const SERIAL_FRAMES: usize = crate::serial::VMM_PAGES;
 /// The VMMs' log lanes (log::VMM_PAGES frames, from page 0 of the log
 /// area), each mapped into its VMM.
@@ -92,7 +129,8 @@ pub const MODULES_SIZE: usize = 64 << 30;
 pub const FLAGS_VA: usize = 0x5100_0000_0000;
 /// memd's status page, read-only.
 pub const MEMD_STATUS_VA: usize = 0x5100_0010_0000;
-/// The status page (`Status`): vmmgr writes, root reads.
+/// The status pages (`Status`, STATUS_PAGES of them): vmmgr writes, root
+/// reads.
 pub const STATUS_VA: usize = 0x5100_0030_0000;
 /// The result page: root writes a host op's data (`HOST_OP`), vmmgr
 /// reads it.
@@ -195,12 +233,13 @@ pub struct GuestStatus {
 
 pub const STATUS_CORES: usize = 8;
 
-/// The status page.
+/// The status pages.
 #[repr(C)]
 pub struct Status {
     pub guests: [GuestStatus; memd::MAX_GUESTS],
 }
-const _: () = assert!(core::mem::size_of::<Status>() <= 4096);
+pub const STATUS_PAGES: usize = core::mem::size_of::<Status>().div_ceil(4096);
+const _: () = assert!(STATUS_VA + STATUS_PAGES * 4096 <= RESULT_VA);
 
 impl GuestStatus {
     /// A consistent copy of the fields, None while it is being written.
@@ -250,6 +289,10 @@ pub struct VmmgrConfig {
     pub topo_cpus: u64,
     pub topo_physical: [u8; MAX_CORES],
     pub topo_order: [u8; MAX_CORES],
+    /// Nonzero if every CPU's physical core was read from the CPU and no
+    /// other partition holds a sibling of ours (Topology::verified):
+    /// else vmmgr refuses whole-core SMT policies.
+    pub topo_verified: u64,
     pub watchdog_secs: u64,
     /// trustd runs: its flags are at FLAGS_VA, SLOT_FLAGS_EP acts on them.
     pub trust: u64,
@@ -283,6 +326,14 @@ pub struct VmmgrConfig {
     pub has_gicv_frames: u64,
     /// dom0's process VSpaces; 0: vmmgr's default.
     pub dom0_vspaces: u64,
+    /// The node's SMT policy, l4h_abi::SMT_* (l4h.conf `smt_policy`).
+    pub smt_policy: u64,
+    /// CPUs root runs its device drivers on and routes their MSIs to
+    /// (bit n: CPU n; DESIGN.md §7.8), for guest placement to avoid.
+    pub service_cpus: u128,
+    /// CPUs where root runs other components of its own (trustd, and the
+    /// nicds on a host without service CPUs): no guest leases their cores.
+    pub host_cpus: u128,
 }
 const _: () = assert!(crate::CONFIG_OFFSET + core::mem::size_of::<VmmgrConfig>() <= crate::INFO_SIZE);
 
@@ -380,6 +431,7 @@ impl<P: Copy, const MAX: usize> AsidPoolSet<P, MAX> {
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
     use super::*;
 
     #[test]
@@ -399,21 +451,56 @@ mod tests {
     #[test]
     fn asid_pools_are_never_shared() {
         // x86_64: 8 pools.  Root keeps its boot pool, vmmgr gets the
-        // other seven.  AArch64 (64 pools here): vmmgr gets
-        // MAX_ASID_POOLS, root may make more of the rest.
+        // other seven.  AArch64 (64 or 128 pools): the same, every pool
+        // but root's.  FL4 on x86_64 (2048): MAX_ASID_POOLS, root may
+        // make more of the rest.
         assert_eq!(vmmgr_asid_pools(8, 1), 7);
-        assert_eq!(vmmgr_asid_pools(64, 1), MAX_ASID_POOLS);
+        assert_eq!(vmmgr_asid_pools(64, 1), 63);
+        assert_eq!(vmmgr_asid_pools(128, 1), 127);
+        assert_eq!(vmmgr_asid_pools(2048, 1), MAX_ASID_POOLS);
         // Root counts as having its boot pool even before it lists one.
         assert_eq!(vmmgr_asid_pools(8, 0), 7);
         assert_eq!(vmmgr_asid_pools(8, 8), 0);
         assert_eq!(vmmgr_asid_pools(1, 1), 0);
-        for total in 1..=128 {
+        for total in 1..=2 * MAX_ASID_POOLS {
             for root in 0..=total {
                 let v = vmmgr_asid_pools(total, root);
                 assert!(root.max(1) + v <= total, "{total} pools, root {root}: vmmgr {v}");
                 assert!(v <= MAX_ASID_POOLS);
             }
+            // Up to C seL4's counts, l4h is not what limits vmmgr.
+            if total <= MAX_ASID_POOLS + 1 {
+                assert_eq!(vmmgr_asid_pools(total, 1), total - 1);
+            }
         }
+    }
+
+    /// x86_64 C seL4: vmmgr's seven pools, 3584 ASIDs, dom0 (64 + 12)
+    /// first, then PV guests of 2 vCPUs with the default pool until the ids
+    /// run out: every one is created, the first ones with 64 VSpaces.
+    #[test]
+    fn default_vspaces_shrink_before_asids_run_out() {
+        for other in [4, 4 + l4h_abi::MAX_EPT_ROOTS] {
+            let mut available = 7 * 512 - (64 + other);
+            let mut sizes = std::vec::Vec::new();
+            for free in (1..memd::MAX_GUESTS).rev() {
+                let n = default_vspaces(2, other, available, free);
+                assert!(n + other <= available, "other {other}, free {free}: {n} of {available}");
+                available -= n + other;
+                sizes.push(n);
+            }
+            assert_eq!(sizes.len(), memd::MAX_GUESTS - 1);
+            assert!(sizes.windows(2).all(|w| w[0] >= w[1]));
+            assert!(sizes[..16].iter().all(|&n| n == l4h_abi::VM_VSPACES_DEFAULT), "{sizes:?}");
+            assert_eq!(*sizes.last().unwrap(), MIN_DEFAULT_VSPACES);
+        }
+        // Plenty of ASIDs (AArch64's 63 pools): always the default.
+        assert_eq!(default_vspaces(2, 12, 63 * 512, memd::MAX_GUESTS), l4h_abi::VM_VSPACES_DEFAULT);
+        // More vCPUs than either bound.
+        assert_eq!(default_vspaces(100, 4, 100_000, 1), 100);
+        assert_eq!(default_vspaces(32, 4, 0, 1), 32);
+        // Nothing left: the floor, which creation then refuses (ENOSPC).
+        assert_eq!(default_vspaces(2, 4, 0, 5), MIN_DEFAULT_VSPACES);
     }
 
     #[test]

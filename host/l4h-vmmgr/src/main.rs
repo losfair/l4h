@@ -64,8 +64,7 @@ pub const CNODE_SLOTS: usize = 1 << proto::CNODE_BITS;
 static SLOT_STORAGE: StaticCell<mem::SlotStorage<{ CNODE_SLOTS / 64 }, CNODE_SLOTS>> =
     StaticCell::new(mem::SlotStorage::new());
 static ALLOC_STORAGE: StaticCell<mem::AllocStorage> = StaticCell::new(mem::AllocStorage::new());
-pub const MAX_GUESTS: usize = 64;
-const _: () = assert!(MAX_GUESTS <= host::memd::MAX_GUESTS);
+pub use host::memd::MAX_GUESTS;
 /// The guests, by id: too large for a stack.
 static GUESTS: StaticCell<[Option<Guest>; MAX_GUESTS]> = StaticCell::new([const { None }; MAX_GUESTS]);
 /// Memory and CNode slots kept back from guest requests.
@@ -77,6 +76,10 @@ const RESERVE_SLOTS: usize = 16384;
 pub struct HostInfo {
     pub cores: usize,
     pub topology: topology::Topology,
+    /// CPUs running root's device drivers, where their MSIs land (bit n:
+    /// CPU n; VmmgrConfig::service_cpus, DESIGN.md §7.8): guest placement
+    /// should avoid them.  0 on small hosts.
+    pub service_cpus: u128,
     pub tsc_hz: u64,
     /// The kernel makes VCPU and EPT objects, on VT-x or AMD-V (VmmgrConfig::vtx).
     pub vtx: bool,
@@ -96,6 +99,13 @@ pub struct HostInfo {
     pub clock_anchor: [u64; 2],
     /// New guests so far, to stagger their placement.
     placement: core::cell::Cell<usize>,
+    /// The node's SMT policy (VmmgrConfig::smt_policy), which a guest
+    /// follows unless it asks for its own (sched::Smt::effective).
+    pub smt: sched::Smt,
+    /// The CPUs guests may run on under it (sched::policy::usable).
+    pub usable: u128,
+    /// CPUs whose cores no guest leases: where the host's services run.
+    pub reserved: u128,
 }
 
 impl HostInfo {
@@ -274,6 +284,32 @@ impl Vmmgr {
         Ok(())
     }
 
+    /// ASIDs a PV guest takes besides its VSpace pool: its kernel VSpace,
+    /// its VMM's, and its high VSpaces and EPT roots where it has them.
+    fn guest_asids(&self) -> usize {
+        4 + guest::HIGH_VSPACES + if self.info.vtx { abi::MAX_EPT_ROOTS } else { 0 }
+    }
+
+    /// The VSpace pool of a PV guest created with the default one
+    /// (proto::default_vspaces): smaller than the default once ASIDs could
+    /// not give it to a guest in each free id.
+    pub fn default_vspaces(&self, vcpus: usize) -> usize {
+        let free = (0..MAX_GUESTS).filter(|&i| self.guest(i).is_none()).count();
+        proto::default_vspaces(vcpus, self.guest_asids(), self.asids.available(), free)
+    }
+
+    /// A new guest's SMT policy (sched::smt_for) and its vCPUs' CPUs and
+    /// vCores (sched::place); refused if the topology cannot keep the
+    /// policy or too few whole cores are free for a lease.
+    fn place(&self, cfg: &GuestConfig) -> Result<(sched::Smt, ArrayVec<(usize, usize), { abi::MAX_VCPUS }>), Errno> {
+        let smt = sched::smt_for(&self.info, cfg.smt, cfg.dom0)
+            .inspect_err(|_| info!("l4h-vmmgr: cannot create guest '{}': CPU topology unverified, no {:?} placement",
+                cfg.name, sched::Smt::effective(self.info.smt, cfg.smt)))?;
+        let cores = sched::place(self, cfg.vcpus, self.info.stagger(), smt).ok_or(ctl::ENOSPC)
+            .inspect_err(|_| info!("l4h-vmmgr: cannot create guest '{}': too few free whole cores for {:?}", cfg.name, smt))?;
+        Ok((smt, cores))
+    }
+
     pub fn create_guest(&mut self, cfg: &GuestConfig) -> Result<usize, Errno> {
         if cfg.hvm {
             return self.create_hvm(cfg);
@@ -288,7 +324,7 @@ impl Vmmgr {
             .and_then(|b| b.checked_add(plan.estimate))
             .and_then(|b| b.checked_add(guest::BLOCK))
             .ok_or(ctl::ENOMEM)?;
-        let needed_asids = cfg.vspaces + 4 + guest::HIGH_VSPACES + if self.info.vtx { abi::MAX_EPT_ROOTS } else { 0 };
+        let needed_asids = cfg.vspaces + self.guest_asids();
         if let Err(e) = self.check_afford(bytes, needed_asids, plan.slots) {
             if e == ctl::ENOSPC {
                 info!("l4h-vmmgr: cannot create guest '{}': out of ASIDs (need {}, available {})", cfg.name, needed_asids, self.asids.available());
@@ -296,8 +332,10 @@ impl Vmmgr {
             return Err(e);
         }
         let id = (0..MAX_GUESTS).find(|&i| self.guest(i).is_none()).ok_or(ctl::ENOSPC)?;
+        // Placed before slot tracking starts: a refused lease returns here
+        // with nothing to give back.
+        let (smt, cores) = self.place(cfg)?;
         self.alloc.slots.track(id);
-        let cores = sched::place(self, cfg.vcpus, self.info.stagger());
         let g = self.asids.transaction(|asids| {
             match guest::create(id, cfg, &mut self.alloc, asids, &self.info, kernel, &cores) {
                 Ok(mut g) => {
@@ -312,6 +350,7 @@ impl Vmmgr {
         match g {
             Ok((mut g, used_asids)) => {
                 g.asids = used_asids;
+                g.smt = smt;
                 self.guests[id] = Some(g);
                 Ok(id)
             }
@@ -348,8 +387,10 @@ impl Vmmgr {
             return Err(e);
         }
         let id = (0..MAX_GUESTS).find(|&i| self.guest(i).is_none()).ok_or(ctl::ENOSPC)?;
+        // Placed before slot tracking starts: a refused lease returns here
+        // with nothing to give back.
+        let (smt, cores) = self.place(cfg)?;
         self.alloc.slots.track(id);
-        let cores = sched::place(self, cfg.vcpus, self.info.stagger());
         let g = self.asids.transaction(|asids| {
             hvm::create(id, cfg, &mut self.alloc, asids, &self.info, &cores)
         });
@@ -357,6 +398,7 @@ impl Vmmgr {
         match g {
             Ok((mut g, used_asids)) => {
                 g.asids = used_asids;
+                g.smt = smt;
                 self.guests[id] = Some(g);
                 Ok(id)
             }
@@ -713,7 +755,9 @@ fn main(info: &'static Info) -> ! {
     let asids = AsidPools::new(pools);
     let info = HostInfo {
         cores: cfg.cores as usize,
-        topology: topology::Topology::from_raw(cfg.topo_cpus as usize, cfg.topo_physical, cfg.topo_order),
+        topology: topology::Topology::from_raw(cfg.topo_cpus as usize, cfg.topo_physical, cfg.topo_order)
+            .with_verified(cfg.topo_verified != 0),
+        service_cpus: cfg.service_cpus,
         tsc_hz: cfg.tsc_hz,
         vtx: cfg.vtx != 0,
         cpu_id: cfg.cpu_id,
@@ -723,7 +767,14 @@ fn main(info: &'static Info) -> ! {
         timeslice_us: cfg.timeslice_us,
         clock_anchor: [0; 2],
         placement: core::cell::Cell::new(0),
+        smt: sched::Smt::Shared,
+        usable: 0,
+        reserved: 0,
     };
+    let info = sched::host_policy(info, cfg.smt_policy, cfg.host_cpus);
+    if info.service_cpus != 0 {
+        l4h_rt::log!("l4h-vmmgr: service CPUs {:#x}", info.service_cpus);
+    }
     let modules = kimage::Modules::new(cfg.modules_radix as usize, cfg.modules_pages as usize);
     let kernel = module(&cfg.kernel).and_then(|k| {
         kimage::Kernel::parse(k, &modules)
@@ -777,6 +828,8 @@ pub fn boot_dom0(h: &mut Vmmgr) {
         ram_base,
         dom0: true,
         hvm: false,
+        // Never a lease: dom0 must come up on any host.
+        smt: Some(sched::Smt::Shared),
     };
     let Ok(id) = h.create_guest(&cfg) else {
         l4h_rt::log!("l4h-vmmgr: cannot create dom0; the serial monitor's restart-dom0 tries again");

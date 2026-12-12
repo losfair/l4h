@@ -4,7 +4,7 @@
 # entries and IVHD device entries, dom0 boot
 # planning, block reservations and service replies, and host log
 # publication, wraparound and concurrent readers/writers. Also exercises
-# endpoint fairness, bounded network batches, VMM CPU budgets, malformed
+# endpoint fairness, bounded network batches, netd's port kicks, VMM CPU budgets, malformed
 # replies, hotplug retries and USB DMA ownership and 64-bit addressing. --qemu
 # also checks hypercalls under sustained console kicks.
 set -euo pipefail
@@ -236,6 +236,9 @@ L4H_USB_RECOVERY_TEST_SRC="$out/usb-recovery.inc" rustc +stable --edition=2024 -
 L4H_NET_BACKLOG_TEST_SRC="$out/net-backlog.inc" rustc +stable --edition=2024 --test -L dependency="$out" \
     --extern l4h_host="$out/libl4h_host.rlib" "$root/tests/net-backlog.rs" -o "$out/net-backlog-tests"
 "$out/net-backlog-tests" --test-threads=1
+rustc +stable --edition=2024 --test -L dependency="$out" \
+    --extern l4h_host="$out/libl4h_host.rlib" "$root/tests/net-ports.rs" -o "$out/net-ports-tests"
+"$out/net-ports-tests"
 # Mailboxes carry their edge's protocol all the way to the request.
 types=(--edition=2024 --crate-type rlib -L dependency="$out" --extern l4h_host="$out/libl4h_host.rlib" "$root/tests/ipc-types.rs")
 rustc +stable "${types[@]}" -o "$out/ipc-types.rlib"
