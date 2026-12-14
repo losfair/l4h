@@ -285,6 +285,13 @@ impl Tpm {
             w8(self.cmd.0 + i, b);
         }
         core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        // On AArch64 the fence is a DMB ISH, and the TPM (Device memory,
+        // outer shareable) may be a peripheral apart from its buffer: the
+        // command is complete in it before the start bit is set, as
+        // Linux's iowrite32 orders it (a vTPM a hypervisor emulates sees
+        // each access trap in order anyway).
+        #[cfg(target_arch = "aarch64")]
+        unsafe { core::arch::asm!("dsb st", options(nostack, preserves_flags)) };
         // The start register, also with the other start methods (the
         // device is an MSFT0101: Linux does the same).
         w32(ctrl + CRB_CTRL_START, 1);
@@ -293,6 +300,9 @@ impl Tpm {
         }
         self.doorbell(false)?;
         self.wait("response", |_| r32(ctrl + CRB_CTRL_START) & 1 == 0)?;
+        // The response is read only after the start bit was seen clear.
+        #[cfg(target_arch = "aarch64")]
+        unsafe { core::arch::asm!("dsb ld", options(nostack, preserves_flags)) };
         let base = self.rsp.0;
         let byte = |i: usize| r8(base + i);
         for (i, b) in self.rbuf[..10].iter_mut().enumerate() {

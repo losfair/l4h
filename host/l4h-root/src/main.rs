@@ -565,8 +565,8 @@ fn main(bootinfo: &sel4::BootInfoPtr) -> sel4::Result<Never> {
         b: Window::new(&mut alloc, slot::VSPACE.cap(), layout::WINDOWS.base + 4096),
     };
     let mut devmem = devmem::DevMem::from_bootinfo(bootinfo);
-    // ACPI table frames are shared by RTC discovery, reset and trustd
-    // (x86), and by hardware discovery without a device tree (AArch64).
+    // ACPI table frames are shared by RTC discovery and reset (x86), by
+    // hardware discovery without a device tree (AArch64), and by trustd.
     let mut acpi_frames = acpi::Frames::new();
     #[cfg(target_arch = "aarch64")]
     fdt::init(bootinfo, &mut acpi::Phys::new(&mut alloc, &mut devmem, &mut wins.a, &mut acpi_frames));
@@ -792,14 +792,11 @@ fn main(bootinfo: &sel4::BootInfoPtr) -> sel4::Result<Never> {
     };
     #[cfg(not(target_arch = "x86_64"))]
     let reset = reset::Reset::default();
+    // The same ACPI frames as above (never a second table: DevMem carves
+    // each page once).
     let trustd = trustd::spawn(
         bootinfo, &mut alloc, &mut devmem, &mut wins.a, &mut asids, &info,
-        #[cfg(target_arch = "x86_64")]
-        acpi_frames,
-        #[cfg(target_arch = "x86_64")]
-        ctrls,
-        #[cfg(target_arch = "x86_64")]
-        balloon.as_ref(),
+        &mut acpi_frames, ctrls, balloon.as_ref(),
     );
     let netd = netd::spawn(&mut alloc, &mut wins.a, &mut asids, &info);
 

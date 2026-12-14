@@ -62,20 +62,72 @@ pub const TPM_CRB_BUF_MAX: usize = 0x1_0000;
 /// up to one page when the buffer is not page-aligned).
 pub const TPM_RANGE_MAX: usize = TPM_CRB_BUF_MAX + 4096;
 
+/// Memory a TPM is never at on a PC, whatever the firmware's tables say:
+/// the HPET, the chipset's I/O APIC and the local APIC / MSI window.
+pub const X86_TPM_FORBIDDEN: [(u64, u64); 3] = [HPET_DEFAULT, IOAPIC_DEFAULT, LAPIC_MSI];
+
+/// The fixed ranges `tpm_range_allowed` refuses on this architecture: the
+/// PC's on x86_64.  An AArch64 machine has none at fixed addresses; root
+/// passes its own devices' (the GIC's frames from the MADT, the UART,
+/// RTC, ECAM and GICv2m it found) as `forbidden`.
+#[cfg(target_arch = "x86_64")]
+pub const TPM_FORBIDDEN: &[(u64, u64)] = &X86_TPM_FORBIDDEN;
+#[cfg(not(target_arch = "x86_64"))]
+pub const TPM_FORBIDDEN: &[(u64, u64)] = &[];
+
 /// Whether a non-TDX TPM MMIO range `[base, base + size)` is acceptable:
-/// non-empty, within `TPM_RANGE_MAX`, no overflow, and disjoint from the
-/// HPET, I/O APIC, local APIC / MSI window, and any caller-supplied
-/// forbidden ranges (such as PCI memory BARs).
+/// non-empty, within `TPM_RANGE_MAX`, no overflow, and disjoint from this
+/// architecture's fixed ranges (TPM_FORBIDDEN) and any caller-supplied
+/// forbidden ranges (such as PCI memory BARs or root's own devices).
 pub fn tpm_range_allowed(base: usize, size: usize, forbidden: &[(u64, u64)]) -> bool {
+    tpm_range_allowed_in(base, size, TPM_FORBIDDEN, forbidden)
+}
+
+/// `tpm_range_allowed` with the architecture's fixed ranges given.
+pub fn tpm_range_allowed_in(base: usize, size: usize, fixed: &[(u64, u64)], forbidden: &[(u64, u64)]) -> bool {
     if size == 0 || size > TPM_RANGE_MAX || base.checked_add(size).is_none() {
         return false;
     }
-    for &(fbase, fsize) in [HPET_DEFAULT, IOAPIC_DEFAULT, LAPIC_MSI].iter().chain(forbidden.iter()) {
+    for &(fbase, fsize) in fixed.iter().chain(forbidden.iter()) {
         if fsize != 0 && hw_meets(base, size, fbase, fsize) {
             return false;
         }
     }
     true
+}
+
+/// TPM 2.0 at its standard address (PC Client PTP), where a PC's ACPI
+/// TPM2 table gives a FIFO TPM none.  Arm has no such address: a FIFO TPM
+/// without a control area address there is unusable, never guessed.
+pub const TPM_TIS_PC_BASE: usize = 0xfed4_0000;
+
+/// The base of a FIFO TPM's locality 0 (start method 6), from the TPM2
+/// table's control area address `control`; with none, `default` (the PC's,
+/// TPM_TIS_PC_BASE, on x86_64 only).
+pub fn tpm_tis_base(control: usize, default: Option<usize>) -> Option<usize> {
+    if control != 0 { Some(control & !0xfff) } else { default }
+}
+
+/// How a CRB TPM with ACPI TPM2 start method `method` starts commands
+/// (START_*), or why root does not use it.  The ACPI start method (2 and 8:
+/// AMD fTPM, whose _DSM runs in trustd's AML interpreter, served by root's
+/// x86 hardware) and Pluton's doorbells (13) are x86 only (`x86`); Arm's
+/// SMC (11) and FF-A (15) start methods are not supported.
+pub fn tpm_crb_start(method: u32, x86: bool) -> Result<u32, &'static str> {
+    match method {
+        7 => Ok(START_CRB),
+        2 | 8 if x86 => Ok(START_ACPI),
+        13 if x86 => Ok(START_PLUTON),
+        2 | 8 | 13 => Err("start method needs x86 (ACPI start or Pluton)"),
+        _ => Err("unsupported start method"),
+    }
+}
+
+/// Whether the TPM's register and buffer addresses (`addrs`) are 4-byte
+/// aligned.  An AArch64 32-bit access to Device memory that is not
+/// naturally aligned takes an alignment fault, whatever the device.
+pub fn tpm_regs_aligned(addrs: &[usize]) -> bool {
+    addrs.iter().all(|a| a % 4 == 0)
 }
 
 /// A physical range trustd has mapped, at TPM_VA + i * RANGE_STRIDE for
@@ -991,6 +1043,93 @@ pub fn madt_ioapic_pages(table: &[u8], len: usize) -> (crate::fixed::ArrayVec<(u
         at += e.len();
     }
     (pages, complete)
+}
+
+/// The GIC's register frames root keeps of an AArch64 MADT for
+/// `madt_gic_ranges`, after merging those that touch (per-CPU
+/// redistributors are usually back to back).  A table with more is not
+/// truncated: it says so, and root then finds no TPM.
+pub const MAX_GIC_RANGES: usize = 32;
+/// Frame sizes of the GIC, the largest each architecture version has:
+/// the distributor's 64 KiB, a GICv2 CPU interface, virtual CPU interface
+/// or hypervisor interface (8 KiB each), a GICv4 redistributor (four 64
+/// KiB frames), an ITS with its GICv4 virtual LPI frame (two 64 KiB frames
+/// and the translater's) and a GICv2m MSI frame.
+pub const GICD_SIZE: u64 = 0x1_0000;
+pub const GICC_SIZE: u64 = 0x2000;
+pub const GICR_SIZE: u64 = 0x4_0000;
+pub const GIC_ITS_SIZE: u64 = 0x4_0000;
+pub const GIC_MSI_SIZE: u64 = 0x1000;
+
+/// Push [base, base + size) onto `ranges`, merged with any range it meets
+/// or touches; false when there is no room for it.
+pub fn push_range<const N: usize>(ranges: &mut crate::fixed::ArrayVec<(u64, u64), N>, base: u64, size: u64) -> bool {
+    if size == 0 {
+        return true;
+    }
+    let mut lo = base;
+    let mut hi = base.saturating_add(size);
+    let mut i = 0;
+    while i < ranges.len() {
+        let (b, s) = ranges[i];
+        let e = b.saturating_add(s);
+        if b <= hi && lo <= e {
+            lo = lo.min(b);
+            hi = hi.max(e);
+            ranges.swap_remove(i);
+            i = 0;
+        } else {
+            i += 1;
+        }
+    }
+    ranges.push((lo, hi - lo)).is_ok()
+}
+
+/// The GIC register frames an AArch64 MADT `table` lists (its first bytes;
+/// the table is `len` bytes long), which only the kernel drives, and
+/// whether they are all of them: false if `table` is not the whole table,
+/// an entry runs past its end, or the frames do not fit MAX_GIC_RANGES.
+/// The entries: GICC (type 0xb: the CPU interface at 32, GICV at 40, GICH
+/// at 48, the CPU's redistributor at 60), GICD (0xc: at 8), GIC MSI frame
+/// (0xd: at 8), GICR (0xe: a discovery range at 4, its length at 12) and
+/// GIC ITS (0xf: at 8).  An address of 0 is none.
+pub fn madt_gic_ranges(table: &[u8], len: usize) -> (crate::fixed::ArrayVec<(u64, u64), MAX_GIC_RANGES>, bool) {
+    let mut ranges = crate::fixed::ArrayVec::new();
+    let mut complete = table.len() >= len && len >= 44;
+    let t = &table[..table.len().min(len)];
+    let mut at = 44;
+    while at < t.len() {
+        let Some(&[ty, n]) = t.get(at..at + 2).map(|h| <&[u8; 2]>::try_from(h).unwrap()) else {
+            complete = false;
+            break;
+        };
+        let Some(e) = t.get(at..at + n as usize).filter(|e| e.len() >= 2) else {
+            complete = false;
+            break;
+        };
+        let u64_at = |i: usize| e.get(i..i + 8).map(|b| u64::from_le_bytes(b.try_into().unwrap()));
+        let u32_at = |i: usize| e.get(i..i + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()) as u64);
+        let mut frames: [(Option<u64>, u64); 4] = [(Some(0), 0); 4];
+        match ty {
+            0xb => {
+                frames = [(u64_at(32), GICC_SIZE), (u64_at(40), GICC_SIZE), (u64_at(48), GICC_SIZE), (u64_at(60), GICR_SIZE)];
+            }
+            0xc => frames[0] = (u64_at(8), GICD_SIZE),
+            0xd => frames[0] = (u64_at(8), GIC_MSI_SIZE),
+            0xe => frames[0] = (u64_at(4), u32_at(12).unwrap_or(0)),
+            0xf => frames[0] = (u64_at(8), GIC_ITS_SIZE),
+            _ => {}
+        }
+        for (base, size) in frames {
+            match base {
+                None => complete = false,
+                Some(0) => {}
+                Some(b) => complete &= push_range(&mut ranges, b, size),
+            }
+        }
+        at += e.len();
+    }
+    (ranges, complete)
 }
 
 /// The register block of the HPET table `table` (its first bytes): its
