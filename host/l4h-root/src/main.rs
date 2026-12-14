@@ -796,7 +796,7 @@ fn main(bootinfo: &sel4::BootInfoPtr) -> sel4::Result<Never> {
     // each page once).
     let trustd = trustd::spawn(
         bootinfo, &mut alloc, &mut devmem, &mut wins.a, &mut asids, &info,
-        &mut acpi_frames, ctrls, balloon.as_ref(),
+        &mut acpi_frames, &msix_blocks[..], ctrls, balloon.as_ref(),
     );
     let netd = netd::spawn(&mut alloc, &mut wins.a, &mut asids, &info);
 

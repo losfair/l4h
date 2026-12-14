@@ -102,10 +102,11 @@ pub fn tpm_range_allowed_in(base: usize, size: usize, fixed: &[(u64, u64)], forb
 pub const TPM_TIS_PC_BASE: usize = 0xfed4_0000;
 
 /// The base of a FIFO TPM's locality 0 (start method 6), from the TPM2
-/// table's control area address `control`; with none, `default` (the PC's,
-/// TPM_TIS_PC_BASE, on x86_64 only).
+/// table's control area address `control`; with none (or one in page 0,
+/// never a TPM's), `default` (the PC's, TPM_TIS_PC_BASE, on x86_64 only).
 pub fn tpm_tis_base(control: usize, default: Option<usize>) -> Option<usize> {
-    if control != 0 { Some(control & !0xfff) } else { default }
+    let base = control & !0xfff;
+    if base != 0 { Some(base) } else { default }
 }
 
 /// How a CRB TPM with ACPI TPM2 start method `method` starts commands
@@ -123,9 +124,11 @@ pub fn tpm_crb_start(method: u32, x86: bool) -> Result<u32, &'static str> {
     }
 }
 
-/// Whether the TPM's register and buffer addresses (`addrs`) are 4-byte
-/// aligned.  An AArch64 32-bit access to Device memory that is not
-/// naturally aligned takes an alignment fault, whatever the device.
+/// Whether the TPM registers root and trustd access 32 bits at a time (a
+/// CRB control area, `addrs`) are 4-byte aligned.  On AArch64 such an
+/// access to Device memory that is not naturally aligned takes an alignment
+/// fault, whatever the device.  The command and response buffers are
+/// accessed a byte at a time.
 pub fn tpm_regs_aligned(addrs: &[usize]) -> bool {
     addrs.iter().all(|a| a % 4 == 0)
 }
@@ -1088,14 +1091,18 @@ pub fn push_range<const N: usize>(ranges: &mut crate::fixed::ArrayVec<(u64, u64)
 /// The GIC register frames an AArch64 MADT `table` lists (its first bytes;
 /// the table is `len` bytes long), which only the kernel drives, and
 /// whether they are all of them: false if `table` is not the whole table,
-/// an entry runs past its end, or the frames do not fit MAX_GIC_RANGES.
-/// The entries: GICC (type 0xb: the CPU interface at 32, GICV at 40, GICH
-/// at 48, the CPU's redistributor at 60), GICD (0xc: at 8), GIC MSI frame
-/// (0xd: at 8), GICR (0xe: a discovery range at 4, its length at 12) and
-/// GIC ITS (0xf: at 8).  An address of 0 is none.
+/// an entry runs past its end or is shorter than ACPI's (6.5, 5.2.12.14-18)
+/// minimum for its type, a redistributor range has no length, the table
+/// has no distributor, or the frames do not fit MAX_GIC_RANGES.  The
+/// entries: GICC (type 0xb, at least 76 bytes: the CPU interface at 32,
+/// GICV at 40, GICH at 48, the CPU's redistributor at 60), GICD (0xc, 24:
+/// at 8), GIC MSI frame (0xd, 24: at 8), GICR (0xe, 16: a discovery range
+/// at 4, its length at 12) and GIC ITS (0xf, 20: at 8).  An address of 0 is
+/// none.
 pub fn madt_gic_ranges(table: &[u8], len: usize) -> (crate::fixed::ArrayVec<(u64, u64), MAX_GIC_RANGES>, bool) {
     let mut ranges = crate::fixed::ArrayVec::new();
     let mut complete = table.len() >= len && len >= 44;
+    let mut gicd = false;
     let t = &table[..table.len().min(len)];
     let mut at = 44;
     while at < t.len() {
@@ -1109,27 +1116,73 @@ pub fn madt_gic_ranges(table: &[u8], len: usize) -> (crate::fixed::ArrayVec<(u64
         };
         let u64_at = |i: usize| e.get(i..i + 8).map(|b| u64::from_le_bytes(b.try_into().unwrap()));
         let u32_at = |i: usize| e.get(i..i + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()) as u64);
-        let mut frames: [(Option<u64>, u64); 4] = [(Some(0), 0); 4];
+        let min = match ty {
+            0xb => 76,
+            0xc | 0xd => 24,
+            0xe => 16,
+            0xf => 20,
+            _ => 2,
+        };
+        if e.len() < min {
+            complete = false;
+            at += e.len();
+            continue;
+        }
+        let mut frames: [(u64, u64); 4] = [(0, 0); 4];
         match ty {
             0xb => {
-                frames = [(u64_at(32), GICC_SIZE), (u64_at(40), GICC_SIZE), (u64_at(48), GICC_SIZE), (u64_at(60), GICR_SIZE)];
+                frames = [
+                    (u64_at(32).unwrap(), GICC_SIZE),
+                    (u64_at(40).unwrap(), GICC_SIZE),
+                    (u64_at(48).unwrap(), GICC_SIZE),
+                    (u64_at(60).unwrap(), GICR_SIZE),
+                ];
             }
-            0xc => frames[0] = (u64_at(8), GICD_SIZE),
-            0xd => frames[0] = (u64_at(8), GIC_MSI_SIZE),
-            0xe => frames[0] = (u64_at(4), u32_at(12).unwrap_or(0)),
-            0xf => frames[0] = (u64_at(8), GIC_ITS_SIZE),
+            0xc => {
+                frames[0] = (u64_at(8).unwrap(), GICD_SIZE);
+                gicd |= frames[0].0 != 0;
+            }
+            0xd => frames[0] = (u64_at(8).unwrap(), GIC_MSI_SIZE),
+            0xe => {
+                frames[0] = (u64_at(4).unwrap(), u32_at(12).unwrap());
+                complete &= frames[0].0 == 0 || frames[0].1 != 0;
+            }
+            0xf => frames[0] = (u64_at(8).unwrap(), GIC_ITS_SIZE),
             _ => {}
         }
         for (base, size) in frames {
-            match base {
-                None => complete = false,
-                Some(0) => {}
-                Some(b) => complete &= push_range(&mut ranges, b, size),
+            if base != 0 {
+                complete &= push_range(&mut ranges, base, size);
             }
         }
         at += e.len();
     }
-    (ranges, complete)
+    (ranges, complete && gicd)
+}
+
+/// Root's own devices on an AArch64 machine, which a TPM range must miss
+/// (besides PCI BARs and MSI-X blocks): the GIC's frames (`madt_gic_ranges`),
+/// every ECAM window of the MCFG, each from its first bus (`mcfg_windows`),
+/// and `devices`, what root found itself (UART, RTC, its ECAM window,
+/// GICv2m: (base, size), a size of 0 for none).  None if they do not all
+/// fit.
+pub const MAX_ARM_FORBIDDEN: usize = MAX_GIC_RANGES + MAX_ECAM + 4;
+pub fn arm_tpm_forbidden(
+    gic: &[(u64, u64)],
+    ecam: &[Ecam],
+    devices: &[(u64, u64)],
+) -> Option<crate::fixed::ArrayVec<(u64, u64), MAX_ARM_FORBIDDEN>> {
+    let mut out = crate::fixed::ArrayVec::new();
+    let windows = ecam.iter().map(|w| {
+        let buses = (w.bus_hi as u64).saturating_sub(w.bus_lo as u64) + 1;
+        (w.base.saturating_add((w.bus_lo as u64) << 20), buses << 20)
+    });
+    for (base, size) in gic.iter().copied().chain(windows).chain(devices.iter().copied()) {
+        if size != 0 {
+            out.push((base, size)).ok()?;
+        }
+    }
+    Some(out)
 }
 
 /// The register block of the HPET table `table` (its first bytes): its

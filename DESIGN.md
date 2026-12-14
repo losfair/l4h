@@ -5372,19 +5372,23 @@ cloud Arm instances have) through the ACPI frames it already has, and uses
 FIFO (6) and plain CRB (7) TPMs; the ACPI start method (2, 8), whose AML
 needs root's x86 hardware, and Pluton (13) stay x86's, and Arm's SMC (11)
 and FF-A (15) start methods are unsupported: each is logged and trustd
-serves flags only. The control area, command and response buffers (and
-Pluton's doorbells) must be 4-byte aligned: a 32-bit access to Device
-memory that is not takes an alignment fault there. Besides PCI BARs, a TPM
-range must miss root's own devices: the GIC's frames the MADT lists
-(distributor, CPU interfaces, redistributors, ITS, MSI frames; an
-unreadable or oversized MADT means no TPM), and the UART, RTC, ECAM and
-GICv2m root found (`fdt::hw`). TPM and virtio registers are accessed with
+serves flags only. The CRB control area, whose registers are accessed 32
+bits at a time, must be 4-byte aligned there: a misaligned access to
+Device memory takes an alignment fault (the buffers are accessed a byte at
+a time). Besides PCI BARs and
+MSI-X blocks, a TPM range must miss root's own devices: the GIC's frames
+the MADT lists (distributor, CPU interfaces, redistributors, ITS, MSI
+frames), every ECAM window of the MCFG, and the UART, RTC, ECAM and GICv2m
+root found (`fdt::hw`). An unreadable MADT or MCFG, entries shorter than
+ACPI's minimum, a MADT without a distributor or more frames than root
+keeps mean no TPM. TPM and virtio registers are accessed with
 explicit single-register loads and stores without writeback
 (`l4h_virtio::Mmio`), which a hypervisor emulating the device can decode
 (ESR_EL2.ISV); CRB commands take a `dsb st` before the start bit and a
-`dsb ld` before the response is read. A multikernel secondary there has
-no CPU entropy source for a key of its own (RDRAND), so it serves flags
-only.
+`dsb ld` before the response is read. trustd's key seed there comes from
+TPM2_GetRandom alone (no RDRAND/RDSEED to mix in), and a multikernel
+secondary, which has no CPU entropy source for a key of its own, serves
+flags only.
 
 **Intel TDX.** On FL4 in an Intel TDX trust domain (BootInfo `TDX_INFO`,
 14: GPAW, attributes, TD_CTLS, vCPUs), `fl4-efi` skips TPM PCR 9

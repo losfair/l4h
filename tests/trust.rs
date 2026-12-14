@@ -345,39 +345,90 @@ fn madt_gic_frames() {
     assert!(!madt_gic_ranges(&bad, bad.len()).1);
     let short = madt(&[at8(0xc, 12, 0)]);
     assert!(!madt_gic_ranges(&short, short.len()).1);
+    // Too short for its type, by a byte (GICC 76, GICD and MSI frame 24,
+    // GICR 16, ITS 20); a GICC of 76 bytes (ACPI 5.1) is whole.
+    let gicd = at8(0xc, 24, 0x0800_0000);
+    for (ty, len) in [(0xbu8, 76u8), (0xc, 24), (0xd, 24), (0xe, 16), (0xf, 20)] {
+        let mut e = vec![0u8; len as usize - 1];
+        e[0] = ty;
+        e[1] = len - 1;
+        let t = madt(&[gicd.clone(), e]);
+        assert!(!madt_gic_ranges(&t, t.len()).1, "type {ty:#x}");
+    }
+    let mut c76 = gicc(0, 0, 0, 0x1000_0000);
+    c76.truncate(76);
+    c76[1] = 76;
+    let t = madt(&[gicd.clone(), c76]);
+    assert!(madt_gic_ranges(&t, t.len()).1);
+    // A redistributor range without its length, or of length 0.
+    let mut r12 = gicr_range(0x080a_0000, 0x10_0000);
+    r12.truncate(12);
+    r12[1] = 12;
+    let t = madt(&[gicd.clone(), r12]);
+    assert!(!madt_gic_ranges(&t, t.len()).1);
+    let t = madt(&[gicd.clone(), gicr_range(0x080a_0000, 0)]);
+    assert!(!madt_gic_ranges(&t, t.len()).1);
+    let t = madt(&[gicd.clone(), gicr_range(0, 0)]);
+    assert!(madt_gic_ranges(&t, t.len()).1);
+    // No distributor.
+    let t = madt(&[gicc(0, 0, 0, 0x1000_0000), at8(0xf, 20, 0x0808_0000)]);
+    assert!(!madt_gic_ranges(&t, t.len()).1);
+    let t = madt(&[at8(0xc, 24, 0)]);
+    assert!(!madt_gic_ranges(&t, t.len()).1);
     // More frames, apart, than root keeps: incomplete.
-    let many: Vec<_> = (0..MAX_GIC_RANGES as u64 + 1).map(|i| at8(0xf, 20, 0x1_0000_0000 + i * 0x100_0000)).collect();
+    let mut many: Vec<_> = (0..MAX_GIC_RANGES as u64).map(|i| at8(0xf, 20, 0x1_0000_0000 + i * 0x100_0000)).collect();
+    many.push(gicd.clone());
     let t = madt(&many);
     assert!(!madt_gic_ranges(&t, t.len()).1);
 }
 
 #[test]
 fn aarch64_tpm_ranges() {
-    // root_devices on QEMU virt (GICv3): the GIC's frames, PL011, PL031,
-    // the low ECAM; no fixed ranges on AArch64.
-    let forbidden = [
-        (0x0800_0000u64, GICD_SIZE),
-        (0x0808_0000, 0x00f8_0000),
-        (0x0900_0000, 0x1000),
-        (0x0901_0000, 0x1000),
-        (0x3f00_0000, 1 << 24),
+    // root_devices on QEMU virt (GICv3, ITS): the MADT's GIC frames, the
+    // MCFG's ECAM (all 256 buses of segment 0 from bus 0, beyond the 16
+    // buses root maps), and PL011, PL031, root's ECAM window, no GICv2m.
+    let t = madt(&[
+        gicc(0, 0, 0, 0),
+        at8(0xc, 24, 0x0800_0000),
+        at8(0xf, 20, 0x0808_0000),
+        gicr_range(0x080a_0000, 0x00f6_0000),
+    ]);
+    let (gic, complete) = madt_gic_ranges(&t, t.len());
+    assert!(complete);
+    let ecam = [
+        Ecam { base: 0x40_1000_0000, segment: 0, bus_lo: 0, bus_hi: 255 },
+        Ecam { base: 0x50_0000_0000, segment: 1, bus_lo: 0x10, bus_hi: 0x1f },
     ];
-    let arm = |base: usize, size: usize| tpm_range_allowed_in(base, size, &[], &forbidden);
+    let devices = [(0x0900_0000, 0x1000), (0x0901_0000, 0x1000), (0x3f00_0000, 1 << 24), (0, 0)];
+    let forbidden = arm_tpm_forbidden(&gic, &ecam, &devices).unwrap();
+    let arm = |base: u64, size: usize| tpm_range_allowed_in(base as usize, size, &[], &forbidden);
     // QEMU virt's platform bus (tpm-crb-device, tpm-tis-device), and the
     // PC's TPM address, which is nothing special on Arm.
     assert!(arm(0x0c00_0000, 0x1000));
     assert!(arm(0x0c00_0000, TPM_RANGE_MAX));
     assert!(arm(0xfed4_0000, 0x1000));
-    // The GIC distributor, a redistributor, the UART, the RTC, ECAM.
+    // The GIC distributor, ITS, a redistributor, the UART, the RTC, ECAM.
     assert!(!arm(0x0800_0000, 0x1000));
     assert!(!arm(0x0800_f000, 0x2000));
+    assert!(!arm(0x0809_0000, 0x1000));
+    assert!(!arm(0x08a0_0000, 0x1000));
     assert!(!arm(0x0900_0000, 0x1000));
     assert!(!arm(0x0901_0000, 0x1000));
-    assert!(!arm(0x08a0_0000, 0x1000));
     assert!(!arm(0x3f80_0000, 0x1000));
+    // The MCFG's windows, whole: bus 255 of segment 0, segment 1's buses
+    // from 0x10 (not below), up to 0x1f.
+    assert!(!arm(0x40_1000_0000 + (255 << 20), 0x1000));
+    assert!(arm(0x40_1000_0000 + (256 << 20), 0x1000));
+    assert!(arm(0x50_0000_0000 + (0xf << 20), 0x1000));
+    assert!(!arm(0x50_0000_0000 + (0x10 << 20), 0x1000));
+    assert!(!arm(0x50_0000_0000 + (0x1f << 20) + 0xf000, 0x1000));
+    assert!(arm(0x50_0000_0000 + (0x20 << 20), 0x1000));
     // HPET, I/O APIC and LAPIC addresses are not refused for themselves.
-    assert!(arm(HPET_DEFAULT.0 as usize, 0x1000));
-    assert!(arm(LAPIC_MSI.0 as usize, 0x1000));
+    assert!(arm(HPET_DEFAULT.0, 0x1000));
+    assert!(arm(LAPIC_MSI.0, 0x1000));
+    // More than root keeps: none.
+    let many = [(0x1000u64, 0x1000u64); MAX_ARM_FORBIDDEN + 1];
+    assert!(arm_tpm_forbidden(&many, &[], &[]).is_none());
 }
 
 #[test]
@@ -388,6 +439,10 @@ fn tpm_fifo_address() {
     // None: the PC's standard address on x86, never guessed on Arm.
     assert_eq!(tpm_tis_base(0, Some(TPM_TIS_PC_BASE)), Some(0xfed4_0000));
     assert_eq!(tpm_tis_base(0, None), None);
+    // An address in page 0 is none.
+    assert_eq!(tpm_tis_base(0x40, None), None);
+    assert_eq!(tpm_tis_base(0xfff, Some(TPM_TIS_PC_BASE)), Some(0xfed4_0000));
+    assert_eq!(tpm_tis_base(0x1000, None), Some(0x1000));
 }
 
 #[test]

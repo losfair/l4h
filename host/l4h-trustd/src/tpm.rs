@@ -284,12 +284,13 @@ impl Tpm {
         for (i, &b) in self.cbuf[..cmd].iter().enumerate() {
             w8(self.cmd.0 + i, b);
         }
+        #[cfg(not(target_arch = "aarch64"))]
         core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
-        // On AArch64 the fence is a DMB ISH, and the TPM (Device memory,
-        // outer shareable) may be a peripheral apart from its buffer: the
-        // command is complete in it before the start bit is set, as
-        // Linux's iowrite32 orders it (a vTPM a hypervisor emulates sees
-        // each access trap in order anyway).
+        // On AArch64 the TPM is Device memory (outer shareable), and its
+        // buffer may be a peripheral apart from its control area: a DSB
+        // completes the command's stores before the start bit is set
+        // (stronger than the DMB OSHST of Linux's writel; a vTPM a
+        // hypervisor emulates sees each access trap in order anyway).
         #[cfg(target_arch = "aarch64")]
         unsafe { core::arch::asm!("dsb st", options(nostack, preserves_flags)) };
         // The start register, also with the other start methods (the

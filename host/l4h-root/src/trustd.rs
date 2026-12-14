@@ -448,13 +448,21 @@ impl TpmFrames {
             let n = (PAGE - at % PAGE).min(buf.len() - done);
             let f = self.frame(alloc, devmem, at)?;
             let dst = &mut buf[done..done + n];
-            // A load at a time through l4h_virtio::Mmio, which has no
-            // writeback addressing a hypervisor emulating the TPM (a cloud
-            // vTPM on AArch64: ESR_EL2.ISV) could not decode.
+            // Through l4h_virtio::Mmio, which has no writeback addressing a
+            // hypervisor emulating the TPM (a cloud vTPM on AArch64:
+            // ESR_EL2.ISV) could not decode: 32 bits at a time where
+            // aligned, as the CRB registers are, else a byte at a time.
             win.with_frame_attrs(&abs_of(f), attrs, |p| {
                 let src = l4h_virtio::Mmio(p as usize + at % PAGE);
-                for (i, b) in dst.iter_mut().enumerate() {
-                    *b = src.r8(i);
+                let mut i = 0;
+                while i < dst.len() {
+                    if (at + i) % 4 == 0 && dst.len() - i >= 4 {
+                        dst[i..i + 4].copy_from_slice(&src.r32(i).to_le_bytes());
+                        i += 4;
+                    } else {
+                        dst[i] = src.r8(i);
+                        i += 1;
+                    }
                 }
             });
             done += n;
@@ -463,13 +471,13 @@ impl TpmFrames {
     }
 }
 
-/// Memory of root's own devices a TPM must not be at, besides PCI BARs
-/// (`tpm_range_ok`) and the architecture's fixed ranges
-/// (trust::TPM_FORBIDDEN): on AArch64 the GIC's frames (from the MADT), the
-/// UART, RTC, ECAM and GICv2m root found (fdt::hw).  None if they cannot all
-/// be known, and then no TPM is used.
-const MAX_FORBIDDEN: usize = trust::MAX_GIC_RANGES + 4;
-type Forbidden = ArrayVec<(u64, u64), MAX_FORBIDDEN>;
+/// Memory of root's own devices a TPM must not be at, besides PCI BARs and
+/// MSI-X blocks (`tpm_range_ok`) and the architecture's fixed ranges
+/// (trust::TPM_FORBIDDEN): on AArch64 the GIC's frames (from the MADT),
+/// every ECAM window of the MCFG, and the UART, RTC, ECAM and GICv2m root
+/// found (fdt::hw); trust::arm_tpm_forbidden.  None if they cannot all be
+/// known, and then no TPM is used.
+type Forbidden = ArrayVec<(u64, u64), { trust::MAX_ARM_FORBIDDEN }>;
 
 #[cfg(target_arch = "x86_64")]
 fn root_devices(_bootinfo: &sel4::BootInfoPtr, _phys: &mut crate::acpi::Phys) -> Option<Forbidden> {
@@ -484,35 +492,44 @@ fn root_devices(bootinfo: &sel4::BootInfoPtr, phys: &mut crate::acpi::Phys) -> O
         _ => (ArrayVec::new(), false),
     };
     if !complete {
-        log!("l4h-root: the MADT cannot be read, or lists more than {} GIC frames", trust::MAX_GIC_RANGES);
+        log!("l4h-root: the MADT cannot be read, has no GIC distributor, or lists more than {} GIC frames", trust::MAX_GIC_RANGES);
         return None;
     }
-    let mut out = Forbidden::new();
-    for &(b, s) in gic.iter() {
-        out.must_push((b, s));
-    }
-    let hw = crate::fdt::hw();
-    for (base, size) in [
-        (hw.pl011_base, PAGE as u64),
-        (hw.pl031_base, PAGE as u64),
-        (Some(hw.pci_ecam.0), hw.pci_ecam.1 as u64),
-        (hw.gicv2m.map(|(b, _)| b as usize), trust::GIC_MSI_SIZE),
-    ] {
-        if let Some(b) = base.filter(|_| size != 0) {
-            out.must_push((b as u64, size));
+    let mut buf = [0; trust::MCFG_MAX];
+    let ecam = match crate::acpi::find_len(bootinfo, phys, b"MCFG", &mut buf) {
+        Ok(None) => ArrayVec::new(),
+        Ok(Some((t, len))) => match trust::mcfg_windows(t, len) {
+            (w, true) => w,
+            (_, false) => {
+                log!("l4h-root: the MCFG cannot be read whole, or lists more than {} ECAM windows", trust::MAX_ECAM);
+                return None;
+            }
+        },
+        Err(crate::acpi::Unreadable) => {
+            log!("l4h-root: the MCFG cannot be read");
+            return None;
         }
-    }
-    Some(out)
+    };
+    let hw = crate::fdt::hw();
+    let page = |b: Option<usize>| b.map_or((0, 0), |b| (b as u64, PAGE as u64));
+    let devices = [
+        page(hw.pl011_base),
+        page(hw.pl031_base),
+        (hw.pci_ecam.0 as u64, hw.pci_ecam.1 as u64),
+        hw.gicv2m.map_or((0, 0), |(b, _)| (b, trust::GIC_MSI_SIZE)),
+    ];
+    trust::arm_tpm_forbidden(&gic, &ecam, &devices)
 }
 
 fn tpm_range_ok(
     base: usize,
     size: usize,
     forbidden: &[(u64, u64)],
+    msix_blocks: &[(u64, u64)],
     ctrls: &[crate::blkd::Controller],
     balloon: Option<&crate::pci::Device>,
 ) -> bool {
-    if !trust::tpm_range_allowed(base, size, forbidden) {
+    if !trust::tpm_range_allowed(base, size, forbidden) || !trust::tpm_range_allowed(base, size, msix_blocks) {
         return false;
     }
     !ctrls.iter().map(|c| &c.pci)
@@ -535,6 +552,7 @@ fn find_tpm(
     win: &mut Window,
     acpi_frames: &mut crate::acpi::Frames,
     tpm_frames: &mut TpmFrames,
+    msix_blocks: &[(u64, u64)],
     ctrls: &[crate::blkd::Controller],
     balloon: Option<&crate::pci::Device>,
     in_td: bool,
@@ -558,7 +576,7 @@ fn find_tpm(
         };
         (t_len, forbidden)
     };
-    let tpm_range_ok = |base, size| tpm_range_ok(base, size, &forbidden, ctrls, balloon);
+    let tpm_range_ok = |base, size| tpm_range_ok(base, size, &forbidden, msix_blocks, ctrls, balloon);
     let t = &buf[..t_len];
     let u64_at = |i: usize| u64::from_le_bytes(t[i..i + 8].try_into().unwrap()) as usize;
     let control = u64_at(40);
@@ -596,8 +614,9 @@ fn find_tpm(
     if control == 0 {
         return unusable("no control area");
     }
-    // The registers are read and written 32 bits at a time.
-    if !trust::tpm_regs_aligned(&[control]) {
+    // The registers are read and written 32 bits at a time: on AArch64 a
+    // misaligned one would fault.
+    if cfg!(target_arch = "aarch64") && !trust::tpm_regs_aligned(&[control]) {
         return unusable("control area not 4-byte aligned");
     }
     // Validate the CRB control area range before reading it.
@@ -618,7 +637,9 @@ fn find_tpm(
     }
     // The control area and the buffers it names, read through dedicated TPM frames.
     let mut regs = [0; 0x30];
-    tpm_frames.read_into_attrs(alloc, devmem, win, control, &mut regs, DEVICE_ATTRS)?;
+    if tpm_frames.read_into_attrs(alloc, devmem, win, control, &mut regs, DEVICE_ATTRS).is_none() {
+        return unusable("cannot read the CRB control area");
+    }
     let w32 = |i: usize| u32::from_le_bytes(regs[i..i + 4].try_into().unwrap()) as usize;
     let (cmd, cmd_size) = (w32(0x1c) | w32(0x20) << 32, w32(0x18));
     let (rsp, rsp_size) = (w32(0x28) | w32(0x2c) << 32, w32(0x24));
@@ -627,9 +648,6 @@ fn find_tpm(
     }
     if cmd_size > trust::TPM_CRB_BUF_MAX || rsp_size > trust::TPM_CRB_BUF_MAX {
         return unusable("command or response buffer exceeds 64 KiB");
-    }
-    if !trust::tpm_regs_aligned(&[cmd, rsp]) {
-        return unusable("command or response buffer not 4-byte aligned");
     }
     l.ctrl = l.range(control, 0x30);
     l.cmd = l.range(cmd, cmd_size).map(|(r, off)| (r, off, cmd_size));
@@ -640,9 +658,6 @@ fn find_tpm(
         // start method parameters.
         if t.len() < 52 + 16 {
             return unusable("no Pluton doorbells");
-        }
-        if !trust::tpm_regs_aligned(&[u64_at(52), u64_at(60)]) {
-            return unusable("Pluton doorbells not 4-byte aligned");
         }
         l.start_bell = l.range(u64_at(52), 4);
         l.reply_bell = l.range(u64_at(60), 4);
@@ -666,6 +681,7 @@ pub fn spawn(
     asids: &mut AsidPools,
     info: &HostInfo,
     frames: &mut crate::acpi::Frames,
+    msix_blocks: &[(u64, u64)],
     ctrls: &[crate::blkd::Controller],
     balloon: Option<&crate::pci::Device>,
 ) -> Option<Trustd> {
@@ -698,7 +714,7 @@ pub fn spawn(
         return without_tpm(alloc, win, asids, info, trust::TPM_NONE, &ev);
     }
     let mut tpm_frames = TpmFrames::new();
-    let Some(l) = find_tpm(bootinfo, alloc, devmem, win, frames, &mut tpm_frames, ctrls, balloon, ev.in_td) else {
+    let Some(l) = find_tpm(bootinfo, alloc, devmem, win, frames, &mut tpm_frames, msix_blocks, ctrls, balloon, ev.in_td) else {
         return flags_only(alloc, win, asids, info, &ev);
     };
     // Carve every page of each TPM range into `tpm_frames` (isolated from `frames`).

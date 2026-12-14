@@ -34,13 +34,11 @@ aarch64-linux-gnu-objcopy --strip-debug "$l4h_linux_out/vmlinux" "$out/vmlinux"
 nonce=$(head -c 64 /dev/urandom | od -An -tx1 | tr -d ' \n')
 cmdline="console=hvc0 quiet attest_nonce=$nonce"
 printf 'dom0_disks=0\ndom0_mem_mb=%s\ndom0_cmdline="%s"\n' "${L4H_DOM0_MEM_MB:-768}" "$cmdline" >"$out/l4h.conf"
-L4H_GUEST_KERNEL=$out/vmlinux L4H_DOM0_INITRD=$out/dom0.cpio.gz L4H_CONFIG=$out/l4h.conf \
-    "$root/tools/mkfl4-efi-aarch64.sh" "$out/attest.efi" \
+# The shipped loader (boot/l4h-fl4-efi), which measures what it loads into
+# PCR 9; dom0's initrd and l4h.conf come from the ESP (run-fl4-aarch64.sh).
+L4H_GUEST_KERNEL=$out/vmlinux L4H_GUEST_SDK= "$root/tools/mkfl4-release-efi.sh" "$out/attest.efi" \
     "$root/host/target/aarch64-sel4-roottask/debug/l4h-root.elf" \
     "$root/build/sel4-fl4-aarch64/bin/kernel.elf"
-# swtpm's socket path must fit sockaddr_un (108 bytes): not under $out.
-tpm=$(mktemp -d /tmp/l4h-tpm.XXXXXX)
-trap 'rm -rf "$tpm"' EXIT
 kill_tree() {
     local c
     for c in $(pgrep -P "$1"); do
@@ -48,13 +46,19 @@ kill_tree() {
     done
     kill "$1" 2>/dev/null || true
 }
+# swtpm's socket path must fit sockaddr_un (108 bytes): not under $out.
+tpm=$(mktemp -d /tmp/l4h-tpm.XXXXXX)
+active_qemu=
+trap '[ -n "$active_qemu" ] && kill_tree "$active_qemu"; rm -rf "$tpm"' EXIT
 boot() {  # boot <name> <tpm device>
     local log=$out/$1.log
     "$root/tools/swtpm.sh" "$tpm"
-    L4H_QEMU_ACPI=on timeout "${ATTESTTEST_TIMEOUT:-1200}" "$root/tools/run-fl4-aarch64.sh" "$out/attest.efi" \
+    L4H_QEMU_ACPI=on L4H_DOM0_INITRD=$out/dom0.cpio.gz L4H_CONFIG=$out/l4h.conf \
+        timeout "${ATTESTTEST_TIMEOUT:-1200}" "$root/tools/run-fl4-aarch64.sh" "$out/attest.efi" \
         -chardev socket,id=tpm,path="$tpm/sock" -tpmdev emulator,id=tpm0,chardev=tpm \
         -device "$2",tpmdev=tpm0 </dev/null >"$log" 2>&1 &
     local qemu=$!
+    active_qemu=$qemu
     while kill -0 "$qemu" 2>/dev/null; do
         if grep -aq "ATTEST: done\|l4h-vmmgr: all guests stopped" "$log"; then
             sleep 1
@@ -64,6 +68,7 @@ boot() {  # boot <name> <tpm device>
         sleep 2
     done
     wait "$qemu" 2>/dev/null || true
+    active_qemu=
     sed 's/\x1b\[[0-9;]*[a-zA-Z]//g' "$log" | grep -aE "ATTEST|trustd|TPM|panic" | cut -c1-160 || true
 }
 field() {  # field <log> <what> <out file>
