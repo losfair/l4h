@@ -211,11 +211,17 @@ impl Iommu {
     /// The address AND data to put in an MSI/MSI-X entry. Intel carries
     /// the remapping index in the address; AMD carries it in the data.
     pub fn msi(&mut self, domain: Domain, vector: u64) -> (u64, u32) {
+        self.msi_to(domain, vector, crate::partition::msi_dest())
+    }
+
+    /// The same, to APIC ID `dest` (a service CPU's, service.rs): in the
+    /// address, or with remapping in the remapping entry.
+    pub fn msi_to(&mut self, domain: Domain, vector: u64, dest: u32) -> (u64, u32) {
         match (self, domain) {
-            (_, Domain::None) => (pci::msi_address(), pci::msi_data(vector)),
-            (Self::Amd(a), Domain::Amd(d)) => (pci::msi_address(), a.msi_data(d, vector)),
+            (_, Domain::None) => (pci::msi_address_to(dest), pci::msi_data(vector)),
+            (Self::Amd(a), Domain::Amd(d)) => (pci::msi_address_to(dest), a.msi_data(d, vector, dest)),
             #[cfg(target_arch = "x86_64")]
-            (Self::Intel(i), Domain::Intel(d)) => i.msi(d, vector),
+            (Self::Intel(i), Domain::Intel(d)) => i.msi(d, vector, dest),
             #[cfg(target_arch = "x86_64")]
             _ => panic!("IOMMU domain belongs to another backend"),
         }

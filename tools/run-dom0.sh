@@ -52,6 +52,8 @@ trap 'rm -f "$cfg"' EXIT
     [ -z "${L4H_PCIE_ACS:-}" ] || printf 'pcie_acs=%s\n' "$L4H_PCIE_ACS"
     [ -z "${L4H_NIC_AUTO:-}" ] || printf 'nic_auto=%s\n' "$L4H_NIC_AUTO"
     [ -z "${L4H_NIC_MAX_RESTARTS:-}" ] || printf 'nic_max_restarts=%s\n' "$L4H_NIC_MAX_RESTARTS"
+    [ -z "${L4H_SMT_POLICY:-}" ] || printf 'smt_policy=%s\n' "$L4H_SMT_POLICY"
+    [ -z "${L4H_SERVICE_CPUS:-}" ] || printf 'service_cpus=%s\n' "$L4H_SERVICE_CPUS"
     [ -z "${L4H_CONFIG:-}" ] || cat "$L4H_CONFIG"
 } >"$cfg"
 env -u L4H_DOM0_CMDLINE -u L4H_DOM0_MEM_MB -u L4H_DOM0_VCPUS -u L4H_DOM0_IO_POOL_MB \
@@ -60,7 +62,7 @@ env -u L4H_DOM0_CMDLINE -u L4H_DOM0_MEM_MB -u L4H_DOM0_VCPUS -u L4H_DOM0_IO_POOL
     -u L4H_UPLINK_NIC -u L4H_UPLINK2_NIC -u L4H_BOOT_DISK \
     -u L4H_SERIAL_PORT -u L4H_SERIAL_IRQ -u L4H_FB_CONSOLE \
     -u L4H_IOMMU -u L4H_IOMMU_INTREMAP -u L4H_PCIE_ACS \
-    -u L4H_NIC_AUTO -u L4H_NIC_MAX_RESTARTS \
+    -u L4H_NIC_AUTO -u L4H_NIC_MAX_RESTARTS -u L4H_SERVICE_CPUS \
     "$l4h_host_build"
 L4H_CONFIG="$cfg" "$l4h_qemu" "$root/host/target/$l4h_target/$l4h_profile/l4h-root.elf" \
     ${L4H_QEMU_ARGS:-} </dev/null >"$log" 2>&1 &

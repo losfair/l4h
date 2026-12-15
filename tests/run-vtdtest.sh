@@ -21,6 +21,15 @@ if [ "${1:-}" = --qemu ] || [ "${1:-}" = --qemu-only ]; then
     "$root/tests/run-nettest.sh"
     cp "$root/build/qemu.log" "$out/net.log"
     python3 "$root/tests/vtd-net-qemu.py"
+    # Service CPUs (DESIGN.md §7.8): with one of the 4 CPUs, blkd, netd
+    # and the nicd run on CPU 3 and their MSI-X are remapped to it.
+    L4H_SERVICE_CPUS=1 BLKTEST_DEV=nvme "$root/tests/run-blktest.sh"
+    cp "$root/build/qemu.log" "$out/service-nvme.log"
+    grep -aq 'l4h-root: 1 service CPU(s) of 1 asked: 0x8' "$out/service-nvme.log"
+    grep -aq 'blkd on CPU 3, MSIs to APIC ID 3' "$out/service-nvme.log"
+    L4H_SERVICE_CPUS=1 "$root/tests/run-nettest.sh"
+    cp "$root/build/qemu.log" "$out/service-net.log"
+    grep -aq 'l4h-root: netd on CPU 3' "$out/service-net.log"
     "$root/tests/run-monitor.sh"
     cp "$root/build/qemu-monitor.log" "$out/monitor.log"
     python3 "$root/tests/vtd-qemu.py"

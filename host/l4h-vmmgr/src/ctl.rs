@@ -161,6 +161,8 @@ fn execute(h: &mut Vmmgr, caller: usize, req: &abi::CtlReq, resp: &mut abi::CtlR
             resp.vals[4] = h.guests.iter().flatten().count() as u64;
             resp.data[..8].copy_from_slice(&(h.info.topology.physical_cores() as u64).to_le_bytes());
             resp.data[8..16].copy_from_slice(&abi::host_caps(&h.info.cpu_id, crate::provider::has_arm_pac()).to_le_bytes());
+            resp.data[16..24].copy_from_slice(&crate::sched::smt_abi(h.info.smt).to_le_bytes());
+            resp.data[24..32].copy_from_slice(&(l4h_host::net::MAX_PORTS as u64).to_le_bytes());
             Ok(())
         }
         abi::CTL_IOMMU_INFO | abi::CTL_DISK_INFO | abi::CTL_BLK_INFO | abi::CTL_SWITCH_CREATE | abi::CTL_SWITCH_ATTACH_UPLINK
@@ -195,10 +197,16 @@ fn execute(h: &mut Vmmgr, caller: usize, req: &abi::CtlReq, resp: &mut abi::CtlR
             if !(crate::guest::RAM_MIN..=crate::guest::RAM_MAX).contains(&ram) {
                 return Err(EINVAL);
             }
-            if a[5] & !abi::VM_CREATE_HVM != 0 {
+            if a[5] & !(abi::VM_CREATE_HVM | abi::VM_CREATE_SMT) != 0 {
                 return Err(EINVAL);
             }
             let hvm = a[5] & abi::VM_CREATE_HVM != 0;
+            // Its own SMT policy (0: the node's); keeping siblings idle is
+            // the node's to say, a VM leases whole cores instead.
+            let smt = match (a[5] & abi::VM_CREATE_SMT) >> abi::VM_CREATE_SMT_SHIFT {
+                0 => None,
+                v => Some(crate::sched::smt_of(v - 1).filter(|&s| s != crate::sched::Smt::NoSharing).ok_or(EINVAL)?),
+            };
             let io_pool = if a[4] != 0 {
                 a[4] as usize
             } else if hvm {
@@ -217,15 +225,16 @@ fn execute(h: &mut Vmmgr, caller: usize, req: &abi::CtlReq, resp: &mut abi::CtlR
                 if !crate::hvm::available(&h.info) {
                     return Err(ENODEV);
                 }
-                let cfg = GuestConfig { name, ram, vcpus, io_pool, vspaces: 0, ram_base: 0, dom0: false, hvm: true };
+                let cfg = GuestConfig { name, ram, vcpus, io_pool, vspaces: 0, ram_base: 0, dom0: false, hvm: true, smt };
                 resp.vals[0] = h.create_guest(&cfg)? as u64;
                 return Ok(());
             }
-            // a[2]: optional VSpace pool size (0 = default 64, else 64..=512
-            // and at least vcpus).  a[3] is unused (guests' objects come from
-            // their own RAM).
+            // a[2]: optional VSpace pool size (0 = default: max(64, vcpus),
+            // less when ASIDs run short, Vmmgr::default_vspaces; else
+            // 64..=512 and at least vcpus).  a[3] is unused (guests'
+            // objects come from their own RAM).
             let vspaces = if a[2] == 0 {
-                crate::guest::DEFAULT_VSPACES.max(vcpus)
+                h.default_vspaces(vcpus)
             } else {
                 usize::try_from(a[2])
                     .ok()
@@ -243,6 +252,7 @@ fn execute(h: &mut Vmmgr, caller: usize, req: &abi::CtlReq, resp: &mut abi::CtlR
                 ram_base,
                 dom0: false,
                 hvm: false,
+                smt,
             };
             let id = h.create_guest(&cfg)?;
             resp.vals[0] = id as u64;
@@ -351,7 +361,8 @@ fn execute(h: &mut Vmmgr, caller: usize, req: &abi::CtlReq, resp: &mut abi::CtlR
                         State::Stopped => abi::VM_STOPPED,
                     },
                     vcpus: g.vcpus.len() as u32,
-                    flags: if g.hvm.is_some() { abi::VM_FLAG_HVM } else { 0 },
+                    flags: if g.hvm.is_some() { abi::VM_FLAG_HVM } else { 0 }
+                        | (crate::sched::smt_abi(g.smt) as u32) << abi::VM_FLAG_SMT_SHIFT,
                     ram: (g.owned_ram() + crate::memd::hotplug(g.id).plugged as usize * abi::HP_SIZE) as u64,
                     name: [0; abi::CTL_NAME_MAX],
                 };

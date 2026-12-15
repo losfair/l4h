@@ -81,9 +81,9 @@ regions! {
     UART = 0x6000_0200_0000, PAGE;
     /// The two windows on frames of guests and components (window.rs).
     WINDOWS = 0x7000_0000_0000, 2 * PAGE;
-    /// The events, status and result pages root shares with vmmgr
+    /// The status and result pages root shares with vmmgr
     /// (vmmgr.rs).
-    VMMGR_PAGES = 0x7100_0000_0000, 2 * PAGE;
+    VMMGR_PAGES = 0x7100_0000_0000, (l4h_host::vmmgr::STATUS_PAGES + 1) * PAGE;
     /// dom0's control data area (CTL_BLK_WRITE source), read-only.
     CTL_DATA = 0x7180_0000_0000, l4h_abi::CTL_LOAD_MAX as usize;
     /// The boot framebuffer (dashboard.rs).
@@ -91,7 +91,7 @@ regions! {
     /// The boot loader's modules, one after another (bootmod.rs).
     MODULES = 0x7300_0000_0000, 64 * GIB;
     /// trustd's guest registry (trustd.rs).
-    TRUSTD_REGISTRY = 0x7500_0000_0000, PAGE;
+    TRUSTD_REGISTRY = 0x7500_0000_0000, l4h_host::trust::REGISTRY_PAGES * PAGE;
     /// trustd flags, read-only in root.
     TRUSTD_FLAGS = 0x7500_0001_0000, l4h_host::trust::FLAGS_SIZE;
     /// trustd's relay to other partitions' trustds (trustd.rs).

@@ -48,15 +48,32 @@ pub struct Port {
     /// Set by netd while it holds frames for a full RX ring: the client
     /// kicks netd after freeing RX slots.
     pub rx_wanted: u32,
-    pub reserved: [u32; 10],
+    /// The client's kick (`kick_port`): non-zero while netd has work here
+    /// it has not taken (`take_kicks`).  Only a hint: netd checks the
+    /// rings whatever it says.
+    pub kick: core::sync::atomic::AtomicU32,
+    pub reserved: [u32; 9],
     pub tx_slots: [Slot; RING_SIZE],
     pub rx_slots: [Slot; RING_SIZE],
 }
 
 pub const PORT_PAGES: usize = core::mem::size_of::<Port>().div_ceil(4096);
+// The kick took a reserved word: the layout the VMMs and netd share is as before.
+const _: () = assert!(core::mem::offset_of!(Port, tx_slots) == 320 && core::mem::offset_of!(Port, kick) == 280);
 
-/// Ports netd serves; port p kicks netd with badges::netd::PORT bit p.
-pub const MAX_PORTS: usize = 48;
+/// Ports netd serves.  They kick netd in groups of PORT_GROUP: port p
+/// with badges::netd::PORT bit p / PORT_GROUP, after it set its kick word
+/// (`kick_port`), which netd takes back for each port of a group it was
+/// signalled for (`take_kicks`).  At most 256: root's generated MACs hold
+/// the port in a byte.
+pub const MAX_PORTS: usize = 256;
+/// A signal costs netd a take of each kick word of the group, raised or
+/// not: groups of 8 keep one busy port's wakeup to 8 takes.  The 32 bits
+/// they need fit below the uplinks' (badges::netd); groups of 4 would need
+/// 64.  A group is not a word of PortSet.
+pub const PORT_GROUP: usize = 8;
+pub const PORT_GROUPS: usize = MAX_PORTS / PORT_GROUP;
+const _: () = assert!(MAX_PORTS.is_multiple_of(PORT_GROUP) && MAX_PORTS <= 256 && PORT_GROUPS <= 32);
 /// Uplinks: channels to nicds.  Any of them signals badges::netd::UPLINK,
 /// and netd looks at them all.
 pub const MAX_UPLINKS: usize = 16;
@@ -73,13 +90,35 @@ pub const LINK_CHANNEL_MAX: usize = 2 << 20;
 pub const MAX_SWITCHES: usize = MAX_PORTS + MAX_UPLINKS;
 
 /// netd address space: port p at port_va(p), link l's channel, uplink n's.
+/// The ports have the first 4 GiB of SHARED_VA (room for 1024), the links
+/// what follows.
 pub const fn port_va(p: usize) -> usize {
     crate::SHARED_VA + p * 0x40_0000
 }
 /// Link l's channel.
 pub const fn link_va(l: usize) -> usize {
-    crate::SHARED_VA + 0x1000_0000 + l * LINK_CHANNEL_MAX
+    crate::SHARED_VA + 0x1_0000_0000 + l * LINK_CHANNEL_MAX
 }
+
+/// netd's frame pool (l4h-netd's pool.rs): chunks of POOL_CHUNK bytes, of
+/// which every backlog (a guest port's, an uplink's) keeps a reserve of
+/// POOL_RESERVE (two frames of any size) whatever the others hold.  The
+/// pool in netd's image covers POOL_BASE_PORTS ports and every uplink, as
+/// before there were more ports; for each guest port beyond them root
+/// maps a reserve's worth of fresh frames more (POOL_STEP_PAGES at
+/// pool_grow_va(step), AddPort's `pool`) before it adds the port.  They
+/// stay netd's, as a port's page tables do: a host pays for the most ports
+/// it has had at once, and one that never has more than 48 nothing.
+pub const POOL_CHUNK: usize = 2048;
+pub const POOL_RESERVE: usize = 2 * MAX_FRAME.div_ceil(POOL_CHUNK);
+pub const POOL_BASE_PORTS: usize = 48;
+pub const POOL_STEP_PAGES: usize = POOL_RESERVE * POOL_CHUNK / 4096;
+pub const POOL_MAX_STEPS: usize = MAX_PORTS - POOL_BASE_PORTS;
+pub const fn pool_grow_va(step: usize) -> usize {
+    crate::SHARED_VA + 0x2_0000_0000 + step * POOL_STEP_PAGES * 4096
+}
+const _: () = assert!((POOL_RESERVE * POOL_CHUNK).is_multiple_of(4096)
+    && link_va(MAX_LINKS) <= pool_grow_va(0) && pool_grow_va(POOL_MAX_STEPS) <= crate::MMIO_VA);
 pub const fn uplink_va(n: usize) -> usize {
     crate::MMIO_VA + n * UPLINK_CHANNEL_MAX
 }
@@ -140,8 +179,10 @@ crate::protocol! {
     /// instead (Published).
     pub mod call (from: Sender) {
         /// Port `port` on `switch`, with MAC `mac` (low 48 bits) and
-        /// NETD_PORT_* `flags`.
-        AddPort / add_port = 1 from [Root] (port: usize, switch: usize, mac: u64, flags: u64, alias: u64) -> ();
+        /// NETD_PORT_* `flags`.  Root has mapped `pool` steps of frames for
+        /// the frame pool (pool_grow_va), enough for the reserves of every
+        /// port netd has then: netd refuses a port its pool cannot cover.
+        AddPort / add_port = 1 from [Root] (port: usize, switch: usize, mac: u64, flags: u64, alias: u64, pool: usize) -> ();
         /// netd no longer touches the port's memory, nor signals its
         /// client, once it has counted this done.
         RemovePort / remove_port = 2 from [Root] (port: usize) -> ();
@@ -190,6 +231,12 @@ const _: () = assert!(call::Request::MAX_WORDS <= crate::mailbox::ARGS
 /// Endpoints and rules netd holds.
 pub const MAX_STEER_ENDPOINTS: usize = 16;
 pub const MAX_STEER_RULES: usize = 128;
+/// Steering keeps switches and target ports in 64-bit masks (and dom0
+/// names targets so, abi::CTL_STEER_SET): an endpoint is on one of the
+/// first 64 switches, a rule's target one of the first 64 ports.  Root
+/// refuses others; netd ignores them.
+pub const MAX_STEER_SWITCHES: usize = 64;
+pub const MAX_STEER_TARGETS: usize = 64;
 
 /// What netd publishes for root (host::mailbox::PUBLISHED_OFFSET).  The
 /// counters are netd's word: root only reports them.
@@ -208,7 +255,7 @@ pub struct Published {
     /// Per rule: inbound frames, return frames.
     pub rules: [[core::sync::atomic::AtomicU64; 2]; MAX_STEER_RULES],
 }
-const _: () = assert!(core::mem::size_of::<Published>() <= 4096);
+const _: () = assert!(core::mem::size_of::<Published>() <= crate::mailbox::PUBLISHED_PAGES * 4096);
 
 /// Published::uplinks state: none, waiting for the offer, up (offer
 /// read), refused (the offer), broken (the nicd broke the channel).
@@ -224,6 +271,130 @@ pub const UPLINK_LINK: usize = 2;
 pub const UPLINK_RX: usize = 3;
 pub const UPLINK_TX: usize = 4;
 pub const UPLINK_DROPS: usize = 5;
+
+/// A set of ports, a bit each: netd's ports to serve, root's ports netd
+/// has not let go of yet.  Port p is bit p % 64 of word p / 64, whatever
+/// its kick group.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct PortSet(pub [u64; MAX_PORTS / 64]);
+const _: () = assert!(MAX_PORTS.is_multiple_of(64));
+
+impl PortSet {
+    pub const EMPTY: PortSet = PortSet([0; MAX_PORTS / 64]);
+
+    pub const fn has(&self, p: usize) -> bool {
+        p < MAX_PORTS && self.0[p / 64] & 1 << (p % 64) != 0
+    }
+
+    pub fn add(&mut self, p: usize) {
+        self.0[p / 64] |= 1 << (p % 64);
+    }
+
+    pub fn remove(&mut self, p: usize) {
+        if p < MAX_PORTS {
+            self.0[p / 64] &= !(1 << (p % 64));
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.iter().all(|&w| w == 0)
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.iter().map(|w| w.count_ones() as usize).sum()
+    }
+
+    /// The lowest port in the set.
+    pub fn first(&self) -> Option<usize> {
+        self.iter_from(0).next()
+    }
+
+    /// The ports of the set from `start` up, then from 0 below it: the
+    /// order of a pass of netd's that starts there (l4h-netd's turns.rs).
+    /// Only the set's words are looked at, not every port.
+    pub fn iter_from(self, start: usize) -> impl Iterator<Item = usize> {
+        let start = start % MAX_PORTS;
+        self.bits(start, MAX_PORTS).chain(self.bits(0, start))
+    }
+
+    fn bits(self, lo: usize, hi: usize) -> impl Iterator<Item = usize> {
+        (lo / 64..hi.div_ceil(64)).flat_map(move |w| {
+            // The word's ports in [lo, hi).
+            let from = lo.saturating_sub(w * 64).min(64);
+            let to = (hi - w * 64).min(64);
+            let below = |n: usize| if n == 64 { u64::MAX } else { (1u64 << n) - 1 };
+            let mut m = self.0[w] & below(to) & !below(from);
+            core::iter::from_fn(move || {
+                let b = m.trailing_zeros() as usize;
+                (m != 0).then(|| {
+                    m &= m - 1;
+                    w * 64 + b
+                })
+            })
+        })
+    }
+}
+
+impl core::ops::BitOr for PortSet {
+    type Output = PortSet;
+    fn bitor(mut self, o: PortSet) -> PortSet {
+        self |= o;
+        self
+    }
+}
+
+impl core::ops::BitOrAssign for PortSet {
+    fn bitor_assign(&mut self, o: PortSet) {
+        for (a, b) in self.0.iter_mut().zip(o.0) {
+            *a |= b;
+        }
+    }
+}
+
+/// The client's kick of its port: raise the port's kick word, after the
+/// ring indices it published (Release, here or before).  Returns whether
+/// to signal netd (badges::netd::PORT, the port's group): only if the word
+/// was clear.  Raised, netd has not taken it yet, and takes it after the
+/// signal that raised it: the take (Acquire, on the same word) sees all
+/// this client published before either raise.
+pub fn kick_port(kick: &core::sync::atomic::AtomicU32) -> bool {
+    kick.swap(1, core::sync::atomic::Ordering::AcqRel) == 0
+}
+
+/// netd's take of one port's kick word: clear it, and whether it was
+/// raised.  The clear reads the word (KICK_TAKE, Acquire) so that a raise
+/// it takes synchronizes with it: the ring indices the client published
+/// before raising are then visible to netd's service of the port.  A plain
+/// store, even Release, would take the raise without that, and the service
+/// could see the old head while the client, its word raised, does not
+/// signal again.  `take_kicks` and netd's adding a port both use it.
+pub fn take_kick(kick: &core::sync::atomic::AtomicU32) -> bool {
+    kick.swap(0, KICK_TAKE) != 0
+}
+
+/// The ordering of `take_kick`'s clear (tests/net-ports.rs models it).
+pub const KICK_TAKE: core::sync::atomic::Ordering = core::sync::atomic::Ordering::AcqRel;
+
+/// netd's side, for the port groups signalled (`groups`, bit g: group g,
+/// as badges::netd::PORT): clear the kick word of each port of theirs that
+/// `kick` gives (the ports netd serves; None for others, whose memory it
+/// must not touch) and add the ports whose word was raised to `into`.  A
+/// word is cleared before the port is served, so a kick that comes while
+/// netd serves it raises the word again and signals, and is not lost.
+/// Bounded: a word per port of the groups, whatever the clients write;
+/// bits past PORT_GROUPS are ignored.
+pub fn take_kicks<'a>(groups: u64, kick: impl Fn(usize) -> Option<&'a core::sync::atomic::AtomicU32>, into: &mut PortSet) {
+    let mut m = groups & ((1 << PORT_GROUPS) - 1);
+    while m != 0 {
+        let g = m.trailing_zeros() as usize;
+        m &= m - 1;
+        for p in g * PORT_GROUP..(g + 1) * PORT_GROUP {
+            if kick(p).is_some_and(take_kick) {
+                into.add(p);
+            }
+        }
+    }
+}
 
 /// A single-word link snapshot. Speed 0 and duplex 0 mean unknown.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -246,7 +417,7 @@ impl LinkState {
 }
 
 const _: () = assert!(PORT_PAGES * 4096 <= 0x40_0000 - 0x1_0000);
-const _: () = assert!(port_va(MAX_PORTS) <= link_va(0) && link_va(MAX_LINKS) <= crate::MMIO_VA
+const _: () = assert!(port_va(MAX_PORTS) <= link_va(0) && link_va(0) >= port_va(1024) && link_va(MAX_LINKS) <= crate::MMIO_VA
     && uplink_va(MAX_UPLINKS) <= crate::DMA_VA);
 const _: () = assert!(
     NETD_SLOT_UPLINK_BASE as usize + MAX_UPLINKS <= NETD_SLOT_LINK_IRQ_BASE as usize

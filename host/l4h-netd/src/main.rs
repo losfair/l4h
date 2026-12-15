@@ -21,6 +21,7 @@
 mod ipfilter;
 mod link;
 mod pool;
+mod publish;
 mod steer;
 mod turns;
 mod uplink;
@@ -50,7 +51,7 @@ const FDB_MAX: usize = 1024;
 const FDB_MAX_TOTAL: usize = 8192;
 /// Slots of the forwarding table: twice the entries, so probes stay short.
 const FDB_SLOTS: usize = 2 * FDB_MAX_TOTAL;
-const _: () = assert!(FDB_SLOTS.is_power_of_two() && net::MAX_SWITCHES <= u8::MAX as usize);
+const _: () = assert!(FDB_SLOTS.is_power_of_two() && net::MAX_SWITCHES <= u16::MAX as usize);
 /// Frames held for a guest whose RX ring is full, and the pool chunks
 /// they may take (all backlogs together take at most pool::BYTES, and
 /// each leaves the others their reserve and a share, pool::Pool::push).
@@ -120,8 +121,8 @@ struct GuestPort {
 #[derive(Clone, Copy)]
 struct FdbEntry {
     used: bool,
-    switch: u8,
-    port: u8,
+    switch: u16,
+    port: u16,
     mac: [u8; 6],
     seen: u64,
 }
@@ -145,12 +146,13 @@ struct Fdb {
 }
 
 impl Fdb {
-    fn home(&self, switch: u8, mac: &[u8; 6]) -> usize {
-        let k = u64::from_le_bytes([mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], switch, 0]);
+    fn home(&self, switch: u16, mac: &[u8; 6]) -> usize {
+        let [s0, s1] = switch.to_le_bytes();
+        let k = u64::from_le_bytes([mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], s0, s1]);
         ((k ^ self.seed).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - FDB_SLOTS.trailing_zeros())) as usize
     }
 
-    fn find(&self, switch: u8, mac: &[u8; 6]) -> Option<usize> {
+    fn find(&self, switch: u16, mac: &[u8; 6]) -> Option<usize> {
         let mut i = self.home(switch, mac);
         while self.slots[i].used {
             if self.slots[i].switch == switch && self.slots[i].mac == *mac {
@@ -161,12 +163,12 @@ impl Fdb {
         None
     }
 
-    fn has_room(&self, switch: u8) -> bool {
+    fn has_room(&self, switch: u16) -> bool {
         self.len[switch as usize] < FDB_MAX && self.total < FDB_MAX_TOTAL
     }
 
     /// Learn `mac`, which is not in the table; the table has room.
-    fn insert(&mut self, switch: u8, mac: [u8; 6], port: PortId, now: u64) {
+    fn insert(&mut self, switch: u16, mac: [u8; 6], port: PortId, now: u64) {
         let mut i = self.home(switch, &mac);
         while self.slots[i].used {
             i = (i + 1) % FDB_SLOTS;
@@ -237,6 +239,8 @@ struct Netd {
     /// AddUplinks of each, which root reads to know a published state is
     /// the current channel's.
     uplink_gen: [u32; net::MAX_UPLINKS],
+    /// Each uplink's status as netd last published it (`uplink_status`).
+    published_uplinks: [(u64, net::LinkState); net::MAX_UPLINKS],
     links: [Option<link::Link>; net::MAX_LINKS],
     fdb: Fdb,
     /// Endpoints and steering rules.
@@ -246,7 +250,7 @@ struct Netd {
     /// The chunks of the frames all backlogs hold.
     pool: &'static mut Pool,
     /// Ports with RX work left after their bounded wakeup recheck.
-    deferred_ports: u64,
+    deferred_ports: net::PortSet,
     tsc_hz: u64,
     /// Frame being switched.
     buf: &'static mut [u8],
@@ -263,32 +267,32 @@ fn mac_of(v: u64) -> [u8; 6] {
     [b[2], b[3], b[4], b[5], b[6], b[7]]
 }
 
-const _: () = assert!(net::MAX_PORTS <= 0x40 && net::MAX_LINKS <= 0x40 && net::MAX_UPLINKS <= 32);
+const _: () = assert!(net::MAX_PORTS <= 0x4000 && net::MAX_LINKS <= 0x4000 && net::MAX_UPLINKS <= 32);
 // A link's channel fits where root maps it (net::link_va).
 const _: () = assert!(l4h_partition::LINK_CHANNEL_SIZE as usize <= net::LINK_CHANNEL_MAX);
 const _: () = assert!(
     steer::MAX_ENDPOINTS == net::MAX_STEER_ENDPOINTS
         && steer::MAX_RULES == net::MAX_STEER_RULES
-        && net::MAX_PORTS <= steer::MAX_TARGETS
-        && net::MAX_SWITCHES <= 64
+        && net::MAX_STEER_TARGETS == steer::MAX_TARGETS
+        && net::MAX_STEER_SWITCHES <= 64
         && ipfilter::MAX_PREFIXES == net::MAX_PORT_IPS
 );
 
 impl PortId {
     /// The port as a forwarding table entry keeps it.
-    fn code(self) -> u8 {
+    fn code(self) -> u16 {
         match self {
-            PortId::Guest(i) => i as u8,
-            PortId::Link(l) => 0x40 | l as u8,
-            PortId::Uplink(n) => 0x80 | n as u8,
+            PortId::Guest(i) => i as u16,
+            PortId::Link(l) => 0x4000 | l as u16,
+            PortId::Uplink(n) => 0x8000 | n as u16,
         }
     }
 
-    fn of_code(c: u8) -> PortId {
+    fn of_code(c: u16) -> PortId {
         match c {
-            0..0x40 => PortId::Guest(c as usize),
-            0x40..0x80 => PortId::Link((c & 0x3f) as usize),
-            _ => PortId::Uplink((c & 0x7f) as usize),
+            0..0x4000 => PortId::Guest(c as usize),
+            0x4000..0x8000 => PortId::Link((c & 0x3fff) as usize),
+            _ => PortId::Uplink((c & 0x7fff) as usize),
         }
     }
 }
@@ -436,8 +440,10 @@ impl Netd {
         }
         let now = rdtsc();
         let age = FDB_AGE_SECS * self.tsc_hz;
-        // Ports and NICs join only switches below MAX_SWITCHES.
-        let sw = switch as u8;
+        // Ports and NICs join only switches below MAX_SWITCHES.  Steering
+        // knows the first MAX_STEER_SWITCHES (u8::MAX: none of them).
+        let sw = switch as u16;
+        let steer_sw = u8::try_from(switch).unwrap_or(u8::MAX);
         if src[0] & 1 == 0 {
             if let Some(i) = self.fdb.find(sw, &src) {
                 let e = &mut self.fdb.slots[i];
@@ -462,14 +468,14 @@ impl Netd {
         if guest.is_none() && self.steer.switches & 1u64.checked_shl(switch).unwrap_or(0) != 0 {
             offload::settle_csum(frame, hdr);
         }
-        if !return_only && let Some(t) = self.steer.inbound(sw, guest, frame) {
+        if !return_only && let Some(t) = self.steer.inbound(steer_sw, guest, frame) {
             self.deliver(PortId::Guest(t), frame, hdr);
             return;
         }
         if let Some(ep) = guest.and_then(|i| self.steer.outbound(i, frame)) {
             // Out through the endpoint's switch, never back to its owner;
             // nothing is learned, and isolation does not apply.
-            let owner = self.fdb.find(ep.switch, &ep.mac).map(|i| PortId::of_code(self.fdb.slots[i].port));
+            let owner = self.fdb.find(ep.switch as u16, &ep.mac).map(|i| PortId::of_code(self.fdb.slots[i].port));
             self.switch_frame(owner, false, ep.switch as u32, frame, hdr);
             return;
         }
@@ -498,7 +504,7 @@ impl Netd {
         let dst: [u8; 6] = frame[0..6].try_into().unwrap();
         let now = rdtsc();
         let age = FDB_AGE_SECS * self.tsc_hz;
-        let sw = switch as u8;
+        let sw = switch as u16;
         let known = if dst[0] & 1 == 0 {
             match self.fdb.find(sw, &dst) {
                 Some(i) if now.wrapping_sub(self.fdb.slots[i].seen) < age => Some(PortId::of_code(self.fdb.slots[i].port)),
@@ -565,7 +571,7 @@ impl Netd {
     /// Move port `i`'s backlog into its RX ring while there is room.  While
     /// frames remain, the client is asked to kick netd when it frees slots.
     fn rx_backlog(&mut self, i: usize) {
-        self.deferred_ports &= !(1 << i);
+        self.deferred_ports.remove(i);
         let Some(p) = self.ports[i].as_mut() else { return };
         let mut budget = BACKLOG_BUDGET;
         loop {
@@ -592,7 +598,7 @@ impl Netd {
             if budget == 0 {
                 // Room appeared before the client saw rx_wanted. Come
                 // back without relying on a kick that may not arrive.
-                self.deferred_ports |= 1 << i;
+                self.deferred_ports.add(i);
                 return;
             }
         }
@@ -640,6 +646,13 @@ impl Netd {
             p.signal = true;
         }
         (pending != 0, more)
+    }
+
+    /// Add to `into` the ports of the kicked `groups` (badges::netd::PORT)
+    /// whose clients raised their kick words, clearing them
+    /// (net::take_kicks): only the ports netd serves, whose memory it has.
+    fn take_kicks(&self, groups: u64, into: &mut net::PortSet) {
+        net::take_kicks(groups, |i| self.ports[i].as_ref().map(|p| unsafe { &(*p.chan).kick }), into);
     }
 
     /// Whether guest port `i` has frames waiting for room in its RX ring.
@@ -709,28 +722,45 @@ impl Netd {
         }
     }
 
-    /// Publish the counters root reports (net::Published).
-    fn publish(&self, to: &net::Published) {
-        for (n, (u, w)) in self.uplinks.iter().zip(&to.uplinks).enumerate() {
-            let state = match u.as_ref().map(|u| u.state) {
-                None => net::UPLINK_NONE,
-                Some(uplink::State::Waiting) => net::UPLINK_WAITING,
-                Some(uplink::State::Up) => net::UPLINK_UP,
-                Some(uplink::State::Refused) => net::UPLINK_REFUSED,
-                Some(uplink::State::Broken) => net::UPLINK_BROKEN,
-            };
-            let generation = self.uplink_gen[n] as u64 & 0xff_ffff;
+    /// Uplink `n`'s state word as net::Published has it (UPLINK_* |
+    /// generation << 8), and its link.
+    fn uplink_status(&self, n: usize) -> (u64, net::LinkState) {
+        let u = self.uplinks[n].as_ref();
+        let state = match u.map(|u| u.state) {
+            None => net::UPLINK_NONE,
+            Some(uplink::State::Waiting) => net::UPLINK_WAITING,
+            Some(uplink::State::Up) => net::UPLINK_UP,
+            Some(uplink::State::Refused) => net::UPLINK_REFUSED,
+            Some(uplink::State::Broken) => net::UPLINK_BROKEN,
+        };
+        let generation = self.uplink_gen[n] as u64 & 0xff_ffff;
+        (state | generation << 8, u.map_or(net::LinkState::DOWN, |u| u.link()))
+    }
+
+    /// Whether an uplink's status is not what `publish` last wrote: root
+    /// acts on it (an offer to check, a channel to restart), so it is
+    /// published without waiting for publish::due's interval.
+    fn uplinks_changed(&self) -> bool {
+        (0..net::MAX_UPLINKS).any(|n| self.uplink_status(n) != self.published_uplinks[n])
+    }
+
+    /// Publish the counters root reports and the uplinks' status
+    /// (net::Published), when publish::due says.
+    fn publish(&mut self, to: &net::Published) {
+        for (n, w) in to.uplinks.iter().enumerate() {
+            let (state, link) = self.uplink_status(n);
             // The offer's words before the state that says they are this
             // channel's (root reads the state first, with Acquire).
-            if let Some(u) = u {
+            if let Some(u) = self.uplinks[n].as_ref() {
                 let mac = u.offer.mac6().iter().fold(0u64, |m, &b| (m << 8) | b as u64);
                 w[net::UPLINK_MAC].store(mac | (u.offer.mac_mode as u64) << 48, Ordering::Relaxed);
-                w[net::UPLINK_LINK].store(u.link().0 as u64, Ordering::Relaxed);
+                w[net::UPLINK_LINK].store(link.0 as u64, Ordering::Relaxed);
                 w[net::UPLINK_RX].store(u.rx_frames, Ordering::Relaxed);
                 w[net::UPLINK_TX].store(u.tx_frames, Ordering::Relaxed);
                 w[net::UPLINK_DROPS].store(u.drops, Ordering::Relaxed);
             }
-            w[net::UPLINK_STATE].store(state | generation << 8, Ordering::Release);
+            w[net::UPLINK_STATE].store(state, Ordering::Release);
+            self.published_uplinks[n] = (state, link);
         }
         for (p, c) in self.ports.iter().zip(&to.ports) {
             let v = p.as_ref().map_or([0; 3], |p| [p.rx_frames, p.tx_frames, p.drops]);
@@ -793,23 +823,35 @@ use l4h_rt::host::errno::EINVAL;
 /// they added.
 struct Commands<'a> {
     d: &'a mut Netd,
-    added: u64,
+    added: net::PortSet,
     added_uplinks: u32,
 }
 
 impl net::call::Server for Commands<'_> {
-    fn add_port(&mut self, _: net::Sender, i: usize, switch: usize, mac: u64, flags: u64, alias: u64) -> Result<(), Errno> {
+    fn add_port(&mut self, _: net::Sender, i: usize, switch: usize, mac: u64, flags: u64, alias: u64, pool: usize)
+        -> Result<(), Errno> {
         if i >= net::MAX_PORTS || switch >= net::MAX_SWITCHES {
             return Err(EINVAL);
         }
         let d = &mut *self.d;
+        d.pool.grow(pool);
         d.remove_port(i);
+        // Every backlog keeps its reserve (pool.rs): no port the pool has
+        // none for, which root's growing it prevents.
+        if !d.pool.has_room_for(d.ports.iter().flatten().count() + 1) {
+            return Err(EINVAL);
+        }
         let chan = net::port_va(i) as *mut net::Port;
         let mac = mac_of(mac);
         unsafe {
             addr_of_mut!((*chan).mac).write_volatile([mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], 0, 0]);
             addr_of_mut!((*chan).link_state).write_volatile(net::LinkState::VIRTUAL.0);
             addr_of_mut!((*chan).rx_wanted).write_volatile(0);
+            // A kick from before netd served the port (`main` serves it as
+            // kicked): taken, or the client, seeing its word raised, would
+            // never signal again (net::kick_port).  Taken as any other
+            // (Acquire): the service must see the ring the raise published.
+            net::take_kick(&(*chan).kick);
         }
         let uplink = flags & net::NETD_PORT_UPLINK != 0;
         d.ports[i] = Some(GuestPort {
@@ -832,7 +874,7 @@ impl net::call::Server for Commands<'_> {
         });
         d.filters[i] = ipfilter::Filter { on: flags & net::NETD_PORT_IP_FILTER != 0, ..ipfilter::Filter::OFF };
         d.publish_links();
-        self.added |= 1 << i;
+        self.added.add(i);
         Ok(())
     }
 
@@ -953,6 +995,7 @@ fn main(info: &'static Info) -> ! {
         uplinks: [const { None }; net::MAX_UPLINKS],
         uplink_switch: [None; net::MAX_UPLINKS],
         uplink_gen: [0; net::MAX_UPLINKS],
+        published_uplinks: [(net::UPLINK_NONE, net::LinkState::DOWN); net::MAX_UPLINKS],
         links: [const { None }; net::MAX_LINKS],
         fdb: Fdb {
             slots: unsafe { &mut *addr_of_mut!(FDB_SLOTS_MEM) },
@@ -964,7 +1007,7 @@ fn main(info: &'static Info) -> ! {
         steer: unsafe { &mut *addr_of_mut!(STEER) },
         filters: unsafe { &mut *addr_of_mut!(FILTERS) },
         pool: pool::take(),
-        deferred_ports: 0,
+        deferred_ports: net::PortSet::EMPTY,
         tsc_hz: info.header().tsc_hz,
         buf: unsafe { &mut *addr_of_mut!(BUF) },
         seg_buf: unsafe { &mut *addr_of_mut!(SEG_BUF) },
@@ -975,41 +1018,43 @@ fn main(info: &'static Info) -> ! {
     let published = l4h_rt::mailbox::published::<net::Published>();
     published.ready.store(1, Ordering::Release);
     l4h_rt::mailbox::signal();
-    let (mut deferred_tx, mut deferred_rx) = (0u64, 0u32);
+    let (mut deferred_tx, mut deferred_rx) = (net::PortSet::EMPTY, 0u32);
     // Where each pass over the ports starts (turns::next): one for their
     // transmits, one for their receive backlogs, each moved on by the
     // ports it served, so that ports with only backlogs do not skew who
     // transmits first.
     let (mut tx_cursor, mut rx_cursor) = (0usize, 0usize);
+    // When netd last published (publish::due).
+    let mut published_at = rdtsc();
     let mut badge = ntfn.wait().1;
     loop {
-        // Notification: port kicks and uplink signals. Deferred slots and
-        // new client kicks use the same drain path.
-        let ports = badge | core::mem::take(&mut deferred_tx);
+        // Port kicks (their groups' bits: each port's kick word, cleared
+        // here before the port is served) and deferred ports use the same
+        // drain path.
+        let mut ports = core::mem::take(&mut deferred_tx);
+        d.take_kicks(host::badges::netd::PORT.get(badge), &mut ports);
         let backlogs = ports | core::mem::take(&mut d.deferred_ports);
         // A cursor moves on by the ports that had work of its kind (a kick
         // for room to receive transmits nothing, a transmit kick may find
         // no backlog).
-        let (mut tx_served, mut rx_served) = (0u64, 0u64);
-        for k in 0..net::MAX_PORTS {
-            let i = turns::nth(tx_cursor, k, net::MAX_PORTS);
-            if ports & (1 << i) != 0 {
-                let (sent, more) = d.port_tx(i);
-                tx_served |= u64::from(sent) << i;
-                if more {
-                    deferred_tx |= 1 << i;
-                }
+        let (mut tx_served, mut rx_served) = (net::PortSet::EMPTY, net::PortSet::EMPTY);
+        for i in turns::order(ports, tx_cursor) {
+            let (sent, more) = d.port_tx(i);
+            if sent {
+                tx_served.add(i);
+            }
+            if more {
+                deferred_tx.add(i);
             }
         }
-        tx_cursor = turns::next(tx_cursor, tx_served, net::MAX_PORTS);
-        for k in 0..net::MAX_PORTS {
-            let i = turns::nth(rx_cursor, k, net::MAX_PORTS);
-            if backlogs & (1 << i) != 0 {
-                rx_served |= u64::from(d.has_backlog(i)) << i;
-                d.rx_backlog(i);
+        tx_cursor = turns::next(tx_cursor, tx_served);
+        for i in turns::order(backlogs, rx_cursor) {
+            if d.has_backlog(i) {
+                rx_served.add(i);
             }
+            d.rx_backlog(i);
         }
-        rx_cursor = turns::next(rx_cursor, rx_served, net::MAX_PORTS);
+        rx_cursor = turns::next(rx_cursor, rx_served);
         // Uplinks: any nicd's signal, and those whose last turn left
         // frames (bit n: uplink n).  A turn takes UPLINK_BUDGET at most.
         let rx = core::mem::take(&mut deferred_rx);
@@ -1038,28 +1083,33 @@ fn main(info: &'static Info) -> ! {
             d.publish_links();
         }
         d.signal_clients();
-        d.publish(published);
         // Root's commands (host::mailbox), even if their signal was
         // coalesced.  Root reads the answers' count only: they are done.
-        let mut cmds = Commands { d: &mut d, added: 0, added_uplinks: 0 };
-        if l4h_rt::mailbox::serve(|label, args, out| net::call::serve(&mut cmds, label, args, net::Sender::Root, out)) {
-            l4h_rt::mailbox::signal();
-        }
+        let mut cmds = Commands { d: &mut d, added: net::PortSet::EMPTY, added_uplinks: 0 };
+        let answered = l4h_rt::mailbox::serve(|label, args, out| net::call::serve(&mut cmds, label, args, net::Sender::Root, out));
         let added = cmds.added;
         // A new channel's nicd may have written its offer already.
         deferred_rx |= cmds.added_uplinks;
         // Root handed out an added port's channel before netd added it:
         // its VMM may have kicked already, and read the page's link state,
         // DOWN.  Serve the port as if kicked, and signal it.
-        // With slots or uplink frames deferred, poll for notifications
-        // (badge zero when idle) and come back for the rest.
-        badge = if added != 0 {
-            added
-        } else if deferred_tx != 0 || deferred_rx != 0 || d.deferred_ports != 0 {
-            ntfn.poll().1
-        } else {
-            ntfn.wait().1
-        };
+        deferred_tx |= added;
+        // Poll first: a busy client has kicked again by now, and netd
+        // goes on to serve it.  It waits only with no notification and
+        // no slots or uplink frames deferred (to come back for).
+        let next = ntfn.poll().1;
+        let idle = next == 0 && deferred_tx.is_empty() && deferred_rx == 0 && d.deferred_ports.is_empty();
+        // Only an uplink's turn changes its status.
+        let uplinks = (signalled || rx != 0) && d.uplinks_changed();
+        let now = rdtsc();
+        if publish::due(publish::Pass { idle, commands: answered, uplinks }, now.wrapping_sub(published_at), d.tsc_hz) {
+            d.publish(published);
+            published_at = now;
+        }
+        if answered {
+            l4h_rt::mailbox::signal();
+        }
+        badge = if idle { ntfn.wait().1 } else { next };
     }
 }
 

@@ -28,6 +28,10 @@ for k in $(seq 0 $((n - 1))); do
 done
 cd "$root/boot/l4h-mkshim"
 profile=release
+# The shim checks the split against its kernels' local APIC mode
+# (split::xapic_mode): a slot kernel in xAPIC mode cannot start a CPU of
+# APIC ID above 254.
+export L4H_MKSHIM_LAPIC_MODE=${L4H_LAPIC_MODE:-X2APIC}
 "$root/tools/cargo.sh" build "${l4h_cargo[@]}" -q --release
 objcopy -O elf32-i386 "target/x86_64-unknown-none/$profile/l4h-mkshim" "$out/l4h-mkshim.elf"
 echo "$out: l4h-mkshim.elf, kernel-s0..s$((n - 1)).elf"

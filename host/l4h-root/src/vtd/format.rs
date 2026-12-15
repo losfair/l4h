@@ -40,7 +40,7 @@ pub const SHARED_WALKED: [(usize, usize); 2] =
     [(SHARED_ROOT * 4096, 256 * 16), (SHARED_IRT * 4096, IR_SHARED_ENTRIES * 16)];
 
 /// Fixed, edge-triggered, physical delivery to xAPIC ID `dest` (the
-/// partition's first CPU, else 0), with exact requester-ID validation
+/// driver's service CPU, else the partition's first CPU, else 0), with exact requester-ID validation
 /// (SVT=01, SQ=00). No posted interrupts.
 pub fn irte(sid: u16, vector: u8, dest: u32) -> [u64; 2] {
     [PRESENT | (vector as u64) << 16 | (dest as u64 & 0xff) << 40, (1 << 18) | sid as u64]

@@ -26,6 +26,7 @@
 #include <linux/printk.h>
 #include <linux/random.h>
 #include <linux/sched.h>
+#include <linux/sched/signal.h>
 #include <linux/skbuff.h>
 #include <linux/slab.h>
 #include <linux/smp.h>
@@ -150,6 +151,12 @@ int fki_thread_should_stop(void)
 	return kthread_should_stop();
 }
 EXPORT_SYMBOL(fki_thread_should_stop);
+
+int fki_fatal_signal_pending(void)
+{
+	return fatal_signal_pending(current);
+}
+EXPORT_SYMBOL(fki_fatal_signal_pending);
 
 void fki_thread_wait(const volatile unsigned long *flag)
 {

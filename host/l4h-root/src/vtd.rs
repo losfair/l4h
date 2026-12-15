@@ -643,10 +643,10 @@ impl Vtd {
         self.invalidate(d.unit, false, Some(d.id));
     }
 
-    pub fn msi(&mut self, d: Domain, vector: u64) -> (u64, u32) {
+    pub fn msi(&mut self, d: Domain, vector: u64, dest: u32) -> (u64, u32) {
         let data = pci::msi_data(vector);
-        if !self.intremap { return (pci::msi_address(), data); }
-        format::msi(self.interrupt(d.unit, d.sid, data))
+        if !self.intremap { return (pci::msi_address_to(dest), data); }
+        format::msi(self.interrupt(d.unit, d.sid, data, dest))
     }
 
     /// None selects a legacy I/O APIC entry. With remapping enabled,
@@ -655,13 +655,15 @@ impl Vtd {
         if self.state != abi::IOMMU_ON || !self.intremap { return Ok(None); }
         let id = *self.ioapic_ids.get(index).ok_or("I/O APIC missing from MADT")?;
         let a = *self.dmar.ioapics.iter().find(|a| a.id == id).ok_or("I/O APIC missing from DMAR")?;
-        Ok(Some(self.interrupt(a.unit, a.sid, pci::msi_data(vector))))
+        Ok(Some(self.interrupt(a.unit, a.sid, pci::msi_data(vector), crate::partition::msi_dest())))
     }
 
-    fn interrupt(&mut self, unit: usize, sid: u16, data: u32) -> u16 {
+    fn interrupt(&mut self, unit: usize, sid: u16, data: u32, dest: u32) -> u16 {
         assert!(data <= 255);
+        // xAPIC-format entries (no EIME): 8 destination bits.
+        assert!(dest <= crate::service::MAX_MSI_APIC, "l4h-root: vt-d: interrupt to APIC ID {dest}, beyond 8-bit destinations");
         let table = self.units[unit].irt as *mut u64;
-        let entry = format::irte(sid, data as u8, crate::partition::msi_dest());
+        let entry = format::irte(sid, data as u8, dest);
         for index in self.irtes.clone() {
             let ptr = unsafe { table.add(index * 2) };
             let old = unsafe { [ptr.read_volatile(), ptr.add(1).read_volatile()] };

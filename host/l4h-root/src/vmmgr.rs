@@ -43,7 +43,7 @@ pub const IO_POOL_DEFAULT: usize = 4 << 20;
 
 /// Where root maps the pages it shares with vmmgr.
 const STATUS_VA: usize = crate::layout::VMMGR_PAGES.base;
-const RESULT_VA: usize = STATUS_VA + PAGE;
+const RESULT_VA: usize = STATUS_VA + proto::STATUS_PAGES * PAGE;
 /// dom0's control data area (the source of CTL_BLK_WRITE).
 pub const CTL_DATA_VA: usize = crate::layout::CTL_DATA.base;
 
@@ -201,15 +201,17 @@ static CONFIG: l4h_host::fixed::Scratch<core::mem::MaybeUninit<VmmgrConfig>> =
 /// the CPUs' scheduling controls and the ASID pools, and endpoints to memd
 /// and trustd's flags.
 pub fn spawn(h: &mut Host, modules: &Modules, plan: &Dom0Plan) -> Vmmgr {
+    let topo_verified = h.info.topology.verified() && !crate::partition::cores_unverified();
+    let service_cpus = h.info.service.mask();
+    let host_cpus = crate::nicd::host_cpus(h)
+        | if h.trustd.is_some() { 1u128 << (h.info.cores - 1) } else { 0 };
+    let reserved_host = 1u128 | service_cpus | host_cpus;
     let dom0_cpu0_core = h.cfg.dom0_cpu0_core.filter(|&cpu| {
-        if !h.info.topology_known || cpu >= h.info.cores || h.info.topology.physical_cores() < 2 {
+        if !topo_verified || cpu >= h.info.cores || h.info.topology.physical_cores() < 2 {
             return false;
         }
         let physical = h.info.topology.core(cpu);
-        let shares_core = |other| h.info.topology.core(other) == physical;
-        !shares_core(0)
-            && !(h.trustd.is_some() && shares_core(h.info.cores - 1))
-            && !(0..crate::nicd::nics().len()).any(|i| shares_core(crate::nicd::service_core(h.info.cores, i)))
+        (0..h.info.cores).all(|other| reserved_host & (1u128 << other) == 0 || h.info.topology.core(other) != physical)
     });
     if let Some(cpu) = h.cfg.dom0_cpu0_core.filter(|_| dom0_cpu0_core.is_none()) {
         log!("l4h-root: cannot reserve CPU {} for dom0 vCPU 0; check CPU topology and host services", cpu);
@@ -245,6 +247,9 @@ pub fn spawn(h: &mut Host, modules: &Modules, plan: &Dom0Plan) -> Vmmgr {
         cfg.cpu_id = h.info.cpu_id;
         let (cpus, physical, order) = h.info.topology.raw();
         (cfg.topo_cpus, cfg.topo_physical, cfg.topo_order) = (cpus as u64, physical, order);
+        cfg.topo_verified = topo_verified as u64;
+        cfg.service_cpus = service_cpus;
+        cfg.host_cpus = host_cpus;
         cfg.watchdog_secs = h.cfg.watchdog_secs as u64;
         cfg.trust = h.trustd.is_some() as u64;
         cfg.vtx = h.info.vtx as u64;
@@ -266,6 +271,7 @@ pub fn spawn(h: &mut Host, modules: &Modules, plan: &Dom0Plan) -> Vmmgr {
         cfg.dom0_cpu0_core = dom0_cpu0_core.map_or(0, |cpu| cpu as u64 + 1);
         cfg.dom0_io_pool = plan.io_pool as u64;
         cfg.dom0_vspaces = h.cfg.dom0_vspaces as u64;
+        cfg.smt_policy = h.cfg.smt_policy;
         cfg.dom0_disks = plan.disks.len() as u64;
         cfg.dom0_disk[..plan.disks.len()].copy_from_slice(&plan.disks);
         cfg.dom0_nics = plan.nics.len() as u64;
@@ -349,14 +355,16 @@ pub fn spawn(h: &mut Host, modules: &Modules, plan: &Dom0Plan) -> Vmmgr {
         t.give_vmmgr(&comp, &mut h.alloc, &mut arena, &mut keep_slot);
     }
     h.memd.map_status(&comp, &mut h.alloc, &mut arena, keep_slot());
-    // The status page (vmmgr writes), the result page (root writes), both
+    // The status pages (vmmgr writes), the result page (root writes), all
     // host memory of root's.
-    for (root_va, va, rights) in [
-        (STATUS_VA, proto::STATUS_VA, CapRights::read_write()),
-        (RESULT_VA, proto::RESULT_VA, CapRights::read_only()),
-    ] {
+    let status = (0..proto::STATUS_PAGES).map(|p| (STATUS_VA + p * PAGE, proto::STATUS_VA + p * PAGE, true));
+    for (root_va, va, status) in status.chain([(RESULT_VA, proto::RESULT_VA, false)]) {
         let f = h.alloc.object_cap::<cap_type::Granule>(FRAME_BP);
-        let root_rights = if va == proto::STATUS_VA { CapRights::read_only() } else { CapRights::read_write() };
+        let (root_rights, rights) = if status {
+            (CapRights::read_only(), CapRights::read_write())
+        } else {
+            (CapRights::read_write(), CapRights::read_only())
+        };
         map_in_root(h, f, root_va, root_rights);
         comp.map_copy(&mut h.alloc, &mut arena, &abs_of(f), va, rights, VmAttributes::DEFAULT, keep_slot());
     }

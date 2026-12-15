@@ -174,6 +174,11 @@ void fki_kick_cpu(int cpu);
 void *fki_thread_start(int (*fn)(void *), void *arg, int cpu, const char *name);
 void fki_thread_stop(void *thread);
 int fki_thread_should_stop(void);
+/*
+ * The calling task has a fatal signal pending (SIGKILL, or a fatal signal without a handler): it is being killed, as at
+ * shutdown, and its file I/O fails with -EINTR from now on. Callable with interrupts off.
+ */
+int fki_fatal_signal_pending(void);
 /* In a helper thread: sleep until *flag is non-zero or the thread is told to stop; fki_thread_wake() wakes it (callable
  * with interrupts off, after setting the flag) */
 void fki_thread_wait(const volatile unsigned long *flag);

@@ -10,7 +10,10 @@
 # - l4h-dom0-x86_64.tar.xz and l4h-dom0-aarch64.tar.xz, the dom0 userspace
 #   tools (tools/build-dom0.sh);
 # - l4h-attest.py, the verifier of attestation reports;
-# - l4h-manual.pdf, the user manual, showing the tag it was built for.
+# - l4h-manual.pdf, the user manual, showing the tag it was built for;
+# - manifest.json, every artifact above per architecture with its kind,
+#   SHA-256 and size (tools/release-manifest.py), which the installer
+#   verifies downloads against.
 # Tests run separately in test.yml; building and publishing never wait
 # for test results.
 # A pushed v* tag also publishes them, with their checksums, as a GitHub
@@ -102,6 +105,7 @@ jobs:
             build/efi/l4h-*.tar.xz
             build/efi/l4h-attest.py
             build/efi/l4h-manual.pdf
+            build/efi/manifest.json
             build/efi/SHA256SUMS
       - name: Publish the release
         if: startsWith(github.ref, 'refs/tags/')
@@ -118,7 +122,8 @@ jobs:
               build/efi/l4h-bios-x86_64.tar.xz \
               build/efi/l4h-dom0-x86_64.tar.xz build/efi/l4h-dom0-aarch64.tar.xz \
               build/efi/l4h-debug-x86_64.tar.xz \
-              build/efi/l4h-attest.py build/efi/l4h-manual.pdf build/efi/SHA256SUMS
+              build/efi/l4h-attest.py build/efi/l4h-manual.pdf \
+              build/efi/manifest.json build/efi/SHA256SUMS
       - name: Upload logs
         if: failure()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4

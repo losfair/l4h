@@ -1,0 +1,43 @@
+crypto: lib: arch-optimized SHA-256 for l4h
+
+lib/crypto offers its architecture code to no UML kernel.  The l4h guest
+has kernel-mode SIMD on both architectures (kernel_fpu_begin/end in
+arch/l4h/x86/fpu.c, kernel_neon_begin/end in arch/l4h/arm64/neon.c), so
+offer it there: SHA-NI, AVX2, AVX or SSSE3 on x86_64, the ARMv8 Crypto
+Extensions or NEON on arm64.  ARCH=l4h has SRCARCH=l4h and no CONFIG_X86,
+so the Makefile is told where the code is.
+
+--- a/lib/crypto/Kconfig
++++ b/lib/crypto/Kconfig
+@@ -157,7 +157,9 @@
+ 
+ config CRYPTO_LIB_SHA256_ARCH
+ 	bool
+-	depends on CRYPTO_LIB_SHA256 && !UML
++	# The l4h guest has kernel-mode SIMD (arch/l4h/x86/fpu.c,
++	# arch/l4h/arm64/neon.c), unlike UML.
++	depends on CRYPTO_LIB_SHA256 && (!UML || L4H)
+ 	default y if ARM && !CPU_V7M
+ 	default y if ARM64
+ 	default y if MIPS && CPU_CAVIUM_OCTEON && CPU_BIG_ENDIAN
+--- a/lib/crypto/Makefile
++++ b/lib/crypto/Makefile
+@@ -213,7 +213,8 @@
+ obj-$(CONFIG_CRYPTO_LIB_SHA256) += libsha256.o
+ libsha256-y := sha256.o
+ ifeq ($(CONFIG_CRYPTO_LIB_SHA256_ARCH),y)
+-CFLAGS_sha256.o += -I$(src)/$(SRCARCH)
++# ARCH=l4h (SRCARCH=l4h) takes the code of the architecture it runs on.
++CFLAGS_sha256.o += -I$(src)/$(if $(CONFIG_L4H),$(HEADER_ARCH),$(SRCARCH))
+ 
+ ifeq ($(CONFIG_ARM),y)
+ libsha256-y += arm/sha256-ce.o arm/sha256-core.o
+@@ -232,7 +233,7 @@
+ libsha256-$(CONFIG_PPC) += powerpc/sha256-spe-asm.o
+ libsha256-$(CONFIG_RISCV) += riscv/sha256-riscv64-zvknha_or_zvknhb-zvkb.o
+ libsha256-$(CONFIG_SPARC) += sparc/sha256_asm.o
+-libsha256-$(CONFIG_X86) += x86/sha256-ssse3-asm.o \
++libsha256-$(or $(CONFIG_X86),$(CONFIG_L4H_X86_SIMD)) += x86/sha256-ssse3-asm.o \
+ 			   x86/sha256-avx-asm.o \
+ 			   x86/sha256-avx2-asm.o \
+ 			   x86/sha256-ni-asm.o

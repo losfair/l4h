@@ -32,6 +32,11 @@ struct GuestConfig {
     ram_base: usize,
     dom0: bool,
     hvm: bool,
+    smt: Option<sched::Smt>,
+}
+mod sched {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Smt { Shared }
 }
 const KERNEL_END: usize = 2 << 20;
 const INITRD_GPA: usize = 3 << 20;
