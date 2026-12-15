@@ -109,8 +109,8 @@ impl<'a> Phys<'a> {
         Some(f)
     }
 
-    /// `buf.len()` bytes at `paddr`, read with mapping attributes `attrs`.
-    pub fn read_into_attrs(&mut self, paddr: usize, buf: &mut [u8], attrs: sel4::VmAttributes) -> Option<()> {
+    /// `buf.len()` bytes at `paddr` (cached).
+    pub fn read_into(&mut self, paddr: usize, buf: &mut [u8]) -> Option<()> {
         let mut done = 0;
         while done < buf.len() {
             // `paddr` is the firmware's.
@@ -118,7 +118,7 @@ impl<'a> Phys<'a> {
             let n = (PAGE - at % PAGE).min(buf.len() - done);
             let f = self.frame(at)?;
             let dst = &mut buf[done..done + n];
-            self.win.with_frame_attrs(&abs_of(f), attrs, |p| unsafe {
+            self.win.with_frame_attrs(&abs_of(f), sel4::VmAttributes::DEFAULT, |p| unsafe {
                 let src = p.add(at % PAGE);
                 for (i, b) in dst.iter_mut().enumerate() {
                     *b = src.add(i).read_volatile();
@@ -127,10 +127,6 @@ impl<'a> Phys<'a> {
             done += n;
         }
         Some(())
-    }
-
-    pub fn read_into(&mut self, paddr: usize, buf: &mut [u8]) -> Option<()> {
-        self.read_into_attrs(paddr, buf, sel4::VmAttributes::DEFAULT)
     }
 
     /// One naturally aligned access of `width` bytes (1, 2, 4 or 8) at

@@ -188,11 +188,16 @@ fn tpm_mmio_range_isolation() {
     assert!(!tpm_range_allowed(0xfed4_0000, RANGE_STRIDE, &pci_bars));
     assert!(!tpm_range_allowed(usize::MAX - 0xfff, 0x2000, &pci_bars));
 
-    // Overlapping HPET, I/O APIC, or local APIC / MSI window are refused.
-    assert!(!tpm_range_allowed(HPET_DEFAULT.0 as usize, 0x1000, &pci_bars));
-    assert!(!tpm_range_allowed(IOAPIC_DEFAULT.0 as usize, 0x1000, &pci_bars));
-    assert!(!tpm_range_allowed(LAPIC_MSI.0 as usize, 0x1000, &pci_bars));
-    assert!(!tpm_range_allowed((LAPIC_MSI.0 as usize) - 0x1000, 0x2000, &pci_bars));
+    // Overlapping HPET, I/O APIC, or local APIC / MSI window are refused
+    // on x86_64 (whatever the architecture these tests run on).
+    let x86 = |base: usize, size: usize| tpm_range_allowed_in(base, size, &X86_TPM_FORBIDDEN, &pci_bars);
+    assert!(!x86(HPET_DEFAULT.0 as usize, 0x1000));
+    assert!(!x86(IOAPIC_DEFAULT.0 as usize, 0x1000));
+    assert!(!x86(LAPIC_MSI.0 as usize, 0x1000));
+    assert!(!x86((LAPIC_MSI.0 as usize) - 0x1000, 0x2000));
+    assert!(x86(0xfed4_0000, 0x1000));
+    #[cfg(target_arch = "x86_64")]
+    assert_eq!(TPM_FORBIDDEN, &X86_TPM_FORBIDDEN[..]);
 
     // Overlapping any PCI memory BAR is refused.
     assert!(!tpm_range_allowed(0xfe00_0000, 0x1000, &pci_bars));
@@ -256,4 +261,225 @@ fn a_request_is_new_by_its_instance() {
     assert!(!new_request(0, 8, 7, 4));
     assert!(new_request(4, 8, 7, 4));
     assert!(new_request(1, 8, 7, 4));
+}
+
+/// An AArch64 MADT (header, then entries) as QEMU virt with GICv3 and an
+/// ITS has it, or with GICv2 and a GICv2m frame.
+fn madt(entries: &[Vec<u8>]) -> Vec<u8> {
+    let mut t = vec![0u8; 44];
+    t[..4].copy_from_slice(b"APIC");
+    for e in entries {
+        t.extend_from_slice(e);
+    }
+    let len = t.len() as u32;
+    t[4..8].copy_from_slice(&len.to_le_bytes());
+    t
+}
+fn gicc(cpu_if: u64, gicv: u64, gich: u64, gicr: u64) -> Vec<u8> {
+    let mut e = vec![0u8; 80];
+    e[0] = 0xb;
+    e[1] = 80;
+    e[32..40].copy_from_slice(&cpu_if.to_le_bytes());
+    e[40..48].copy_from_slice(&gicv.to_le_bytes());
+    e[48..56].copy_from_slice(&gich.to_le_bytes());
+    e[60..68].copy_from_slice(&gicr.to_le_bytes());
+    e
+}
+fn at8(ty: u8, len: u8, base: u64) -> Vec<u8> {
+    let mut e = vec![0u8; len as usize];
+    e[0] = ty;
+    e[1] = len;
+    let n = e.len().min(16);
+    e[8..n].copy_from_slice(&base.to_le_bytes()[..n - 8]);
+    e
+}
+fn gicr_range(base: u64, len: u32) -> Vec<u8> {
+    let mut e = vec![0u8; 16];
+    e[0] = 0xe;
+    e[1] = 16;
+    e[4..12].copy_from_slice(&base.to_le_bytes());
+    e[12..16].copy_from_slice(&len.to_le_bytes());
+    e
+}
+
+#[test]
+fn madt_gic_frames() {
+    // QEMU virt, GICv3 with an ITS: the distributor, a redistributor range
+    // for its CPUs (GICC's GICR 0), the ITS.
+    let t = madt(&[
+        gicc(0, 0, 0, 0),
+        gicc(0, 0, 0, 0),
+        at8(0xc, 24, 0x0800_0000),
+        gicr_range(0x080a_0000, 0x00f6_0000),
+        at8(0xf, 20, 0x0808_0000),
+    ]);
+    let (r, complete) = madt_gic_ranges(&t, t.len());
+    assert!(complete);
+    let mut r: Vec<_> = r.iter().copied().collect();
+    r.sort();
+    assert_eq!(r, vec![(0x0800_0000, GICD_SIZE), (0x0808_0000, 0x0100_0000 - 0x0008_0000)]);
+    // GICv2 with per-CPU interfaces and a GICv2m frame, and per-CPU
+    // redistributors back to back: merged.
+    let t = madt(&[
+        gicc(0x0801_0000, 0x0804_0000, 0x0803_0000, 0x1000_0000),
+        gicc(0x0801_0000, 0x0804_0000, 0x0803_0000, 0x1000_0000 + GICR_SIZE),
+        at8(0xc, 24, 0x0800_0000),
+        at8(0xd, 24, 0x0802_0000),
+    ]);
+    let (r, complete) = madt_gic_ranges(&t, t.len());
+    assert!(complete);
+    let mut r: Vec<_> = r.iter().copied().collect();
+    r.sort();
+    assert_eq!(r, vec![
+        (0x0800_0000, GICD_SIZE + GICC_SIZE),
+        (0x0802_0000, GIC_MSI_SIZE),
+        (0x0803_0000, GICC_SIZE),
+        (0x0804_0000, GICC_SIZE),
+        (0x1000_0000, 2 * GICR_SIZE),
+    ]);
+    // A truncated table, an entry past its end, an entry too short for
+    // its fields: incomplete.
+    assert!(!madt_gic_ranges(&t[..t.len() - 1], t.len()).1);
+    let mut bad = t.clone();
+    bad[44 + 1] = 200;
+    assert!(!madt_gic_ranges(&bad, bad.len()).1);
+    let short = madt(&[at8(0xc, 12, 0)]);
+    assert!(!madt_gic_ranges(&short, short.len()).1);
+    // Too short for its type, by a byte (GICC 76, GICD and MSI frame 24,
+    // GICR 16, ITS 20); a GICC of 76 bytes (ACPI 5.1) is whole.
+    let gicd = at8(0xc, 24, 0x0800_0000);
+    for (ty, len) in [(0xbu8, 76u8), (0xc, 24), (0xd, 24), (0xe, 16), (0xf, 20)] {
+        let mut e = vec![0u8; len as usize - 1];
+        e[0] = ty;
+        e[1] = len - 1;
+        let t = madt(&[gicd.clone(), e]);
+        assert!(!madt_gic_ranges(&t, t.len()).1, "type {ty:#x}");
+    }
+    let mut c76 = gicc(0, 0, 0, 0x1000_0000);
+    c76.truncate(76);
+    c76[1] = 76;
+    let t = madt(&[gicd.clone(), c76]);
+    assert!(madt_gic_ranges(&t, t.len()).1);
+    // A redistributor range without its length, or of length 0.
+    let mut r12 = gicr_range(0x080a_0000, 0x10_0000);
+    r12.truncate(12);
+    r12[1] = 12;
+    let t = madt(&[gicd.clone(), r12]);
+    assert!(!madt_gic_ranges(&t, t.len()).1);
+    let t = madt(&[gicd.clone(), gicr_range(0x080a_0000, 0)]);
+    assert!(!madt_gic_ranges(&t, t.len()).1);
+    let t = madt(&[gicd.clone(), gicr_range(0, 0)]);
+    assert!(madt_gic_ranges(&t, t.len()).1);
+    // No distributor.
+    let t = madt(&[gicc(0, 0, 0, 0x1000_0000), at8(0xf, 20, 0x0808_0000)]);
+    assert!(!madt_gic_ranges(&t, t.len()).1);
+    let t = madt(&[at8(0xc, 24, 0)]);
+    assert!(!madt_gic_ranges(&t, t.len()).1);
+    // More frames, apart, than root keeps: incomplete.
+    let mut many: Vec<_> = (0..MAX_GIC_RANGES as u64).map(|i| at8(0xf, 20, 0x1_0000_0000 + i * 0x100_0000)).collect();
+    many.push(gicd.clone());
+    let t = madt(&many);
+    assert!(!madt_gic_ranges(&t, t.len()).1);
+}
+
+#[test]
+fn aarch64_tpm_ranges() {
+    // root_devices on QEMU virt (GICv3, ITS): the MADT's GIC frames, the
+    // MCFG's ECAM (all 256 buses of segment 0 from bus 0, beyond the 16
+    // buses root maps), and PL011, PL031, root's ECAM window, no GICv2m.
+    let t = madt(&[
+        gicc(0, 0, 0, 0),
+        at8(0xc, 24, 0x0800_0000),
+        at8(0xf, 20, 0x0808_0000),
+        gicr_range(0x080a_0000, 0x00f6_0000),
+    ]);
+    let (gic, complete) = madt_gic_ranges(&t, t.len());
+    assert!(complete);
+    let ecam = [
+        Ecam { base: 0x40_1000_0000, segment: 0, bus_lo: 0, bus_hi: 255 },
+        Ecam { base: 0x50_0000_0000, segment: 1, bus_lo: 0x10, bus_hi: 0x1f },
+    ];
+    let devices = [(0x0900_0000, 0x1000), (0x0901_0000, 0x1000), (0x3f00_0000, 1 << 24), (0, 0)];
+    let forbidden = arm_tpm_forbidden(&gic, &ecam, &devices).unwrap();
+    let arm = |base: u64, size: usize| tpm_range_allowed_in(base as usize, size, &[], &forbidden);
+    // QEMU virt's platform bus (tpm-crb-device, tpm-tis-device), and the
+    // PC's TPM address, which is nothing special on Arm.
+    assert!(arm(0x0c00_0000, 0x1000));
+    assert!(arm(0x0c00_0000, TPM_RANGE_MAX));
+    assert!(arm(0xfed4_0000, 0x1000));
+    // The GIC distributor, ITS, a redistributor, the UART, the RTC, ECAM.
+    assert!(!arm(0x0800_0000, 0x1000));
+    assert!(!arm(0x0800_f000, 0x2000));
+    assert!(!arm(0x0809_0000, 0x1000));
+    assert!(!arm(0x08a0_0000, 0x1000));
+    assert!(!arm(0x0900_0000, 0x1000));
+    assert!(!arm(0x0901_0000, 0x1000));
+    assert!(!arm(0x3f80_0000, 0x1000));
+    // The MCFG's windows, whole: bus 255 of segment 0, segment 1's buses
+    // from 0x10 (not below), up to 0x1f.
+    assert!(!arm(0x40_1000_0000 + (255 << 20), 0x1000));
+    assert!(arm(0x40_1000_0000 + (256 << 20), 0x1000));
+    assert!(arm(0x50_0000_0000 + (0xf << 20), 0x1000));
+    assert!(!arm(0x50_0000_0000 + (0x10 << 20), 0x1000));
+    assert!(!arm(0x50_0000_0000 + (0x1f << 20) + 0xf000, 0x1000));
+    assert!(arm(0x50_0000_0000 + (0x20 << 20), 0x1000));
+    // HPET, I/O APIC and LAPIC addresses are not refused for themselves.
+    assert!(arm(HPET_DEFAULT.0, 0x1000));
+    assert!(arm(LAPIC_MSI.0, 0x1000));
+    // More than root keeps: none.
+    let many = [(0x1000u64, 0x1000u64); MAX_ARM_FORBIDDEN + 1];
+    assert!(arm_tpm_forbidden(&many, &[], &[]).is_none());
+}
+
+#[test]
+fn tpm_fifo_address() {
+    // A FIFO TPM's control area address, its page.
+    assert_eq!(tpm_tis_base(0x0c00_0040, None), Some(0x0c00_0000));
+    assert_eq!(tpm_tis_base(0xfed4_0000, Some(TPM_TIS_PC_BASE)), Some(0xfed4_0000));
+    // None: the PC's standard address on x86, never guessed on Arm.
+    assert_eq!(tpm_tis_base(0, Some(TPM_TIS_PC_BASE)), Some(0xfed4_0000));
+    assert_eq!(tpm_tis_base(0, None), None);
+    // An address in page 0 is none.
+    assert_eq!(tpm_tis_base(0x40, None), None);
+    assert_eq!(tpm_tis_base(0xfff, Some(TPM_TIS_PC_BASE)), Some(0xfed4_0000));
+    assert_eq!(tpm_tis_base(0x1000, None), Some(0x1000));
+}
+
+#[test]
+fn tpm_crb_start_methods() {
+    assert_eq!(tpm_crb_start(7, true), Ok(START_CRB));
+    assert_eq!(tpm_crb_start(7, false), Ok(START_CRB));
+    assert_eq!(tpm_crb_start(2, true), Ok(START_ACPI));
+    assert_eq!(tpm_crb_start(8, true), Ok(START_ACPI));
+    assert_eq!(tpm_crb_start(13, true), Ok(START_PLUTON));
+    // AML and Pluton stay x86's; Arm SMC (11) and FF-A (15) are unsupported.
+    for m in [2, 8, 13, 11, 15, 0, 1, 3, 9, 12] {
+        assert!(tpm_crb_start(m, false).is_err(), "method {m}");
+    }
+    for m in [11, 15, 0, 1, 3, 9, 12] {
+        assert!(tpm_crb_start(m, true).is_err(), "method {m}");
+    }
+}
+
+#[test]
+fn tpm_register_alignment() {
+    assert!(tpm_regs_aligned(&[0x0c00_0040, 0x0c00_0080, 0x0c00_0880]));
+    assert!(tpm_regs_aligned(&[]));
+    for bad in [0x0c00_0041, 0x0c00_0042, 0x0c00_0043, 0x0c00_0082] {
+        assert!(!tpm_regs_aligned(&[0x0c00_0040, bad]), "{bad:#x}");
+    }
+}
+
+#[test]
+fn ranges_merge() {
+    let mut r = l4h_host::fixed::ArrayVec::<(u64, u64), 2>::new();
+    assert!(push_range(&mut r, 0x1000, 0x1000));
+    assert!(push_range(&mut r, 0x3000, 0x1000));
+    // Touching both: one range.
+    assert!(push_range(&mut r, 0x2000, 0x1000));
+    assert_eq!(r.len(), 1);
+    assert_eq!(r[0], (0x1000, 0x3000));
+    assert!(push_range(&mut r, 0x10_0000, 0x1000));
+    assert!(!push_range(&mut r, 0x20_0000, 0x1000));
+    assert!(push_range(&mut r, 0x0, 0));
 }

@@ -5285,7 +5285,9 @@ runs the secondary's ActivateCredential calls (the relay):
 **TPM interfaces**, following Linux's `tpm_crb` and `tpm_tis`:
 
 - **FIFO (TIS)**, start method 6: locality 0's registers at the TPM2
-  table's address, or 0xfed40000 if it gives none.
+  table's address, or on x86_64 0xfed40000 if it gives none (the PC
+  Client PTP's). Arm has no standard address: there a FIFO TPM without one
+  is unusable, never guessed.
 - **CRB**, start method 7: the locality registers, the control area at 0x40
   in their page, and the command and response buffers it names. Buffer
   sizes come from the CRB registers; Linux also clips them to the device's
@@ -5364,6 +5366,29 @@ runs the secondary's ActivateCredential calls (the relay):
     comparison, needed by every `_DSM`'s UUID check, panics.
 - **CRB with Pluton**, start method 13: the start and reply doorbells named
   in the TPM2 table, rung after each request. Untested: QEMU has no Pluton.
+
+**AArch64.** Root reads the same TPM2 table (UEFI boot with ACPI, as
+cloud Arm instances have) through the ACPI frames it already has, and uses
+FIFO (6) and plain CRB (7) TPMs; the ACPI start method (2, 8), whose AML
+needs root's x86 hardware, and Pluton (13) stay x86's, and Arm's SMC (11)
+and FF-A (15) start methods are unsupported: each is logged and trustd
+serves flags only. The CRB control area, whose registers are accessed 32
+bits at a time, must be 4-byte aligned there: a misaligned access to
+Device memory takes an alignment fault (the buffers are accessed a byte at
+a time). Besides PCI BARs and
+MSI-X blocks, a TPM range must miss root's own devices: the GIC's frames
+the MADT lists (distributor, CPU interfaces, redistributors, ITS, MSI
+frames), every ECAM window of the MCFG, and the UART, RTC, ECAM and GICv2m
+root found (`fdt::hw`). An unreadable MADT or MCFG, entries shorter than
+ACPI's minimum, a MADT without a distributor or more frames than root
+keeps mean no TPM. TPM and virtio registers are accessed with
+explicit single-register loads and stores without writeback
+(`l4h_virtio::Mmio`), which a hypervisor emulating the device can decode
+(ESR_EL2.ISV); CRB commands take a `dsb st` before the start bit and a
+`dsb ld` before the response is read. trustd's key seed there comes from
+TPM2_GetRandom alone (no RDRAND/RDSEED to mix in), and a multikernel
+secondary, which has no CPU entropy source for a key of its own, serves
+flags only.
 
 **Intel TDX.** On FL4 in an Intel TDX trust domain (BootInfo `TDX_INFO`,
 14: GPAW, attributes, TD_CTLS, vCPUs), `fl4-efi` skips TPM PCR 9
@@ -5456,7 +5481,10 @@ covered:
 - **ActivateCredential** creates the EK on first use, which takes a hardware
   TPM seconds for RSA; other guests' requests wait (their vCPUs do not). The
   rate limit bounds each guest, not the number of guests.
-- **aarch64** has no TPM path; local flags and seals work.
+- **aarch64** uses FIFO and plain CRB TPMs only (see **AArch64** above).
+  QEMU's `tpm-tis-device` gives no address in the TPM2 table and is
+  refused; its CRB path needs a QEMU with `tpm-crb-device` (10.0 has none)
+  and is untested on cloud vTPMs. Without a TPM local flags and seals work.
 
 **Tests.** `tests/run-trusttest.sh` checks badge/range validation, atomic
 gates, instance reuse, concurrent snapshots and verifier policy;
@@ -7044,6 +7072,7 @@ machine and guests of 256–512 MiB.
 | `tests/run-mktest.sh` | two (`MK_PARTITIONS`) multikernel partitions on q35: each dom0 boots, gets DHCP and runs a VM; a secondary's host-reboot is refused (§11.4) |
 | `tests/run-xentest.sh` | two l4h partitions as Xen HVM guests, nested in KVM, each with a passed-through NIC, ping each other (§11.2) |
 | `tests/run-attesttest.sh` | attestation with swtpm over CRB, FIFO and the AMD fTPM ACPI start method: reports on dom0 and a guest, host evidence, AK credential; where the CPU has VT-x or AMD-V, an HVM guest's report under `lockdown=confidentiality` against `measure --hvm` |
+| `tests/run-attesttest-arm64.sh` | AArch64 attestation on FL4 with UEFI and ACPI: swtpm as `tpm-tis-device`, whose TPM2 table gives no address (refused: flags only), then, where QEMU has it, as `tpm-crb-device` (reports on dom0 and a guest verify against the host evidence) |
 | `tests/run-debian.sh`, `tests/run-workload.sh` | Debian + systemd, fio verify, parallel build, fsck (`tests/mkdebian.sh` first) |
 | `tests/run-bench.sh`, `tests/run-vmbench.sh`, `tests/run-startbench.sh` | micro-benchmarks, guest cost, start latency |
 | `tests/run-smpbench.py` | paired seL4/FL4 release comparison: identical Linux/payload images, pinned physical cores, concurrent CPU/syscall/fault/fork workloads and pinned pipe/futex handoffs; five boots per backend and 1/2/4 guest vCPUs by default; raw logs, CSV and image hashes (§13) |
