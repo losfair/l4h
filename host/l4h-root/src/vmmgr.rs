@@ -201,15 +201,17 @@ static CONFIG: l4h_host::fixed::Scratch<core::mem::MaybeUninit<VmmgrConfig>> =
 /// the CPUs' scheduling controls and the ASID pools, and endpoints to memd
 /// and trustd's flags.
 pub fn spawn(h: &mut Host, modules: &Modules, plan: &Dom0Plan) -> Vmmgr {
+    let topo_verified = h.info.topology.verified() && !crate::partition::cores_unverified();
+    let service_cpus = h.info.service.mask();
+    let host_cpus = crate::nicd::host_cpus(h)
+        | if h.trustd.is_some() { 1u128 << (h.info.cores - 1) } else { 0 };
+    let reserved_host = 1u128 | service_cpus | host_cpus;
     let dom0_cpu0_core = h.cfg.dom0_cpu0_core.filter(|&cpu| {
-        if !h.info.topology_known || cpu >= h.info.cores || h.info.topology.physical_cores() < 2 {
+        if !topo_verified || cpu >= h.info.cores || h.info.topology.physical_cores() < 2 {
             return false;
         }
         let physical = h.info.topology.core(cpu);
-        let shares_core = |other| h.info.topology.core(other) == physical;
-        !shares_core(0)
-            && !(h.trustd.is_some() && shares_core(h.info.cores - 1))
-            && !(0..crate::nicd::nics().len()).any(|i| shares_core(crate::nicd::service_core(h.info.cores, i)))
+        (0..h.info.cores).all(|other| reserved_host & (1u128 << other) == 0 || h.info.topology.core(other) != physical)
     });
     if let Some(cpu) = h.cfg.dom0_cpu0_core.filter(|_| dom0_cpu0_core.is_none()) {
         log!("l4h-root: cannot reserve CPU {} for dom0 vCPU 0; check CPU topology and host services", cpu);
@@ -245,10 +247,9 @@ pub fn spawn(h: &mut Host, modules: &Modules, plan: &Dom0Plan) -> Vmmgr {
         cfg.cpu_id = h.info.cpu_id;
         let (cpus, physical, order) = h.info.topology.raw();
         (cfg.topo_cpus, cfg.topo_physical, cfg.topo_order) = (cpus as u64, physical, order);
-        cfg.topo_verified = (h.info.topology.verified() && !crate::partition::cores_unverified()) as u64;
-        cfg.service_cpus = h.info.service.mask();
-        cfg.host_cpus = crate::nicd::host_cpus(h)
-            | if h.trustd.is_some() { 1u128 << (h.info.cores - 1) } else { 0 };
+        cfg.topo_verified = topo_verified as u64;
+        cfg.service_cpus = service_cpus;
+        cfg.host_cpus = host_cpus;
         cfg.watchdog_secs = h.cfg.watchdog_secs as u64;
         cfg.trust = h.trustd.is_some() as u64;
         cfg.vtx = h.info.vtx as u64;

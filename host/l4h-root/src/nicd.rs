@@ -224,11 +224,6 @@ pub fn nics() -> &'static mut ArrayVec<Nic, MAX_NICS> {
     unsafe { &mut *(&raw mut NICS) }
 }
 
-/// The logical CPU for this NIC's I/O interrupts and driver thread.
-pub fn service_core(cores: usize, nic: usize) -> usize {
-    if cores > 1 { 1 + nic % (cores - 1) } else { 0 }
-}
-
 pub fn bdf(d: &pci::Device) -> u32 {
     crate::netd::bdf(d)
 }

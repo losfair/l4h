@@ -1303,7 +1303,7 @@ fn a_vmm_arriving_beside_an_hvm_vcpu_tightens_its_pv_neighbours_first() {
 #[test]
 fn whole_core_policies_need_a_verified_topology() {
     let info = |topology: topology::Topology| HostInfo { timeslice_us: 5000, tsc_hz: 1_000_000, cores: 4, topology,
-        smt: sched::Smt::Shared, usable: 0, reserved: 0, service_cpus: 0 };
+        dom0_cpu0_core: None, smt: sched::Smt::Shared, usable: 0, reserved: 0, service_cpus: 0 };
     let lease = Some(sched::Smt::Exclusive { paired: false });
     // A flat topology (no CPUID topology, or a partition sharing cores):
     // the node keeps its policy, and every guest under a whole-core one,
@@ -1359,8 +1359,8 @@ fn service_cpus_take_their_whole_core_from_guests() {
     // Every thread guests may use; a lease neither CPU 0's core: 27 cores.
     for (smt, n) in [(sched::Smt::Shared, 56), (sched::Smt::Exclusive { paired: true }, 54),
         (sched::Smt::Exclusive { paired: false }, 27)] {
-        assert!(sched::place(&h, n + 1, 0, smt).is_none() || smt == sched::Smt::Shared);
-        let cores = sched::place(&h, n, 0, smt);
+        assert!(sched::place(&h, n + 1, 0, smt, false).is_none() || smt == sched::Smt::Shared);
+        let cores = sched::place(&h, n, 0, smt, false);
         let cores = cores.unwrap_or_else(|| panic!("{smt:?}: no placement"));
         assert!(cores.iter().all(|&(cpu, _)| siblings & 1 << cpu == 0), "{smt:?}: {cores:?}");
     }
