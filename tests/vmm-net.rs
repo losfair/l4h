@@ -75,7 +75,7 @@ fn transmit(invalid: bool) {
     let layout = std::alloc::Layout::new::<host::net::Port>();
     let chan = unsafe { std::alloc::alloc_zeroed(layout).cast::<host::net::Port>() };
     assert!(!chan.is_null());
-    let mut net = network::Net::new(chan as usize, sel4::cap::Notification, [2; 6], 256);
+    let mut net = network::Net::new(chan as usize, sel4::cap::Notification, [2; 6], 256, false);
     let mut queues = [virtq::Queue::default(), virtq::Queue::default()];
     assert!(queues[1].setup(&mem, 1, 256, 0, 0x1000, 0x2000));
     assert!(net.kick(&mem, &mut queues, 1));
@@ -105,7 +105,7 @@ fn a_replenished_receive_ring_yields_and_keeps_its_next_turn() {
         inner: memory::GuestMem { base: bytes.as_mut_ptr() as usize, gpa: 0, size: bytes.len() as u64 },
         reads: Cell::new(0), replenish: Cell::new(true), invalid: true, rx_peer: Cell::new(chan),
     };
-    let mut net = network::Net::new(chan as usize, sel4::cap::Notification, [2; 6], 256);
+    let mut net = network::Net::new(chan as usize, sel4::cap::Notification, [2; 6], 256, false);
     let mut queues = [virtq::Queue::default(), virtq::Queue::default()];
     assert!(queues[0].setup(&mem, 1, 256, 0, 0x1000, 0x2000));
     assert!(net.kick(&mem, &mut queues, 0));
@@ -138,7 +138,7 @@ fn simultaneous_done_kick_and_deferred_work_process_only_one_batch() {
     assert!(!chan.is_null());
     let mut page = Box::new([0u64; 512]);
     let regs = page.as_mut_ptr().cast::<abi::VirtioRegs>();
-    let backend = network::Net::new(chan as usize, sel4::cap::Notification, [2; 6], 256);
+    let backend = network::Net::new(chan as usize, sel4::cap::Notification, [2; 6], 256, false);
     let mut d = dev::Device::new(regs as usize, 16, backend);
     let cpus = guest::Vcpus { n: 1 };
     unsafe {

@@ -795,6 +795,19 @@ class InstallerTests(UpdateChecks, Harness):
         self.assertEqual(plan["uplinks"], [dict(ifname="ens3", bdf="00:05.0", mac="52:54:00:12:34:56")])
         self.assertIn("uplink_nic=00:05.0", installer.configuration(plan))
 
+    def test_i350_uplinks_preserve_both_ports(self):
+        self.machine.nic("ens4", "00:05.1", "52:54:00:12:34:57")
+        for bdf in ("00:05.0", "00:05.1"):
+            self.machine.pci(bdf, 0x8086, 0x1521, 0x020000)
+        self.assertEqual(self.check()["uplinks"], [
+            dict(ifname="ens3", bdf="00:05.0", mac="52:54:00:12:34:56"),
+            dict(ifname="ens4", bdf="00:05.1", mac="52:54:00:12:34:57"),
+        ])
+        self.machine.pci("00:05.1", 0x8086, 0x1521, 0x020000, msix=False, msi=True)
+        self.rejected("ens4: supported uplinks")
+        self.machine.pci("00:05.1", 0x8086, 0x1521, 0x020000, io_bar=True)
+        self.rejected("ens4: supported uplinks")
+
     def test_rtl8125_uplink_needs_its_memory_bar(self):
         # As the chip has them: I/O ports in BAR 0, registers in BAR 2.
         for device in (0x8125, 0x3000):

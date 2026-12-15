@@ -375,7 +375,7 @@ impl Sim {
             }
         }
         let mut out = vec![(0, 0); nr_vcpus];
-        policy::place(&self.topology, &load, self.guest_stagger_cursor, &mut out);
+        policy::place(&self.topology, &load, self.guest_stagger_cursor, None, &mut out);
         self.guest_stagger_cursor += 1;
         out
     }
@@ -1295,7 +1295,7 @@ impl Sim {
         self.protect_vmms();
 
         if self.strategy.balance && self.cpus >= 2 {
-            match policy::choose(&self.topology, &samples, elapsed_us, &core_vmm) {
+            match policy::choose(&self.topology, &samples, elapsed_us, &core_vmm, None) {
                 Some(policy::Action::IntraCore { guest, vcpu, src, dst }) => {
                     assert_eq!(self.topology.core(src), self.topology.core(dst));
                     self.apply_single_move(guest, vcpu, dst, record);

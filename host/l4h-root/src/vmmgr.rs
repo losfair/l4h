@@ -201,6 +201,19 @@ static CONFIG: l4h_host::fixed::Scratch<core::mem::MaybeUninit<VmmgrConfig>> =
 /// the CPUs' scheduling controls and the ASID pools, and endpoints to memd
 /// and trustd's flags.
 pub fn spawn(h: &mut Host, modules: &Modules, plan: &Dom0Plan) -> Vmmgr {
+    let dom0_cpu0_core = h.cfg.dom0_cpu0_core.filter(|&cpu| {
+        if !h.info.topology_known || cpu >= h.info.cores || h.info.topology.physical_cores() < 2 {
+            return false;
+        }
+        let physical = h.info.topology.core(cpu);
+        let shares_core = |other| h.info.topology.core(other) == physical;
+        !shares_core(0)
+            && !(h.trustd.is_some() && shares_core(h.info.cores - 1))
+            && !(0..crate::nicd::nics().len()).any(|i| shares_core(crate::nicd::service_core(h.info.cores, i)))
+    });
+    if let Some(cpu) = h.cfg.dom0_cpu0_core.filter(|_| dom0_cpu0_core.is_none()) {
+        log!("l4h-root: cannot reserve CPU {} for dom0 vCPU 0; check CPU topology and host services", cpu);
+    }
     // The modules, page after page at MODULES_VA, and their frames.
     let mods = ["guest-kernel", "guest-sdk", "dom0-initrd"].map(|name| modules.iter().find(|m| m.name == name).map(|m| m.data));
     let frames = modules.frames();
@@ -250,6 +263,7 @@ pub fn spawn(h: &mut Host, modules: &Modules, plan: &Dom0Plan) -> Vmmgr {
         // The config file's: vmmgr refuses what it cannot give.
         cfg.dom0_mem = (h.cfg.dom0_mem_mb as u64).saturating_mul(1 << 20);
         cfg.dom0_vcpus = h.cfg.dom0_vcpus.min(h.info.cores).max(1) as u64;
+        cfg.dom0_cpu0_core = dom0_cpu0_core.map_or(0, |cpu| cpu as u64 + 1);
         cfg.dom0_io_pool = plan.io_pool as u64;
         cfg.dom0_vspaces = h.cfg.dom0_vspaces as u64;
         cfg.dom0_disks = plan.disks.len() as u64;

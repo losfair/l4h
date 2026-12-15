@@ -225,7 +225,8 @@ pub struct VmmDevice {
     pub guest_index: u32,
     /// Event line raised on the guest vCPU.
     pub event: u32,
-    pub reserved0: u32,
+    /// VDEV_NET: omit the guest receive segmentation features.
+    pub net_no_rx_gso: u32,
     /// VA of the shared device page in the VMM.
     pub page_va: u64,
     /// Backend channel (VDEV_BLK / VDEV_NET): queue region VA and size,

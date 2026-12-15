@@ -160,6 +160,7 @@ struct GuestConfig<'a> {
     vcpus: usize,
     io_pool: usize,
     vspaces: usize,
+    dom0: bool,
     hvm: bool,
 }
 
@@ -204,7 +205,7 @@ impl Vmmgr {
 
 mod sched {
     use super::Vmmgr;
-    pub fn place(_: &Vmmgr, vcpus: usize, _: usize) -> Vec<(usize, usize)> {
+    pub fn place(_: &Vmmgr, vcpus: usize, _: usize, _: bool) -> Vec<(usize, usize)> {
         (0..vcpus).map(|i| (i, i)).collect()
     }
 }
@@ -351,11 +352,11 @@ fn fixture(free_bytes: usize, free_slots: usize) -> Vmmgr {
 }
 
 fn pv_cfg(name: &'static str, vspaces: usize) -> GuestConfig<'static> {
-    GuestConfig { name, ram: 8 << 20, vcpus: 1, io_pool: 1 << 20, vspaces, hvm: false }
+    GuestConfig { name, ram: 8 << 20, vcpus: 1, io_pool: 1 << 20, vspaces, dom0: false, hvm: false }
 }
 
 fn hvm_cfg(name: &'static str) -> GuestConfig<'static> {
-    GuestConfig { name, ram: 8 << 20, vcpus: 1, io_pool: 1 << 20, vspaces: 0, hvm: true }
+    GuestConfig { name, ram: 8 << 20, vcpus: 1, io_pool: 1 << 20, vspaces: 0, dom0: false, hvm: true }
 }
 
 #[test]

@@ -221,6 +221,11 @@ pub fn nics() -> &'static mut ArrayVec<Nic, MAX_NICS> {
     unsafe { &mut *(&raw mut NICS) }
 }
 
+/// The logical CPU for this NIC's I/O interrupts and driver thread.
+pub fn service_core(cores: usize, nic: usize) -> usize {
+    if cores > 1 { 1 + nic % (cores - 1) } else { 0 }
+}
+
 pub fn bdf(d: &pci::Device) -> u32 {
     crate::netd::bdf(d)
 }
@@ -610,7 +615,7 @@ pub fn bind(h: &mut Host, i: usize, driver: Option<usize>) -> Result<(), &'stati
             n.msi = Some((v, a, data));
             n.irq = Some(root_cap::<cap_type::IrqHandler>(s));
         } else {
-            let core = if h.info.cores > 1 { 1 + i % (h.info.cores - 1) } else { 0 };
+            let core = service_core(h.info.cores, i);
             let s = h.alloc.slots.global(|s| s.alloc());
             if let Err(why) = pci::intx_irq(&n.pci, core, &abs_of(root_cap::<cap_type::Null>(s))) {
                 h.alloc.slots.global(|sl| sl.free(s));
@@ -940,7 +945,7 @@ fn spawn(h: &mut Host, i: usize) -> Result<(), &'static str> {
             cnode_bits: None,
         };
         // Spread across the cores, netd's core (0) last.
-        let core = if h.info.cores > 1 { 1 + i % (h.info.cores - 1) } else { 0 };
+        let core = service_core(h.info.cores, i);
         let comp = component::create(&args, &mut h.alloc, &mut arena, &mut h.wins.a,
             &mut |alloc, vspace| h.asids.assign(alloc, vspace), &h.info.spawn_context(core));
 

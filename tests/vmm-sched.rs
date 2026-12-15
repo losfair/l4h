@@ -83,7 +83,7 @@ mod slot {
     pub const TCB: Slot = Slot;
     impl Slot { pub fn cap(&self) -> crate::cap::Tcb { crate::cap::Tcb(0) } }
 }
-struct HostInfo { timeslice_us: u64, tsc_hz: u64, cores: usize, topology: topology::Topology }
+struct HostInfo { timeslice_us: u64, tsc_hz: u64, cores: usize, topology: topology::Topology, dom0_cpu0_core: Option<usize> }
 impl HostInfo { fn sched_control(&self, core: usize) -> sel4::cap::SchedControl { sel4::cap::SchedControl(core) } }
 mod guest {
     use super::*;
@@ -97,7 +97,7 @@ mod guest {
     pub struct Event { pub idle_ticks: u64, pub steal_ns: u64, pub host_cap: u64, pub idle_since: u64, pub io_flags: u64, pub idle_seq: u64 }
     pub type EventPage = Event;
     pub struct Guest {
-        pub id: usize, pub vmm: Option<Component>, pub state: State, pub cpu_cap_pct: u32,
+        pub id: usize, pub dom0: bool, pub vmm: Option<Component>, pub state: State, pub cpu_cap_pct: u32,
         pub vcpus: Vec<Vcpu>, pub vmm_limits: Option<(usize, sched::budget::Plan)>,
         pub vmm_share: u32, pub vmm_usage: u32, pub vmm_boosted: bool,
         pub vmm_guard: sched::budget::BoostGuard, pub vmm_limited: bool, pub events: Vec<Box<Event>>,
@@ -124,11 +124,11 @@ impl Vmmgr { fn guest(&self, id: usize) -> Option<&Guest> { self.guests.get(id)?
 fn manager() -> Vmmgr {
     MODEL.with_borrow_mut(|m| { m.limits.clear(); m.used.clear(); m.calls.clear(); m.priorities.clear();
         m.priority_calls.clear(); m.fail_priority = None; m.fail_config = None; m.suspended.clear(); m.operations.clear(); });
-    Vmmgr { info: HostInfo { timeslice_us: 5000, tsc_hz: 1_000_000, cores: 1, topology: topology::Topology::flat(1) },
+    Vmmgr { info: HostInfo { timeslice_us: 5000, tsc_hz: 1_000_000, cores: 1, topology: topology::Topology::flat(1), dom0_cpu0_core: None },
         guests: (0..MAX_GUESTS).map(|_| None).collect() }
 }
 fn create(id: usize, core: usize, cap: u32, vcpus: usize) -> Guest {
-    Guest { id, vmm: None, state: State::Created, cpu_cap_pct: cap,
+    Guest { id, dom0: false, vmm: None, state: State::Created, cpu_cap_pct: cap,
         vcpus: (0..vcpus).map(|v| Vcpu { sc_k: sel4::cap::SchedContext((id * 10 + v * 2 + 1) as u64),
             sc_u: Some(sel4::cap::SchedContext((id * 10 + v * 2 + 2) as u64)), core, vcore: v, host_cap: 1024, cooldown: 0,
             usage: 0, k_share: 500, kernel_divisor: 0, wall_ticks: 0, run_ticks: 0, steal_ns: 0 }).collect(),
@@ -834,13 +834,41 @@ fn smt_manager() -> Vmmgr {
 }
 
 #[test]
+fn reservation_keeps_dom0_vcpu_zero_on_its_selected_core() {
+    let mut h = manager();
+    h.info.cores = 8;
+    h.info.topology = topology::Topology::flat(8);
+    h.info.dom0_cpu0_core = Some(6);
+    let cores = sched::place(&h, 4, 0, true);
+    assert_eq!(cores.as_slice(), [(6, 0), (1, 1), (2, 2), (3, 3)]);
+    let mut dom0 = create(0, 6, 0, 4);
+    dom0.dom0 = true;
+    for (vcpu, &(cpu, vcore)) in dom0.vcpus.iter_mut().zip(cores.iter()) {
+        vcpu.core = cpu;
+        vcpu.vcore = vcore;
+    }
+    assert!(sched::prepare_vmm(&mut h, &mut dom0).is_some());
+    assert_eq!(dom0.vmm_limits.unwrap().0, 4);
+}
+
+#[test]
+fn dom0_reservation_keeps_hvm_monitor_off_both_siblings() {
+    let mut h = smt_manager();
+    h.info.dom0_cpu0_core = Some(3);
+    spawn_hvm(&mut h, 1, 0, 0, 1);
+    let g = h.guests[1].as_ref().unwrap();
+    assert_eq!(g.vmm_limits.unwrap().0, 1);
+    assert_eq!(g.vcpus[0].core, 0);
+}
+
+#[test]
 fn placement_weighs_guests_and_vmms_and_numbers_vcores() {
     let mut h = smt_manager();
     spawn(&mut h, 0, 0, 0, 1);
-    let cores = sched::place(&h, 4, 0);
+    let cores = sched::place(&h, 4, 0, false);
     assert_eq!(cores.as_slice(), [(2, 0), (1, 1), (3, 0), (0, 1)]);
     h.guests[0].as_mut().unwrap().stop();
-    assert_eq!(sched::place(&h, 2, 1).as_slice(), [(2, 0), (0, 1)]);
+    assert_eq!(sched::place(&h, 2, 1, false).as_slice(), [(2, 0), (0, 1)]);
 }
 
 /// Guest 0: vCPUs 0 and 1 (one vCore) busy on CPUs 0 and 1, beside guest

@@ -499,7 +499,7 @@ pub fn spawn(
         let bytes = unsafe {
             core::slice::from_raw_parts(cfg as *const hv::HvmConfig as *const u8, core::mem::size_of::<hv::HvmConfig>())
         };
-        // sched::prepare_vmm's choice (hvm_monitor_core).
+        // CPU selected by sched::prepare_vmm.
         let core = g.vmm_limits.map_or(g.vcpus[0].core, |(core, _)| core);
         let args = SpawnArgs {
             id: g.id as u32,

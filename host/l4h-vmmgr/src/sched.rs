@@ -315,15 +315,11 @@ pub fn start(h: &mut Vmmgr, gid: usize) -> Result<(), Errno> {
     Ok(())
 }
 
-/// The core an HVM guest's monitor (l4h-hvm, whose I/O thread does its
-/// devices' work) runs on: the least loaded core none of the guest's vCPUs
-/// is on, preferring cores that are neither an SMT sibling of theirs nor
-/// core 0, so that device work runs beside the vCPUs, as Linux's vhost
-/// workers do, rather than taking turns with them; vCPU 0's if they are on
-/// every core.  Its budget is the guest's VMM share all
-/// the same (`plan`), and a core it shares with another guest limits it as
-/// any VMM sharing a core (`protect`).
-fn hvm_monitor_core(h: &Vmmgr, g: &Guest) -> usize {
+/// Place an I/O monitor beside its guest's vCPUs. Prefer the least loaded
+/// CPU outside the guest, away from its SMT siblings and host services on
+/// CPU 0. The CPU whose physical core is reserved for dom0 vCPU 0 cannot
+/// run a monitor, regardless of the guest's other vCPU placement.
+fn monitor_core(h: &Vmmgr, g: &Guest) -> usize {
     let mut load = [0usize; topology::MAX_CPUS];
     for o in h.guests.iter().flatten().filter(|o| o.state != State::Stopped && o.id != g.id) {
         // A vCPU runs guest code whenever it is not halted; a VMM or
@@ -336,6 +332,7 @@ fn hvm_monitor_core(h: &Vmmgr, g: &Guest) -> usize {
     }
     let own = g.vcpus.iter().fold(0u128, |m, v| m | (1 << v.core));
     let topo = &h.info.topology;
+    let reserved = reserved_physical(&h.info);
     // An SMT sibling of the guest's own vCPUs shares their core as a vCPU
     // would; core 0 has the system's services (logd, netd, vmmgr), and
     // vmm_guard counts a VMM there as contended (protect).
@@ -344,29 +341,42 @@ fn hvm_monitor_core(h: &Vmmgr, g: &Guest) -> usize {
             + 2 * g.vcpus.iter().filter(|v| v.core != c && topo.same_core(v.core, c)).count()
             + usize::from(c == 0)
     };
-    (0..h.info.cores.min(topology::MAX_CPUS))
+    let cpus = (0..h.info.cores.min(topology::MAX_CPUS)).filter(|&c| Some(topo.core(c)) != reserved);
+    cpus.clone()
         .filter(|&c| own & (1 << c) == 0)
         .min_by_key(|&c| weight(c))
-        .unwrap_or(g.vcpus[0].core)
+        .unwrap_or_else(|| {
+            let cpu = g.vcpus[0].core;
+            if Some(topo.core(cpu)) != reserved { cpu } else { cpus.min_by_key(|&c| weight(c)).expect("unreserved CPU") }
+        })
 }
 
 /// Charge the VMM to vCPU 0 before it starts. Boosted VMMs have independent
 /// budgets; other guests reserve CPU only after protection is active.
 pub fn prepare_vmm(h: &mut Vmmgr, g: &mut Guest) -> Option<budget::Plan> {
     let vcore = g.vcpus[0].core;
-    let core = if g.hvm.is_some() { hvm_monitor_core(h, g) } else { vcore };
+    let reserved_dom0 = g.dom0 && h.info.dom0_cpu0_core.is_some();
+    let core = if g.hvm.is_some() || reserved_dom0 { monitor_core(h, g) } else { vcore };
     let p = plan(&h.info, g, 0, true, 0);
     if !pair(&h.info, g.id, 0, &g.vcpus[0], vcore, p) {
         g.stop();
         return None;
     }
     g.vmm_limits = Some((core, p));
+    if reserved_dom0 {
+        l4h_rt::log!("l4h-vmmgr: dom0 vCPU 0 on CPU {} (physical core {} reserved), VMM on CPU {}",
+            vcore, h.info.topology.core(vcore), core);
+    }
     Some(p)
+}
+
+fn reserved_physical(info: &HostInfo) -> Option<usize> {
+    info.dom0_cpu0_core.map(|cpu| info.topology.core(cpu))
 }
 
 /// CPUs and vCores for a new guest's `n` vCPUs (policy::place). Every
 /// vCPU of the guests not stopped weighs one, each VMM two.
-pub fn place(h: &Vmmgr, n: usize, stagger: usize) -> ArrayVec<(usize, usize), { l4h_abi::MAX_VCPUS }> {
+pub fn place(h: &Vmmgr, n: usize, stagger: usize, dom0: bool) -> ArrayVec<(usize, usize), { l4h_abi::MAX_VCPUS }> {
     let mut load = [0; topology::MAX_CPUS];
     for g in h.guests.iter().flatten().filter(|g| g.state != State::Stopped) {
         for v in &g.vcpus { load[v.core] += 1; }
@@ -374,7 +384,14 @@ pub fn place(h: &Vmmgr, n: usize, stagger: usize) -> ArrayVec<(usize, usize), { 
     }
     let mut out = [(0, 0); l4h_abi::MAX_VCPUS];
     let out = &mut out[..n.min(l4h_abi::MAX_VCPUS)];
-    policy::place(&h.info.topology, &load, stagger, out);
+    let reserved = reserved_physical(&h.info);
+    if dom0 && let Some(cpu) = h.info.dom0_cpu0_core && let Some((first, rest)) = out.split_first_mut() {
+        *first = (cpu, 0);
+        policy::place(&h.info.topology, &load, stagger.wrapping_add(1), reserved, rest);
+        for (_, vcore) in rest { *vcore += 1; }
+    } else {
+        policy::place(&h.info.topology, &load, stagger, reserved, out);
+    }
     out.iter().copied().collect()
 }
 
@@ -553,7 +570,9 @@ pub fn balance(h: &mut Vmmgr, elapsed_us: u64, now: u64) {
                     wanted, movable: vcpu.cooldown == 0 });
             }
         }
-        let action = if cores < 2 { None } else { policy::choose(&h.info.topology, sample, elapsed_us, &core_vmm) }?;
+        let action = if cores < 2 { None } else {
+            policy::choose(&h.info.topology, sample, elapsed_us, &core_vmm, reserved_physical(&h.info))
+        }?;
         let mut moves = ArrayVec::<(usize, usize), { l4h_abi::MAX_VCPUS }>::new();
         match action {
             policy::Action::IntraCore { vcpu, dst, .. } => moves.must_push((vcpu, dst)),

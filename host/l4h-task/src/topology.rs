@@ -129,6 +129,7 @@ fn physical_id_from(cpuid: impl Fn(u32, u32) -> core::arch::x86_64::CpuidResult)
 /// unmaps from then on (one per page it copies into a guest, window.rs)
 /// interrupts them all, and on a loaded hypervisor, whose vCPUs wait to
 /// be scheduled, a guest's boot slowed from 0.2 s to tens of seconds.
+/// The second result says whether the physical mapping was discovered.
 #[cfg(all(target_arch = "x86_64", not(test)))]
 pub fn discover(
     cpus: usize,
@@ -136,14 +137,14 @@ pub fn discover(
     sched_context: sel4::cap::SchedContext,
     vspace: sel4::cap::VSpace,
     sched_control_base: usize,
-) -> Topology {
+) -> (Topology, bool) {
     assert!(cpus <= MAX_CPUS);
     let move_to = |cpu| {
         crate::cap_at::<sel4::cap_type::SchedControl>(sched_control_base + cpu)
             .sched_control_configure_flags(sched_context, 5000, 5000, 0, 0, 0)
     };
     if physical_id().is_none() {
-        return Topology::flat(cpus);
+        return (Topology::flat(cpus), false);
     }
     let mut ids = [0; MAX_CPUS];
     let mut apics = [0; MAX_CPUS];
@@ -163,10 +164,10 @@ pub fn discover(
     move_to(boot_cpu).expect("restore root CPU after topology discovery");
     crate::vspace::flush_tlb_bitmap(vspace);
     if n == cpus {
-        Topology::from_ids(&ids[..n])
+        (Topology::from_ids(&ids[..n]), true)
     } else {
         log!("l4h-task: CPU topology unavailable; using flat placement");
-        Topology::flat(cpus)
+        (Topology::flat(cpus), false)
     }
 }
 
@@ -177,8 +178,8 @@ pub fn discover(
     _sched_context: sel4::cap::SchedContext,
     _vspace: sel4::cap::VSpace,
     _sched_control_base: usize,
-) -> Topology {
-    Topology::flat(cpus)
+) -> (Topology, bool) {
+    (Topology::flat(cpus), false)
 }
 
 #[cfg(test)]

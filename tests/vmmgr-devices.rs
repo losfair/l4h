@@ -29,7 +29,7 @@ mod root {
     pub fn port_keep(_: &mut (), _: &mut ()) -> Option<u32> { Some(1) }
     /// netd's port, which the test counts: one given for a device that is
     /// then not added would be lost to the guest.
-    pub fn nic_add(_: &mut (), _: u32, _: usize, _: u32, _: u64, _: u64) -> Result<vmm::Backend, Errno> {
+    pub fn nic_add(_: &mut (), _: u32, _: usize, _: u32, _: u64, _: u64, _: bool) -> Result<vmm::Backend, Errno> {
         PORTS.with(|p| p.set(p.get() + 1));
         Ok(vmm::Backend::Net { mac: [2, 0, 0, 0, 0, 1] })
     }
@@ -83,10 +83,10 @@ fn vmmgr(hvm: bool) -> Vmmgr {
 fn an_hvm_guest_refuses_devices_past_its_pci_bus_without_panicking() {
     let mut h = vmmgr(true);
     for _ in 0..host::hvm::MAX_DEVICES {
-        assert!(h.create_nic(1, 0, 0, 0).is_ok());
+        assert!(h.create_nic(1, 0, 0, 0, false).is_ok());
     }
     let ports = root::PORTS.with(|p| p.get());
-    assert_eq!(h.create_nic(1, 0, 0, 0), Err(ENOSPC));
+    assert_eq!(h.create_nic(1, 0, 0, 0, false), Err(ENOSPC));
     assert_eq!(h.attach_dummy_disk(1), Err(ENOSPC));
     assert_eq!(root::PORTS.with(|p| p.get()), ports, "no netd port given for a NIC that cannot be added");
     assert_eq!(h.guests[1].as_ref().unwrap().devices.len(), host::hvm::MAX_DEVICES + 1);
@@ -96,11 +96,11 @@ fn an_hvm_guest_refuses_devices_past_its_pci_bus_without_panicking() {
 fn a_pv_guest_keeps_its_larger_room() {
     let mut h = vmmgr(false);
     for _ in 0..MAX_GUEST_DEVICES - 1 {
-        assert!(h.create_nic(1, 0, 0, 0).is_ok());
+        assert!(h.create_nic(1, 0, 0, 0, false).is_ok());
     }
-    assert_eq!(h.create_nic(1, 0, 0, 0), Err(ENOSPC));
+    assert_eq!(h.create_nic(1, 0, 0, 0, false), Err(ENOSPC));
     assert_eq!(h.attach_dummy_disk(1), Err(ENOSPC));
-    assert_eq!(h.create_nic(1, 0, 0, 1), Err(EINVAL));
-    assert_eq!(h.create_nic(0, 0, 0, 0), Err(ENOENT));
+    assert_eq!(h.create_nic(1, 0, 0, 1, false), Err(EINVAL));
+    assert_eq!(h.create_nic(0, 0, 0, 0, false), Err(ENOENT));
     let _ = (EBUSY, ENOMEM);
 }

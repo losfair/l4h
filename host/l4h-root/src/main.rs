@@ -109,6 +109,7 @@ static mut DISKS: ArrayVec<Disk, MAX_DISKS> = ArrayVec::new();
 pub struct HostInfo {
     pub cores: usize,
     pub topology: topology::Topology,
+    pub topology_known: bool,
     pub tsc_hz: u64,
     log_frames: u64,
     serial_frames: u64,
@@ -511,7 +512,7 @@ fn main(bootinfo: &sel4::BootInfoPtr) -> sel4::Result<Never> {
     layout::guard_stack(bootinfo);
     layout::check_image(bootinfo);
     let cores = bootinfo.inner().numNodes as usize;
-    let topology = topology::discover(
+    let (topology, topology_known) = topology::discover(
         cores, bootinfo.inner().nodeID as usize, slot::SC.cap(), slot::VSPACE.cap(),
         bootinfo.sched_control().range().start,
     );
@@ -597,6 +598,7 @@ fn main(bootinfo: &sel4::BootInfoPtr) -> sel4::Result<Never> {
     let info = HostInfo {
         cores,
         topology,
+        topology_known,
         tsc_hz,
         log_frames: {
             let first = (&raw const LOG) as usize;
@@ -913,8 +915,10 @@ fn dom0_plan(h: &mut Host, ntfn: cap::Notification) -> Dom0Plan {
             log!("l4h-root: no uplink on switch {}: error {}", sw, e);
         }
     }
-    let mut add_nic = |switch: u32, mac: u64| {
-        plan.nics.push(l4h_host::vmmgr::Dom0Nic { switch: switch as u64, mac })
+    let mut add_nic = |switch: u32, mac: u64, no_rx_gso: bool| {
+        plan.nics.push(l4h_host::vmmgr::Dom0Nic {
+            switch: switch as u64, mac, no_rx_gso: no_rx_gso as u64,
+        })
             .ok().expect("too many dom0 NICs");
     };
     // dom0's first vNIC takes the uplink NIC's MAC address: networks
@@ -923,7 +927,7 @@ fn dom0_plan(h: &mut Host, ntfn: cap::Notification) -> Dom0Plan {
     let uplink = h.netd.uplink_on(sw);
     for i in 0..h.cfg.dom0_nics {
         let mac = if i == 0 { uplink.and_then(|n| h.netd.nic_mac(n)).unwrap_or(0) } else { 0 };
-        add_nic(sw, mac);
+        add_nic(sw, mac, i == 0 && uplink.is_some() && !h.cfg.dom0_uplink_rx_gso);
     }
     // The second uplink NIC, if any, on switch 1, then the internal
     // switches. dom0 finds its vNICs by MAC, not by their order.
@@ -943,7 +947,7 @@ fn dom0_plan(h: &mut Host, ntfn: cap::Notification) -> Dom0Plan {
         if let Err(e) = h.netd.attach_uplink(1, nic) {
             log!("l4h-root: no uplink on switch 1: error {}", e);
         }
-        add_nic(1, h.netd.nic_mac(nic).unwrap_or(0));
+        add_nic(1, h.netd.nic_mac(nic).unwrap_or(0), false);
     }
     let first = 1 + uplink2.is_some() as usize;
     let end = first.saturating_add(h.cfg.dom0_internal_switches);
@@ -951,7 +955,7 @@ fn dom0_plan(h: &mut Host, ntfn: cap::Notification) -> Dom0Plan {
         h.netd.create_switch();
     }
     for i in first..end {
-        add_nic(i as u32, 0);
+        add_nic(i as u32, 0, false);
     }
     // Each link to another partition gets a switch of its own, with a
     // vNIC of dom0's: partitions meet where their dom0s connect them,
@@ -968,7 +972,7 @@ fn dom0_plan(h: &mut Host, ntfn: cap::Notification) -> Dom0Plan {
             Err(e) => log!("l4h-root: no link to partition {}: error {}", peer, e),
         }
         if !uplink {
-            add_nic(sw, 0);
+            add_nic(sw, 0, false);
         }
     }
     plan.usbs = usb::dom0_ctrls(h);
