@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Downloaded sources shared by setup and the independent rebuild check.
-LINUX_VERSION=6.18.67
-LINUX_SHA256=5101aecb9198c8153f6915b5f5186333b8e5f01b7f19ae465f39c14dc3a0a54c
+LINUX_VERSION=6.18.68
+LINUX_SHA256=9d7f704852de64d324b3583de3c639762895dfb4a00ef788a7109ac6591e340b
 RUSTUP_VERSION=1.29.1
 # Cargo's trim-paths fix for dependencies outside the workspace (2026-10-24).
 # Use this build tool with the existing, separately pinned Rust compilers.
