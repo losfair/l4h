@@ -353,6 +353,9 @@ them) is built with a small `asm/assembler.h`. EL0 cannot read the ID
 registers, so root reads those of patch 0018 and vmmgr copies them into each guest's
 `l4h_bootinfo.cpu_id`, the guest derives `AT_HWCAP` from them, and the AES
 drivers bind through `module_cpu_feature_match()`.
+`lib/crypto`'s SHA-256 takes the native code on both (patch 0023): SHA-NI,
+AVX2, AVX or SSSE3 on x86_64, the ARMv8 Crypto Extensions or NEON on
+AArch64, picked at boot from the same CPU features.
 
 ### 5.1 Layout in the Linux tree
 
@@ -383,7 +386,8 @@ instruction-cache maintenance through seL4.
 
 Patches outside `arch/l4h` (`guest/linux/patches`) cover kbuild's UML-style
 UAPI headers, restricted DMA pools without a device tree (§8.1), the
-HRTICK default, the x86 SIMD crypto menu, event polling in `cond_resched`
+HRTICK default, the x86 SIMD crypto menu, the architecture SHA-256 of
+`lib/crypto`, event polling in `cond_resched`
 (§5.4), the BPF JITs (§5.7), Rust targets for kemu, attestation taint
 hooks (§10.2), the Android features of §5.8 and x86's
 `load_unaligned_zeropad()` (§5.2).
