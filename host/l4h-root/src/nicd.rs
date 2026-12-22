@@ -54,8 +54,6 @@ const FLR_MS: u64 = 100;
 /// Configuration-space requests root answers for a nicd per tick
 /// (TIMER_MS).
 const CFG_PER_TICK: u32 = 32;
-/// A nicd that has not answered a Ping for this long is hung: restarted.
-const HANG_SECS: u64 = 5;
 /// A nicd that has not come up this long after its start is restarted
 /// (an X550's link alone takes 7 s; mlx5's firmware longer).
 const START_SECS: u64 = 120;
@@ -1235,7 +1233,7 @@ fn progress(h: &mut Host, i: usize) {
         Then::Restart => {
             let now = crate::rdtsc();
             let hour = h.info.tsc_hz.saturating_mul(3600);
-            if now.wrapping_sub(n.window_start) > hour {
+            if now.saturating_sub(n.window_start) > hour {
                 n.window_start = now;
                 n.restarts = 0;
             }
@@ -1407,7 +1405,7 @@ pub fn tick(h: &mut Host) {
                     }
                 }
                 let n = &nics()[i];
-                if now.wrapping_sub(n.started_at) > h.info.tsc_hz.saturating_mul(START_SECS) {
+                if now.saturating_sub(n.started_at) > h.info.tsc_hz.saturating_mul(START_SECS) {
                     kill(h, i, Then::Restart, "it did not come up in time");
                 }
             }
@@ -1421,9 +1419,9 @@ pub fn tick(h: &mut Host) {
                 }
             }
             State::Up => {
-                // A Ping a second; one unanswered for HANG_SECS: hung.
+                // Only one Ping can be outstanding across ticks.
                 match n.ping_at {
-                    Some(at) if now.wrapping_sub(at) > h.info.tsc_hz.saturating_mul(HANG_SECS) => {
+                    Some(at) if now.saturating_sub(at) > h.info.tsc_hz.saturating_mul(nicd::HANG_SECS) => {
                         kill(h, i, Then::Restart, "it stopped answering");
                         continue;
                     }

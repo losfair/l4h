@@ -30,11 +30,13 @@ use crate::sdk::offload;
 use crate::sdk::Frame;
 
 mod gqi;
+mod health;
 
 /// What the driver drives and needs (l4h_host::nicd::Manifest).
 pub const MANIFEST: crate::sdk::Manifest = crate::sdk::Manifest {
     bars: 1 << 0 | 1 << 2,
     msix_min: 3,
+    flags: crate::sdk::nicd::F_TIMER,
     dma_bits: 22,
     ..crate::sdk::Manifest::empty().with_name("gvnic").with_matches(&[crate::sdk::PciMatch::id(0x1ae0, 0x0042)])
 };
@@ -51,8 +53,6 @@ const REG_DRIVER_VERSION: usize = 0x1f;
 const REG_ADMINQ_BASE_HI: usize = 0x20;
 const REG_ADMINQ_BASE_LO: usize = 0x24;
 const REG_ADMINQ_LENGTH: usize = 0x28;
-const DEVICE_STATUS_LINK: u32 = 1 << 2;
-const DEVICE_STATUS_IS_RESET: u32 = 1 << 4;
 const DRIVER_STATUS_RUN: u32 = 1 << 0;
 const DRIVER_STATUS_RESET: u32 = 1 << 1;
 
@@ -196,6 +196,8 @@ pub struct Gvnic {
     pub mac: [u8; 6],
     pub csum: bool,
     pub tso: bool,
+    link: net::LinkState,
+    watch: health::TxWatch,
     regs: Mmio,
     doorbells: Mmio,
     tsc_hz: u64,
@@ -213,6 +215,7 @@ pub struct Gvnic {
     tx_head: u32,
     tx_last_re: u32,
     tx_compl: usize,
+    /// Keep the full count so a whole lap between ticks still shows progress.
     tx_compl_head: u32,
     tx_compl_gen: u16,
     tx_db: u32,
@@ -258,8 +261,8 @@ impl Gvnic {
         let regs = Mmio(c.bars[0].va as usize);
         let doorbells = Mmio(c.bars[2].va as usize);
         // MSI-X: the queues' notification blocks on the driver's vector, the
-        // others and the management vector (link and reset events, which
-        // the driver does not act on) masked.
+        // others masked. Root's timer samples link and reset status even
+        // when the management interrupt cannot reach the driver.
         let msix = Mmio(c.msix_table.va as usize);
         let entries = (c.msix_table.len / 16) as usize;
         let blocks = (entries - 1) & !1;
@@ -275,6 +278,8 @@ impl Gvnic {
             mac: [0; 6],
             csum: true,
             tso: true,
+            link: net::LinkState::DOWN,
+            watch: health::TxWatch::default(),
             regs,
             doorbells,
             tsc_hz,
@@ -404,6 +409,7 @@ impl Gvnic {
                 "nicd {}: {:02x}:{:02x}.{} gVNIC rev {} gqi-qpl, mtu {}, rings tx {} rx {}",
                 n, c.pci_bdf >> 8, (c.pci_bdf >> 3) & 0x1f, c.pci_bdf & 7, c.revision, mtu, tx_entries, rx_entries,
             );
+            g.update_link();
             return g;
         }
         // Packet types: which received frames had their checksums checked.
@@ -477,14 +483,24 @@ impl Gvnic {
         g.irq(NTFY_RX, ITR_ENABLE | (RX_ITR_US / 2) << ITR_INTERVAL_SHIFT);
 
         let mac = g.mac;
-        let link = g.r32(REG_DEVICE_STATUS) & DEVICE_STATUS_LINK != 0;
+        g.update_link();
         l4h_rt::info!(
             "nicd {}: {:02x}:{:02x}.{} gVNIC rev {} dqo-rda, {} blocks, mac {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}, mtu {}, rings tx {} rx {}, link {}",
             n, c.pci_bdf >> 8, (c.pci_bdf >> 3) & 0x1f, c.pci_bdf & 7, c.revision, blocks,
             mac[0], mac[1], mac[2], mac[3], mac[4], mac[5],
-            mtu, tx_entries, rx_entries, if link { "up" } else { "down" },
+            mtu, tx_entries, rx_entries, if g.link.up() { "up" } else { "down" },
         );
         g
+    }
+
+    fn update_link(&mut self) {
+        let status = self.r32(REG_DEVICE_STATUS);
+        // Root owns bus mastering, DMA isolation, reset and restart backoff.
+        self.link = match health::link(status) {
+            None => panic!("nicd {}: gVNIC reset, status {:#x}", self.n, status),
+            Some(true) => net::LinkState::VIRTUAL,
+            Some(false) => net::LinkState::DOWN,
+        };
     }
 
     fn r32(&self, off: usize) -> u32 {
@@ -521,7 +537,7 @@ impl Gvnic {
                 return;
             }
             self.w32(REG_DRIVER_STATUS, DRIVER_STATUS_RESET);
-            while self.r32(REG_DEVICE_STATUS) & DEVICE_STATUS_IS_RESET == 0 {
+            while self.r32(REG_DEVICE_STATUS) & health::IS_RESET == 0 {
                 if host::ticks::now() > end {
                     // Setting up the admin queue fails if this mattered.
                     l4h_rt::log!("nicd {}: gVNIC reports no reset (status {:#x})", self.n, self.r32(REG_DEVICE_STATUS));
@@ -688,7 +704,7 @@ impl Gvnic {
     /// Handle the TX completions the device has written.
     fn reap_tx(&mut self) {
         loop {
-            let c = self.tx_compl + self.tx_compl_head as usize * TX_COMPL;
+            let c = self.tx_compl + (self.tx_compl_head & self.tx_mask) as usize * TX_COMPL;
             let w = u16::from_le(rd16(c));
             if w >> 15 == self.tx_compl_gen {
                 return;
@@ -703,8 +719,8 @@ impl Gvnic {
                 COMPL_REINJECTION => self.tx_done(v, TxBuf::Missed(0)),
                 _ => {}
             }
-            self.tx_compl_head = (self.tx_compl_head + 1) & self.tx_mask;
-            if self.tx_compl_head == 0 {
+            self.tx_compl_head = self.tx_compl_head.wrapping_add(1);
+            if self.tx_compl_head & self.tx_mask == 0 {
                 self.tx_compl_gen ^= 1;
             }
         }
@@ -729,7 +745,7 @@ impl Gvnic {
         let now = host::ticks::now();
         for (i, s) in self.tx_state.iter_mut().enumerate() {
             if let TxBuf::Missed(t) = *s {
-                if now.wrapping_sub(t) > MISS_TIMEOUT_SECS * self.tsc_hz {
+                if now.saturating_sub(t) > MISS_TIMEOUT_SECS * self.tsc_hz {
                     *s = TxBuf::Free;
                     let _ = self.tx_free.push(i as u16);
                 }
@@ -738,7 +754,7 @@ impl Gvnic {
     }
 
     fn tx_has_compl(&self) -> bool {
-        let w = u16::from_le(rd16(self.tx_compl + self.tx_compl_head as usize * TX_COMPL));
+        let w = u16::from_le(rd16(self.tx_compl + (self.tx_compl_head & self.tx_mask) as usize * TX_COMPL));
         w >> 15 != self.tx_compl_gen
     }
 
@@ -856,6 +872,32 @@ impl crate::sdk::NicDriver for Gvnic {
     }
     fn offer(&self) -> Offer {
         Gvnic::offer(self)
+    }
+    fn link(&self) -> net::LinkState {
+        self.link
+    }
+    fn timer(&mut self) {
+        self.update_link();
+        let pending = if !self.link.up() {
+            None
+        } else if let Some(gqi) = &self.gqi {
+            gqi.pending_tx()
+        } else {
+            self.reap_tx();
+            // A missed packet has its own reinjection timeout. Descriptor
+            // fetch completions can be sparse even on a healthy queue.
+            self.tx_state.iter().any(|s| *s == TxBuf::Sent).then_some(self.tx_compl_head)
+        };
+        let timeout = self.tsc_hz.saturating_mul(host::nicd::HANG_SECS);
+        if self.watch.stalled(pending, host::ticks::now(), timeout) {
+            panic!("nicd {}: gVNIC TX completions stalled at {:?}", self.n, pending);
+        }
+    }
+    fn rx_ready_on_tick(&self) -> bool {
+        match &self.gqi {
+            Some(gqi) => gqi.rx_ready(),
+            None => self.rx_pending().is_some(),
+        }
     }
     fn irq_received(&mut self) {
         if let Some(gqi) = &mut self.gqi {

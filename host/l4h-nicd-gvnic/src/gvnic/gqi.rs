@@ -149,6 +149,15 @@ impl Gqi {
         }
     }
 
+    pub(super) fn pending_tx(&self) -> Option<u32> {
+        let head = self.tx_completion();
+        (head != self.tx_posted).then_some(head)
+    }
+
+    pub(super) fn rx_ready(&self) -> bool {
+        self.rx_next().is_some()
+    }
+
     pub(super) fn transmit(&mut self, frame: &(impl Frame + ?Sized)) -> bool {
         let capacity = self.tx_slots.min(self.tx_mask);
         if self.tx_tail.wrapping_sub(self.tx_head) >= capacity {

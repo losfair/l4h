@@ -3273,7 +3273,15 @@ formats. BAR 2 doorbells are big-endian for GQI and little-endian for DQO.
 DQO has one TX queue with its completion queue and one RX buffer queue
 (2 KiB buffers) with its completion queue. The driver configures a notification
 block per MSI-X entry except the last. The TX and RX blocks share the driver's
-vector, and the management vector stays masked. A DQO block masks itself when it fires;
+vector. The management vector stays masked. On each 100 ms root tick,
+the driver reads the device status and publishes link changes. If an RX
+completion is ready, the SDK drains it under the usual budget and flow
+control, even if the interrupt was lost. An idle RX queue needs no traffic.
+A reset request, a device in reset, or five seconds without TX completion
+progress while packets are outstanding and the link is up makes the driver
+fault. Root applies its normal DMA isolation, reset, backoff and restart
+limit. DQO packets awaiting reinjection have their own timeout.
+A DQO block masks itself when it fires;
 the driver re-arms RX after draining and TX only while frames wait. Transmit:
 checksum offload and TSO through a context descriptor (the TCP checksum
 field loses the length, as in `gve_prep_tso`), for MSS 88–9728 and headers

@@ -44,6 +44,9 @@ pub trait NicDriver: Sized {
     }
     /// Root's tick, if the manifest asks for one (nicd::F_TIMER).
     fn timer(&mut self) {}
+    /// A completion is ready despite a missed RX interrupt. The SDK
+    /// drains it through the usual budget and netd flow control.
+    fn rx_ready_on_tick(&self) -> bool { false }
     /// A control message from dom0: the answer's length in `resp`, or None
     /// to refuse it.
     fn ctl(&mut self, _req: &[u8], _resp: &mut [u8]) -> Option<usize> {
