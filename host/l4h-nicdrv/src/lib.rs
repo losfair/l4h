@@ -486,12 +486,18 @@ pub fn run<D: NicDriver>(info: &'static Info) -> ! {
             l.serve();
         }
         if let Some(dev) = l.dev.as_mut() {
+            let tick = badge & badges::nicd::TIMER != 0;
+            if tick {
+                dev.timer();
+            }
             let irq_seen = badge & badges::nicd::IRQ != 0;
             if irq_seen {
                 dev.irq_received();
             }
             // netd freed room: receive again.
-            if irq_seen || l.rx_more || (l.rx_blocked && badge & badges::nicd::NETD != 0) {
+            if irq_seen || l.rx_more || (l.rx_blocked && badge & badges::nicd::NETD != 0)
+                || (tick && dev.rx_ready_on_tick())
+            {
                 l.receive();
             }
             // Frames netd queued (signalled or not: the budget may have
@@ -500,9 +506,6 @@ pub fn run<D: NicDriver>(info: &'static Info) -> ! {
             if badge & (badges::nicd::NETD | badges::nicd::IRQ) != 0 || l.tx_blocked || l.tx.has_next(&tx) {
                 l.tx_blocked = false;
                 l.transmit();
-            }
-            if badge & badges::nicd::TIMER != 0 {
-                l.dev.as_mut().unwrap().timer();
             }
             l.publish_link();
             l.notify_netd();

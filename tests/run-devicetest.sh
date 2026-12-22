@@ -194,6 +194,8 @@ L4H_PCI_IDENTITY_TEST_SRC="$out/pci-identity.inc" L4H_PCI_OWNERS_TEST_SRC="$out/
 L4H_NICD_CFG_TEST_SRC="$out/nicd-cfg.inc" rustc +stable --edition=2024 --test \
     "$root/tests/nicd-cfg.rs" -o "$out/nicd-cfg-tests"
 "$out/nicd-cfg-tests"
+rustc +stable --edition=2024 --test "$root/tests/gvnic.rs" -o "$out/gvnic-tests"
+"$out/gvnic-tests"
 L4H_AMDVI_PTE_TEST_SRC="$out/amdvi-pte.inc" rustc +stable --edition=2024 --test \
     "$root/tests/amdvi-pte.rs" -o "$out/amdvi-pte-tests"
 "$out/amdvi-pte-tests"

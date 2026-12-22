@@ -16,6 +16,8 @@ use crate::blk::PciRegion;
 
 /// Component ids: NICD_ID_BASE + uplink.
 pub const NICD_ID_BASE: u32 = 0x800;
+/// Time allowed for a nicd Ping or an outstanding gVNIC TX completion.
+pub const HANG_SECS: u64 = 5;
 /// Uplinks, and so nicds, at most.
 pub const MAX_UPLINKS: usize = crate::net::MAX_UPLINKS;
 
