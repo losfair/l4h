@@ -1828,6 +1828,34 @@ fn a_busy_pv_kernel_and_an_hvm_vcpu_are_spread_by_the_balancer() {
     assert!(got * 100 >= 1_000_000 * 95, "HVM vCPU alone got {got} us of 1 s");
 }
 
+/// A PV guest's user work beside another PV guest's kernel that never
+/// stops: PRIO_KERNEL keeps it off the CPU altogether, and with a free CPU
+/// the balancer spreads them.
+#[test]
+fn a_busy_pv_kernel_and_another_guests_user_work_are_spread_by_the_balancer() {
+    let mut sim = Sim::new(Strategy { balance: true, guest: GuestModel::Cap }, Topology::from_ids(&[0, 1]), 0, 0);
+    for id in 0..2 {
+        sim.spawn_guest(id, 1, 0, VmmPattern::None, vec![make_task(TaskPattern::SteadyHog, 0, None, 0)], 1);
+        if sim.guests[id].as_ref().unwrap().vcpus[0].core != 0 {
+            sim.apply_single_move(id, 0, 0, false);
+        }
+    }
+    sim.wake_tasks_and_vmms();
+    // The user work has run (a vCPU that never has does not wait yet), but
+    // for less of the first period than makes a vCPU active by its use.
+    sim.run_until(1_000);
+    let ran = sim.guests[0].as_ref().unwrap().vcpus[0].sc_u.total_consumed;
+    assert!((1..2_000).contains(&ran), "user work ran {ran} us");
+    sim.guests[1].as_mut().unwrap().tasks[0].mode = TaskMode::Kernel;
+    // Past the placement's cooldown (COOLDOWN balancer periods).
+    sim.run_until(2_000_000);
+    let user = |sim: &Sim| sim.guests[0].as_ref().unwrap().vcpus[0].sc_u.total_consumed;
+    let before = user(&sim);
+    sim.run_until(3_000_000);
+    let got = user(&sim) - before;
+    assert!(got * 100 >= 1_000_000 * 95, "user work got {got} us of 1 s");
+}
+
 // ---- Scenarios ----
 
 fn run_scenario(name: &str, strat: Strategy, seed: u64) -> RunMetrics {

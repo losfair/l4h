@@ -1920,6 +1920,10 @@ seL4 does no load balancing, so `l4h-vmmgr` runs a balancer every 100 ms.
     spinning in user mode on one CPU, one got 84% and the other 16% for as
     long as they shared it (`tests/run-smttest.sh`), and by use alone the
     second was not busy, so neither moved to the idle core beside them.
+    The same demand decides which vCPUs are active (at least 2% of the
+    period): user work beside another PV guest's busy kernel, which runs
+    above it (§7.1), may get nothing at all, and by its use would pass
+    for idle and stay there.
   - The balancer evens out busy-vCPU counts per physical core first, then
     per logical CPU, with one action per period that reduces the sum of
     squared counts at the first level that improves: a *vCore swap* moves a
