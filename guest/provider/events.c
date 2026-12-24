@@ -237,7 +237,10 @@ int l4h_irqs_enabled(void)
 }
 
 /* Deliver pending events now.  Called with interrupts enabled from
- * um_set_signals, or explicitly from the user loop and idle. */
+ * um_set_signals, or explicitly from the user loop and idle.
+ * Take one snapshot. Under sustained I/O a new batch can be ready
+ * every time irq_exit returns. Give Linux a chance to reschedule
+ * between batches, even if the sources never go quiet. */
 void l4h_dispatch_pending(void)
 {
 	struct l4h_vcpu *v = l4h_this_vcpu();
@@ -248,10 +251,15 @@ void l4h_dispatch_pending(void)
 	if (v->in_irq)
 		return;
 	v->in_irq = 1;
-	while (l4h_collect_events(&timer, &ipi, events)) {
+	if (l4h_collect_events(&timer, &ipi, events)) {
 		v->irqs_enabled = 0;
 		l4h_deliver_events(timer, ipi, events);
 		v->irqs_enabled = 1;
+		/* A spinlock wait during delivery may have taken a new badge
+		 * off the notification. Wake the next blocking user or VM run
+		 * for it, even if there is no intervening poll. */
+		if (__atomic_load_n(&v->ntfn_pending, __ATOMIC_ACQUIRE))
+			l4h_pv_kick(v->id);
 	}
 	v->in_irq = 0;
 }
