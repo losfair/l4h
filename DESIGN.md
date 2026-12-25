@@ -2721,7 +2721,10 @@ device, with no trapped accesses:
   event page, then signals `N_v`. The `l4h-irq` irqchip maps event bits to
   Linux IRQs. Virtio event owners implement `irq_set_affinity`, so standard
   Linux IRQ affinity writes update the VMM's route and the effective CPU
-  mask.
+  mask. When Linux gives a single-queue NIC a set of CPUs, the transport
+  selects one online CPU from that set. It distributes the NICs in
+  discovery order. RX and TX share the same IRQ and CPU. The affinity
+  hint refers to the selected CPU's permanent mask.
 - **Queue interrupts.** Block queues have separate events and CPU targets,
   which the transport reports to Linux's block queue mapper; other devices
   use their device event and target. Queue events occupy
