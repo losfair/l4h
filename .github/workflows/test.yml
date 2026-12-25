@@ -75,6 +75,11 @@ jobs:
             ~/.cargo/bin/bindgen
           key: cargo-x86_64-${{ hashFiles('**/Cargo.lock', 'tools/ci-setup.sh') }}
           restore-keys: cargo-x86_64-
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830  # v4
+        id: cache-linux-hvm
+        with:
+          path: build/linux-hvm/arch/x86/boot/bzImage
+          key: linux-hvm-${{ env.LINUX_VERSION }}-${{ hashFiles('tests/hvm/linux.config', 'tools/build-linux-hvm.sh', 'tools/source-pins.sh', 'tools/reproducible-env.sh', 'tools/linux-cc.sh', 'tools/ci-setup.sh') }}
       - name: Set up
         run: tools/ci-setup.sh x86_64
       - name: Check KVM
@@ -120,7 +125,9 @@ jobs:
           tools/build-linux.sh vmlinux modules && ccache -s
           tools/build-sdk.sh
           tools/build-test-modules.sh
-          tools/build-linux-hvm.sh >/dev/null
+          if [ "${{ steps.cache-linux-hvm.outputs.cache-hit }}" != 'true' ] || [ ! -f build/linux-hvm/arch/x86/boot/bzImage ]; then
+            tools/build-linux-hvm.sh >/dev/null
+          fi
           tools/build-l4hctl.sh
           tests/build-flagstest.sh
           tools/build-host.sh
