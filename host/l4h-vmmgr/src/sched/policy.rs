@@ -490,11 +490,29 @@ impl Census {
         let mut c = Census { load: *vmm_load, active: [0; MAX_CPUS], vmm: *vmm_load, elapsed_us };
         for s in sample {
             c.load[s.cpu] += s.used;
-            if s.used * 100 >= elapsed_us * ACTIVE_PCT {
+        }
+        // After every load is in: demand depends on it.
+        for s in sample {
+            if c.is_active(s) {
                 c.active[s.cpu] += 1;
             }
         }
         c
+    }
+
+    /// What `s` wanted of its CPU: its use, and on a CPU that was in use for
+    /// the whole period (FULL_PCT) what it waited too.
+    fn demand(&self, s: &Sample) -> u64 {
+        let full = self.load[s.cpu] * 100 >= self.elapsed_us * FULL_PCT;
+        if full { s.wanted.clamp(s.used, self.elapsed_us.max(s.used)) } else { s.used }
+    }
+
+    /// Whether `s` wanted enough of its CPU to count there.  By demand, not
+    /// use: a PV guest's kernel runs above every guest's user threads
+    /// (PRIO_KERNEL, PRIO_USER), so beside a busy one a vCPU with user work
+    /// gets next to nothing, and by use would pass for idle and stay.
+    fn is_active(&self, s: &Sample) -> bool {
+        self.demand(s) * 100 >= self.elapsed_us * ACTIVE_PCT
     }
 
     /// Half a fair share still recognizes a starved vCPU on a crowded CPU:
@@ -514,9 +532,7 @@ impl Census {
     /// was moved from CPU to CPU).
     fn busy(&self, s: &Sample) -> bool {
         let left = self.elapsed_us.saturating_sub(self.vmm[s.cpu]);
-        let full = self.load[s.cpu] * 100 >= self.elapsed_us * FULL_PCT;
-        let wanted = if full { s.wanted.clamp(s.used, self.elapsed_us.max(s.used)) } else { s.used };
-        s.used * 100 >= self.elapsed_us * ACTIVE_PCT && wanted * self.active[s.cpu] * 2 >= left
+        self.is_active(s) && self.demand(s) * self.active[s.cpu] * 2 >= left
     }
 }
 
