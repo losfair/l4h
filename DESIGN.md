@@ -627,6 +627,12 @@ binds SC_U to it, never after.
   `cond_resched` (patch 0005, so also in every `might_sleep` under
   `CONFIG_PREEMPT_VOLUNTARY`), in `cpu_relax()` when interrupts are on,
   and before blocking.
+  - Each dispatch takes one batch of pending events and returns to
+    Linux. More events can arrive during every handler, including
+    softirqs. Draining until quiet would keep the caller from reaching
+    its next reschedule check. If a spinlock wait inside a handler
+    consumed a notification (§6), the provider signals `N_v` again
+    before returning, so a user or VM run can still wake for it.
   - The `cond_resched` poll is needed because a loop that waits for another
     task with `cond_resched` and plain spinlocks otherwise never sees the
     timer (`shrink_dcache_parent` spinning in `d_walk` froze 1-vCPU guests).
@@ -6812,7 +6818,6 @@ tools/build-fl4.sh
 SEL4_PREFIX="$PWD/build/sel4-fl4" L4H_KERNEL_VARIANT=fl4 tests/run-selftest.sh 4
 ```
 
-The tested FL4 revision is `d73be29cc69879a3b361fdda0e68e2c048ee83fa`.
 `prepare-fl4.sh` clones the pinned public revision, or the frozen override,
 into `build/FL4-src-<revision>`, one tree per revision, without applying
 any kernel patches. The source worktree is not edited.
