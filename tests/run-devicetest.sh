@@ -44,6 +44,15 @@ def method(source, signature):
 def function(source, signature):
     start = source.index(signature)
     return source[start:source.index('\n}', start) + len('\n}')]
+# Keep the real per-CPU frame identity check and the shared IRQ reporter.
+kernel = root / 'guest/linux/arch/l4h/kernel'
+irq = (kernel / 'irq.c').read_text()
+sysrq = (kernel / 'sysrq.c').read_text()
+marker = irq.index('static DEFINE_PER_CPU(struct pt_regs, kernel_irq_regs);')
+(out / 'irq-trace.inc').write_text(
+    irq[marker:irq.index('\n', marker) + 1]
+    + function(irq, 'bool l4h_is_kernel_irq_regs(') + '\n'
+    + sysrq[sysrq.index('static DEFINE_PER_CPU(bool, showing_irq_trace);'):sysrq.index('static void _print_addr(')])
 pci = (root / 'host/l4h-root/src/pci.rs').read_text()
 root_blkd = (root / 'host/l4h-root/src/blkd.rs').read_text()
 virtio_vendor = next(line for line in root_blkd.splitlines() if line.startswith('const VIRTIO_VENDOR:'))
@@ -181,6 +190,8 @@ cc -std=c11 -O2 -Wall -Wextra -Werror -I "$root/include" -I "$out" \
 cc -std=c11 -O2 -Wall -Wextra -Werror -Wno-unused-parameter -I "$root/include" -I "$out" \
     "$root/tests/memhp-events.c" -o "$out/memhp-events"
 "$out/memhp-events"
+cc -std=c11 -O2 -Wall -Wextra -Werror -I "$out" "$root/tests/irq-trace.c" -o "$out/irq-trace"
+"$out/irq-trace"
 rustc +stable --edition=2024 --crate-name l4h_abi --crate-type rlib \
     "$root/host/l4h-abi/src/lib.rs" -o "$out/libl4h_abi.rlib"
 rustc +stable --edition=2024 --crate-name l4h_host --crate-type rlib \

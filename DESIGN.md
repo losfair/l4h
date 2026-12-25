@@ -647,11 +647,14 @@ binds SC_U to it, never after.
     signal it again, so the user run returns for them at once.
   - The guest uses `CONFIG_PREEMPT_VOLUNTARY`. `CONFIG_PREEMPT` compiles
     `cond_resched` out, so `arch/l4h` refuses to build with it.
-- **Interrupted context.** Events delivered at a polling point interrupted
-  the kernel, and their handlers see kernel-mode registers. Only events that
-  stopped a uTCB see the task's user registers (otherwise every tick would
-  look like a user tick, and RCU would take quiescent states inside
-  read-side critical sections).
+- **Interrupted context.** A kernel poll saves no registers. Its handlers
+  get a per-CPU kernel-mode placeholder so that RCU cannot count a tick
+  inside a read-side critical section as a user-mode quiescent state.
+  Only events that stopped a uTCB see the task's user registers.
+  On x86_64 and AArch64, `show_regs` recognizes the placeholder by its
+  address. It reports up to 16 symbols from the current handler stack at
+  error level, marking uncertain frames with `?`. This shows where the
+  watchdog ran. It cannot identify the instruction where a stall began.
 - **No upcall backstop.** There is no mechanism to interrupt a kTCB that
   runs too long without polling; interrupt delivery relies on the guest's
   polling points.

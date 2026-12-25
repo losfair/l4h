@@ -6,6 +6,7 @@
 #include <linux/sched/debug.h>
 #include <linux/elf.h>
 #include <linux/uaccess.h>
+#include <irq_kern.h>
 #include <l4h_sys.h>
 #include <l4h_uctx.h>
 #include <arch.h>
@@ -63,6 +64,10 @@ EXPORT_SYMBOL(__const_udelay);
 void show_regs(struct pt_regs *r)
 {
 	int i;
+
+	if (l4h_show_kernel_irq_regs(r))
+		return;
+
 	pr_info("PC: %pS SP: %016lx PSTATE: %08lx\n", (void *)PT_REGS_IP(r),
 		PT_REGS_SP(r), r->regs.gp[33]);
 	for (i = 0; i < 31; i++)

@@ -12,7 +12,47 @@
 #include <linux/sched/task_stack.h>
 
 #include <asm/stacktrace.h>
+#include <irq_kern.h>
 #include <os.h>
+
+static DEFINE_PER_CPU(bool, showing_irq_trace);
+
+static void print_irq_frame(void *data, unsigned long address, int reliable)
+{
+	unsigned int *printed = data;
+	char name[KSYM_NAME_LEN];
+
+	if (*printed >= 16 || lookup_symbol_name(address, name))
+		return;
+	pr_err("  %s%s\n", reliable ? "" : "? ", name);
+	(*printed)++;
+}
+
+/* The watchdog passes get_irq_regs() here. A kernel poll has no saved
+ * registers. Report the live handler stack at error level so that quiet
+ * consoles show it with the soft lockup warning. Skip unresolved addresses.
+ */
+bool l4h_show_kernel_irq_regs(const struct pt_regs *regs)
+{
+	static const struct stacktrace_ops ops = { .address = print_irq_frame };
+	bool *busy;
+	unsigned int printed = 0;
+
+	if (!l4h_is_kernel_irq_regs(regs))
+		return false;
+
+	busy = raw_cpu_ptr(&showing_irq_trace);
+	if (READ_ONCE(*busy))
+		return true;
+	WRITE_ONCE(*busy, true);
+	pr_err("l4h: no saved kernel IRQ registers. Current handler stack:\n");
+	if (!current->thread.segv_regs)
+		dump_trace(current, &ops, &printed);
+	if (!printed)
+		pr_err("  unavailable\n");
+	WRITE_ONCE(*busy, false);
+	return true;
+}
 
 static void _print_addr(void *data, unsigned long address, int reliable)
 {
