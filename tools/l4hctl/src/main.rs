@@ -980,13 +980,22 @@ fn run(args: &[String]) -> Result<i32> {
                         SMT_EXCLUSIVE_PAIRED => format!("{mode} exclusive-core-paired"),
                         _ => mode.to_string(),
                     };
+                    let reason = match vm.stop_reason() {
+                        None => "",
+                        Some(StopReason::PowerOff) => " reason=poweroff",
+                        Some(StopReason::Reboot) => " reason=reboot",
+                        Some(StopReason::Crash) => " reason=crash",
+                        Some(StopReason::KernelFault) => " reason=kernel-fault",
+                        Some(StopReason::VmmFault) => " reason=vmm-fault",
+                        Some(StopReason::Other) => " reason=other",
+                    };
                     println!(
-                        "{:>3} {:<16} {:>5} {:>7}M {}{}{}",
+                        "{:>3} {:<16} {:>5} {:>7}M {}{}{}{}",
                         vm.id,
                         String::from_utf8_lossy(&vm.name[..name_len]),
                         vm.vcpus,
                         vm.ram >> 20,
-                        state, mode, seal
+                        state, mode, seal, reason
                     );
                     first = vm.id as u64 + 1;
                 }

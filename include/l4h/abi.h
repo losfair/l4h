@@ -939,6 +939,18 @@ enum l4h_vm_state {
 #define L4H_VM_FLAG_SMT_SHIFT	1
 #define L4H_VM_FLAG_SMT		(3u << L4H_VM_FLAG_SMT_SHIFT)
 
+/* VM_STOPPED only. Zero on older hosts or while not stopped. */
+#define L4H_VM_FLAG_STOP_SHIFT	3
+#define L4H_VM_FLAG_STOP	(7u << L4H_VM_FLAG_STOP_SHIFT)
+enum l4h_vm_stop_reason {
+	L4H_VM_STOP_OFF = 1,
+	L4H_VM_STOP_REBOOT = 2,
+	L4H_VM_STOP_CRASH = 3,
+	L4H_VM_STOP_KERNEL_FAULT = 4,
+	L4H_VM_STOP_VMM_FAULT = 5,
+	L4H_VM_STOP_OTHER = 6,
+};
+
 struct l4h_ctl_vm {
 	l4h_u32 id;
 	l4h_u32 state;          /* enum l4h_vm_state */

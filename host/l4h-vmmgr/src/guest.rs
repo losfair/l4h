@@ -310,6 +310,8 @@ pub struct Guest {
     ctl_data: bool,
     pub vcpus: ArrayVec<Vcpu, { abi::MAX_VCPUS }>,
     pub state: State,
+    /// VM_STOP_* once stopped. A host-side forced stop has no power request.
+    pub stop_reason: u32,
     pub dom0: bool,
     /// Root attaches a device for it, and answers later (root::Later):
     /// no other device changes, nor does it start, meanwhile.
@@ -428,6 +430,7 @@ impl Guest {
             ctl_data: false,
             vcpus: ArrayVec::new(),
             state: State::Created,
+            stop_reason: abi::VM_STOP_OTHER,
             dom0,
             root_pending: false,
             ctl_taken: 0,

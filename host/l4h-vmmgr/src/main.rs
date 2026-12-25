@@ -1053,14 +1053,17 @@ fn add_disk(h: &mut Vmmgr, g: &mut Guest, d: usize, backend: vmm::Backend) -> Re
 }
 
 /// Guest `id` runs no more: its kernel or VMM faulted, or it asked to
-/// stop.  dom0 is replaced if `restart`; any other guest, and dom0 that
-/// powered off, is stopped (Guest::stop: its vCPUs and its VMM).
-fn end_guest(h: &mut Vmmgr, id: usize, restart: bool) {
-    if restart && h.guest(id).is_some_and(|g| g.dom0) {
+/// stop. Replace dom0 unless it powered off. Stop any other guest.
+fn end_guest(h: &mut Vmmgr, id: usize, reason: u32) {
+    if reason != abi::VM_STOP_OFF && h.guest(id).is_some_and(|g| g.dom0) {
         restart_dom0(h, id);
         return;
     }
     if let Some(Some(g)) = h.guests.get_mut(id) {
+        // A second notification must not change the first cause of death.
+        if g.state != State::Stopped {
+            g.stop_reason = reason;
+        }
         g.stop();
         // Its neighbours' limits follow at once (an HVM guest's PV
         // neighbours have SC_K whole again).
@@ -1229,7 +1232,8 @@ impl l4h_ipc::Server for Serve<'_> {
         }
         // Without its kernel, or its device model (a guest whose VMM is
         // gone cannot be served), the guest cannot go on.
-        end_guest(h, id, true);
+        let reason = if badge & recv::COMPONENT != 0 { abi::VM_STOP_VMM_FAULT } else { abi::VM_STOP_KERNEL_FAULT };
+        end_guest(h, id, reason);
     }
 
     fn call(&mut self, from: proto::Sender, badge: u64, info: &sel4::MessageInfo) -> Option<sel4::MessageInfo> {
@@ -1285,16 +1289,16 @@ impl call::Server for VmmCalls<'_> {
     fn guest_power(&mut self, from: proto::Sender, how: u64) -> Result<(), Errno> {
         let proto::Sender::Vmm(id) = from else { return Err(EINVAL) };
         let h = &mut *self.0;
-        let reason = match how {
-            abi::POWER_OFF => "power off",
-            abi::POWER_REBOOT => "reboot",
-            abi::POWER_CRASH => "kernel panic",
-            _ => "unknown",
+        let (reason, label) = match how {
+            abi::POWER_OFF => (abi::VM_STOP_OFF, "power off"),
+            abi::POWER_REBOOT => (abi::VM_STOP_REBOOT, "reboot"),
+            abi::POWER_CRASH => (abi::VM_STOP_CRASH, "kernel panic"),
+            _ => (abi::VM_STOP_OTHER, "unknown"),
         };
         if let Some(s) = h.log_limit.allow(id, rdtsc(), h.info.tsc_hz) {
-            info!("l4h-vmmgr: guest {} power request {} ({}){}", id, how, reason, s);
+            info!("l4h-vmmgr: guest {} power request {} ({}){}", id, how, label, s);
         }
-        end_guest(h, id, how != abi::POWER_OFF);
+        end_guest(h, id, reason);
         // The caller, the guest's VMM, is stopped or destroyed with it.
         Err(l4h_host::wire::NO_REPLY)
     }
