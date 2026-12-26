@@ -12,9 +12,13 @@
 #include <linux/utsname.h>
 #include <asm/current.h>
 #include <asm/ptrace.h>
+#include <irq_kern.h>
 
 void show_regs(struct pt_regs *regs)
 {
+	if (l4h_show_kernel_irq_regs(regs))
+		return;
+
 	printk("\n");
 	print_modules();
 	printk(KERN_INFO "Pid: %d, comm: %.20s %s %s\n", task_pid_nr(current),

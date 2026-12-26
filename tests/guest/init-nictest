@@ -14,6 +14,19 @@ l4hctl driver list
 l4hctl driver list | grep -q "virtio-net, ethernet, boot bundle" || fail "no virtio-net driver in the bundle"
 l4hctl nic list
 [ "$(l4hctl nic list | grep -c ', up, ')" = 2 ] || fail "both NICs up"
+# The uplink and the internal port have one queue pair each. Check their
+# routes and hints after virtio_net has released its temporary mask.
+previous=
+for iface in eth0 eth1; do
+    dev=$(basename "$(readlink -f /sys/class/net/$iface/device)")
+    irq=$(awk -v dev="$dev" '$NF == dev {sub(":", "", $1); print $1}' /proc/interrupts)
+    cpu=$(cat "/proc/irq/$irq/smp_affinity_list") || fail "missing $iface IRQ"
+    case "$cpu" in 0|1) ;; *) fail "$iface has no single IRQ target" ;; esac
+    hint=$(sed 's/^[0,]*//' "/proc/irq/$irq/affinity_hint")
+    [ "$hint" = "$((1 << cpu))" ] || fail "$iface stale IRQ hint"
+    [ "$cpu" != "$previous" ] || fail "both NICs target CPU$cpu"
+    previous=$cpu
+done
 ip link set lo up
 ip link set eth0 up
 udhcpc -i eth0 -n -q -t 5 -s /bin/udhcpc.script >/dev/null 2>&1 || fail "dhcp over NIC 0"

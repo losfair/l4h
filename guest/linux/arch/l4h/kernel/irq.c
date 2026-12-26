@@ -97,6 +97,11 @@ EXPORT_SYMBOL_GPL(l4h_event_irq);
 static DEFINE_PER_CPU(struct pt_regs, kernel_irq_regs);
 static DEFINE_PER_CPU(bool, irq_from_user);
 
+bool l4h_is_kernel_irq_regs(const struct pt_regs *regs)
+{
+	return regs == raw_cpu_ptr(&kernel_irq_regs);
+}
+
 /* Deliver the events that stopped the current task's user context. */
 void l4h_dispatch_user_interrupt(void)
 {

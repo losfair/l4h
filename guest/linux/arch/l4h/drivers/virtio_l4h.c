@@ -44,6 +44,7 @@ struct virtio_l4h_queue_irq {
 struct virtio_l4h_device {
 	struct virtio_device vdev;
 	unsigned int index;			/* boot info device index */
+	unsigned int net_index;			/* ordinal among network devices */
 	struct l4h_virtio_regs *regs;
 	void *config;
 	unsigned long kick_cap;
@@ -371,10 +372,28 @@ static int vl4h_set_vq_affinity(struct virtqueue *vq, const struct cpumask *mask
 {
 	struct virtio_l4h_device *d = to_vl4h(vq->vdev);
 	int irq = vl4h_vq_irq(d, vq->index);
+	unsigned int count, cpu;
+	int err;
 
 	if (!mask)
 		return irq_update_affinity_hint(irq, NULL);
-	return irq_set_affinity_and_hint(irq, mask);
+
+	/*
+	 * A route targets one vCPU. virtio_net offers all online CPUs for
+	 * a single queue pair. Spread NICs over that set, choosing the same
+	 * target for both queues of a shared device IRQ. The caller reuses
+	 * and frees its mask, but the IRQ core keeps the hint by reference.
+	 */
+	count = cpumask_weight_and(mask, cpu_online_mask);
+	if (!count)
+		return -EINVAL;
+	cpu = cpumask_nth_and(d->net_index % count, mask, cpu_online_mask);
+	if (cpu >= nr_cpu_ids)
+		return -EINVAL;
+	err = irq_set_affinity(irq, cpumask_of(cpu));
+	if (err)
+		return err;
+	return irq_update_affinity_hint(irq, cpumask_of(cpu));
 }
 
 static const struct cpumask *vl4h_get_vq_affinity(struct virtio_device *vdev, int index)
@@ -439,7 +458,7 @@ static int __init vl4h_dma_init(const struct l4h_bootinfo *bi)
 static int __init virtio_l4h_init(void)
 {
 	const struct l4h_bootinfo *bi = l4h_bootinfo;
-	unsigned int i;
+	unsigned int i, net_index = 0;
 
 	if (vl4h_dma_init(bi))
 		return 0;
@@ -474,6 +493,8 @@ static int __init virtio_l4h_init(void)
 		d->irq_route.data = d;
 		irq_set_chip_data(d->irq, &d->irq_route);
 		d->vdev.id.device = READ_ONCE(d->regs->device_id);
+		if (d->vdev.id.device == VIRTIO_ID_NET)
+			d->net_index = net_index++;
 		d->vdev.id.vendor = READ_ONCE(d->regs->vendor_id);
 		d->vdev.config = &virtio_l4h_config_ops;
 		d->vdev.dev.release = vl4h_release_dev;
