@@ -6,6 +6,7 @@ read -r action
 case "$action" in
     fault) insmod /bin/l4h_log_fault.ko ;;
     panic) insmod /bin/l4h_log_fault.ko panic_test=1 ;;
+    reboot) reboot -f ;;
     off) poweroff -f ;;
 esac
 echo "LOGVM: FAIL: action returned"

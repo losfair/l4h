@@ -4549,6 +4549,14 @@ Rust panics and keeper fault reports. `l4hctl logs` reads a snapshot and
 independent time cursors and an explicit count of unavailable records).
 Guest kernel faults include the VM id, vCPU and fault registers; guest power
 requests distinguish power off, reboot and kernel panic.
+For a stopped VM, `CTL_VM_LIST` also reports the first stop reason in
+`CtlVm::flags` (`L4H_VM_FLAG_STOP`): a power request (off, reboot or crash),
+a guest kernel fault, a VMM fault, or another stop. This belongs to the
+listed VM until it is destroyed, independently of log retention or rate
+limits. Old hosts leave the bits zero. The existing `vm_list` API ignores
+them, and `vm_list_with_reason` returns the reason alongside each VM.
+`l4hctl list` appends `reason=...` only where the host reports one.
+
 - **One lane per writer.** Every writer there can be (`log::Writer`: root,
   logd, memd, trustd, the flags server, vmmgr, netd, a blkd per disk
   controller, a usbd per xHCI controller, a VMM per guest) has a lane of its

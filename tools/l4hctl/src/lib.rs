@@ -1110,6 +1110,38 @@ pub const VM_CREATE_SMT_SHIFT: u32 = 1;
 pub const VM_CREATE_SMT: u64 = 7 << VM_CREATE_SMT_SHIFT;
 pub const VM_FLAG_SMT_SHIFT: u32 = 1;
 pub const VM_FLAG_SMT: u32 = 3 << VM_FLAG_SMT_SHIFT;
+pub const VM_FLAG_STOP_SHIFT: u32 = 3;
+pub const VM_FLAG_STOP: u32 = 7 << VM_FLAG_STOP_SHIFT;
+
+/// Why the host stopped this VM. A crash request and a fault are distinct.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StopReason {
+    PowerOff,
+    Reboot,
+    Crash,
+    KernelFault,
+    VmmFault,
+    Other,
+}
+
+impl CtlVm {
+    /// A running or created VM, or a host predating this field, reports none.
+    pub fn stop_reason(&self) -> Option<StopReason> {
+        if self.state != VM_STOPPED {
+            return None;
+        }
+        match (self.flags & VM_FLAG_STOP) >> VM_FLAG_STOP_SHIFT {
+            0 => None,
+            1 => Some(StopReason::PowerOff),
+            2 => Some(StopReason::Reboot),
+            3 => Some(StopReason::Crash),
+            4 => Some(StopReason::KernelFault),
+            5 => Some(StopReason::VmmFault),
+            _ => Some(StopReason::Other),
+        }
+    }
+}
+
 /// netd's port limit on hosts that do not report it (CTL_HOST_INFO
 /// data[24..32]).
 pub const MAX_PORTS_LEGACY: u64 = 48;
@@ -1295,6 +1327,15 @@ impl Ctl {
     }
 
     pub fn vm_list(&self) -> Result<Vec<Vm>> {
+        self.list_vms(|vm, _| vm)
+    }
+
+    /// Each reason is part of the same list entry as the VM it describes.
+    pub fn vm_list_with_reason(&self) -> Result<Vec<(Vm, Option<StopReason>)>> {
+        self.list_vms(|vm, reason| (vm, reason))
+    }
+
+    fn list_vms<T>(&self, entry: impl Fn(Vm, Option<StopReason>) -> T) -> Result<Vec<T>> {
         let mut out = Vec::new();
         let mut first = 0u64;
         loop {
@@ -1308,14 +1349,15 @@ impl Ctl {
                     std::ptr::read_unaligned(r.data.as_ptr().add(i * std::mem::size_of::<CtlVm>()) as *const CtlVm)
                 };
                 let name_len = vm.name.iter().position(|&c| c == 0).unwrap_or(CTL_NAME_MAX);
-                out.push(Vm {
+                let listed = Vm {
                     id: vm.id as u64,
                     state: vm.state,
                     vcpus: vm.vcpus,
                     ram: vm.ram,
                     name: String::from_utf8_lossy(&vm.name[..name_len]).into_owned(),
                     hvm: vm.flags & VM_FLAG_HVM != 0,
-                });
+                };
+                out.push(entry(listed, vm.stop_reason()));
                 first = vm.id as u64 + 1;
             }
         }
@@ -2434,6 +2476,21 @@ fn parse_host_info(v: [u64; 6], data: &[u8]) -> HostInfo {
 #[cfg(test)]
 mod host_info_tests {
     use super::*;
+
+    #[test]
+    fn stop_reason_ignores_legacy_flags_and_unknown_codes_cannot_request_reboot() {
+        let mut vm = CtlVm {
+            id: 1, state: VM_STOPPED, vcpus: 1, ram: 0, name: [0; CTL_NAME_MAX],
+            flags: VM_FLAG_HVM | (SMT_EXCLUSIVE_PAIRED as u32) << VM_FLAG_SMT_SHIFT,
+        };
+        assert_eq!(vm.stop_reason(), None);
+        vm.flags |= 5 << VM_FLAG_STOP_SHIFT;
+        assert_eq!(vm.stop_reason(), Some(StopReason::VmmFault));
+        vm.flags |= VM_FLAG_STOP;
+        assert_eq!(vm.stop_reason(), Some(StopReason::Other));
+        vm.state = VM_RUNNING;
+        assert_eq!(vm.stop_reason(), None);
+    }
 
     fn info(cores: u64, physical: u64, caps: u64) -> HostInfo {
         let mut data = [0; CTL_DATA_MAX];

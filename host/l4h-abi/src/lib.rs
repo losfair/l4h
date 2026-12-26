@@ -670,6 +670,15 @@ pub const VM_FLAG_HVM: u32 = 1 << 0;
 /// CtlVm::flags: the VM's effective SMT policy (SMT_*) at this shift.
 pub const VM_FLAG_SMT_SHIFT: u32 = 1;
 pub const VM_FLAG_SMT: u32 = 3 << VM_FLAG_SMT_SHIFT;
+/// CtlVm::flags: VM_STOP_* for a stopped guest, otherwise zero.
+pub const VM_FLAG_STOP_SHIFT: u32 = 3;
+pub const VM_FLAG_STOP: u32 = 7 << VM_FLAG_STOP_SHIFT;
+pub const VM_STOP_OFF: u32 = 1;
+pub const VM_STOP_REBOOT: u32 = 2;
+pub const VM_STOP_CRASH: u32 = 3;
+pub const VM_STOP_KERNEL_FAULT: u32 = 4;
+pub const VM_STOP_VMM_FAULT: u32 = 5;
+pub const VM_STOP_OTHER: u32 = 6;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]

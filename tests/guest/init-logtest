@@ -29,7 +29,7 @@ grep -q 'l4h-root: .*core(s)' /mnt/boot-logs || fail "root boot logs"
 grep -q 'l4h-vmmgr:' /mnt/boot-logs || fail "vmmgr logs"
 l4hctl logs --follow >/mnt/follow-logs 2>/mnt/follow-errors &
 follower=$!
-for action in fault panic off; do
+for action in fault panic reboot off; do
     id=$(l4hctl create "log-$action" --initrd /bin/logvm.cpio.gz --mem 128) || fail "create $action"
     l4hctl console "$id" --until 'LOGVM: ready' --timeout 60 >/dev/null || fail "boot $action"
     l4hctl send "$id" "$action" || fail "trigger $action"
@@ -39,10 +39,12 @@ for action in fault panic off; do
         sleep 0.1
     done
     case "$action" in
-        fault) pattern="guest $id vCPU 0 kernel fault:" ;;
-        panic) pattern="guest $id power request 2 (kernel panic)" ;;
-        off) pattern="guest $id power request 0 (power off)" ;;
+        fault) pattern="guest $id vCPU 0 kernel fault:"; reason=kernel-fault ;;
+        panic) pattern="guest $id power request 2 (kernel panic)"; reason=crash ;;
+        reboot) pattern="guest $id power request 1 (reboot)"; reason=reboot ;;
+        off) pattern="guest $id power request 0 (power off)"; reason=poweroff ;;
     esac
+    l4hctl list | grep -q "log-$action .* stopped .*reason=$reason$" || fail "wrong VM stop reason for $action"
     l4hctl logs >/mnt/host-logs || fail "logs after $action"
     grep -Fq "$pattern" /mnt/host-logs || fail "missing $action reason"
     # Destroying the guest must leave the diagnostic available to all readers.

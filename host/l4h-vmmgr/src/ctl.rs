@@ -361,7 +361,8 @@ fn execute(h: &mut Vmmgr, caller: usize, req: &abi::CtlReq, resp: &mut abi::CtlR
                         State::Stopped => abi::VM_STOPPED,
                     },
                     vcpus: g.vcpus.len() as u32,
-                    flags: if g.hvm.is_some() { abi::VM_FLAG_HVM } else { 0 }
+                    flags: if g.state == State::Stopped { g.stop_reason << abi::VM_FLAG_STOP_SHIFT } else { 0 }
+                        | if g.hvm.is_some() { abi::VM_FLAG_HVM } else { 0 }
                         | (crate::sched::smt_abi(g.smt) as u32) << abi::VM_FLAG_SMT_SHIFT,
                     ram: (g.owned_ram() + crate::memd::hotplug(g.id).plugged as usize * abi::HP_SIZE) as u64,
                     name: [0; abi::CTL_NAME_MAX],
