@@ -4,7 +4,14 @@
 #![allow(dead_code)]
 
 extern crate self as l4h_rt;
-pub use l4h_host as host;
+pub mod host {
+    pub use l4h_host::*;
+    pub mod ticks {
+        pub fn now() -> u64 {
+            crate::clock_now()
+        }
+    }
+}
 
 use host::blk::{self, BlkdConfig, Channel};
 use host::blk::call::{Request, reply};
@@ -17,6 +24,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 pub use production::{DevInfo, Driver, Seg};
 
+#[path = "../host/l4h-blkd/src/health.rs"]
+mod health;
 #[path = "../host/l4h-blkd/src/nvme/namespaces.rs"]
 mod nvme_namespaces;
 
@@ -66,14 +75,33 @@ pub mod sel4 {
     }
     impl Cap<cap_type::Notification> {
         pub fn signal(self) { crate::KERNEL.with_borrow_mut(|k| k.signals += 1); }
-        /// Root's signal (badges::driver::CALL); the test ends once every request
-        /// is answered.
+        /// Root's signal (badges::driver::CALL) or a scripted wake; the test
+        /// ends once every request and scripted wake is consumed.
         pub fn wait(self) -> (MessageInfo, u64) {
-            if crate::KERNEL.with_borrow(|k| k.requests.is_empty()) { std::panic::panic_any(crate::Finished); }
-            (MessageInfo::new(0, 0, 0, 0), crate::host::badges::driver::CALL)
+            let next = crate::KERNEL.with_borrow_mut(|k| {
+                if !k.requests.is_empty() {
+                    return Some(crate::host::badges::driver::CALL);
+                }
+                if let Some((badge, unstick)) = k.extra_wakes.pop_front() {
+                    if unstick {
+                        k.stuck = false;
+                    }
+                    return Some(badge);
+                }
+                None
+            });
+            match next {
+                Some(badge) => (MessageInfo::new(0, 0, 0, 0), badge),
+                None => std::panic::panic_any(crate::Finished),
+            }
         }
     }
-    impl Cap<cap_type::IrqHandler> { pub fn irq_handler_ack(self) -> Result<(), ()> { Ok(()) } }
+    impl Cap<cap_type::IrqHandler> {
+        pub fn irq_handler_ack(self) -> Result<(), ()> {
+            crate::KERNEL.with_borrow_mut(|k| k.irq_acks += 1);
+            Ok(())
+        }
+    }
 }
 
 /// Root's requests, as l4h_rt::mailbox gives them.
@@ -114,7 +142,7 @@ pub mod mailbox {
 }
 
 mod production {
-    use crate::{ahci, l4h_virtio, nvme, sas3008, scsi, virtio};
+    use crate::{ahci, health, l4h_virtio, nvme, sas3008, scsi, virtio};
     include!(env!("L4H_BLKD_TEST_SRC"));
 
     pub fn run(info: &'static crate::Info) -> ! {
@@ -153,11 +181,19 @@ mod l4h_virtio {
 struct Kernel {
     ipc: sel4::IpcBuffer,
     requests: VecDeque<(u64, [u64; 6], bool)>,
+    /// Additional notification wakes after `requests` drains: `(badge, unstick)`.
+    extra_wakes: VecDeque<(u64, bool)>,
     replies: Vec<[u64; 5]>,
     retry: bool,
     status: u32,
     kicks: usize,
     signals: usize,
+    irq_acks: usize,
+    /// Virtual monotonic clock in ticks, and per-read advance (or scripted
+    /// jumps applied before `clock_step`).
+    now: u64,
+    clock_step: u64,
+    clock_jumps: VecDeque<i64>,
     /// Requests the mock device holds at once.
     room: usize,
     /// Started requests: tag, sector, bytes.
@@ -180,19 +216,39 @@ struct Kernel {
     /// WRITE_ZEROES), sector, bytes.
     provisioned: Vec<(u32, u64, u64)>,
     /// The device's write_zeroes_max (0: it has none); whether its write
-    /// zeroes fail; the ticks a provisioning request takes.
+    /// zeroes fail; the ticks a provisioning request takes (u64::MAX: stuck).
     zeroes: u32,
     zeroes_fail: bool,
     provision_ticks: u64,
+    /// Diagnostics logged via `Driver::dump_diagnostics`.
+    diags: Vec<(String, usize, usize, u64)>,
 }
+
+fn clock_now() -> u64 {
+    KERNEL.with_borrow_mut(|k| {
+        if let Some(delta) = k.clock_jumps.pop_front() {
+            if delta >= 0 {
+                k.now = k.now.saturating_add(delta as u64);
+            } else {
+                k.now = k.now.saturating_sub(delta.unsigned_abs());
+            }
+        } else {
+            k.now = k.now.saturating_add(k.clock_step);
+        }
+        k.now
+    })
+}
+
 /// `provisioned`'s op for a write zeroes.
 const WRITE_ZEROES: u32 = 99;
 thread_local! {
     static KERNEL: RefCell<Kernel> = RefCell::new(Kernel {
-        ipc: sel4::IpcBuffer([0; 120]), requests: VecDeque::new(), replies: Vec::new(),
-        retry: false, status: 0, kicks: 0, signals: 0, room: usize::MAX, started: Vec::new(),
+        ipc: sel4::IpcBuffer([0; 120]), requests: VecDeque::new(), extra_wakes: VecDeque::new(),
+        replies: Vec::new(), retry: false, status: 0, kicks: 0, signals: 0, irq_acks: 0,
+        now: 1_000_000_000, clock_step: 0, clock_jumps: VecDeque::new(),
+        room: usize::MAX, started: Vec::new(),
         pace: 0, last: 0, stuck: false, publish: 0, shrink: None, log: Vec::new(), seg_max: production::MAX_PIECES,
-        provisioned: Vec::new(), zeroes: 0, zeroes_fail: false, provision_ticks: 0,
+        provisioned: Vec::new(), zeroes: 0, zeroes_fail: false, provision_ticks: 0, diags: Vec::new(),
     });
 }
 
@@ -252,9 +308,13 @@ impl Driver for MockDriver {
         Ok(())
     }
     fn kick(&mut self) { self.notify(); }
+    fn dump_diagnostics(&self, reason: &str, pending_count: usize, draining: usize, reaped: u64) {
+        KERNEL.with_borrow_mut(|k| k.diags.push((reason.to_string(), pending_count, draining, reaped)));
+    }
     fn reap(&mut self, done: &mut dyn FnMut(u64, u32)) {
-        let ticks = KERNEL.with_borrow(|k| k.provision_ticks);
-        if self.provisioning && host::ticks::now().wrapping_sub(self.provision_at) >= ticks {
+        let (ticks, stuck) = KERNEL.with_borrow(|k| (k.provision_ticks, k.stuck));
+        if self.provisioning && !stuck && ticks != u64::MAX
+            && host::ticks::now().saturating_sub(self.provision_at) >= ticks {
             self.provisioning = false;
             let (status, retry, fail) = KERNEL.with_borrow(|k| (k.status, k.retry, k.zeroes_fail));
             let zeroing = core::mem::take(&mut self.zeroing);
@@ -268,7 +328,7 @@ impl Driver for MockDriver {
         let n = match (stuck, pace) {
             (true, _) => 0,
             (_, 0) => self.in_flight.len(),
-            _ if now.wrapping_sub(last) >= pace => self.in_flight.len().min(1),
+            _ if now.saturating_sub(last) >= pace => self.in_flight.len().min(1),
             _ => 0,
         };
         for tag in self.in_flight.drain(..n) {
@@ -333,12 +393,20 @@ fn run(kind: u32, legacy: bool, (label, args): (u64, [u64; 6]), pending_io: bool
     KERNEL.with_borrow_mut(|k| {
         k.ipc.0.fill(0);
         k.requests = [(add().0, add().1, false), (label, args, pending_io)].into();
+        k.extra_wakes.clear();
         k.replies.clear();
         k.retry = retry;
         k.status = status;
         k.kicks = 0;
+        k.signals = 0;
+        k.irq_acks = 0;
+        (k.now, k.clock_step) = (1_000_000_000, 0);
+        k.clock_jumps.clear();
         k.room = usize::MAX;
         k.started.clear();
+        (k.pace, k.last, k.stuck, k.publish, k.shrink) = (0, 0, false, 0, None);
+        k.provision_ticks = 0;
+        k.diags.clear();
     });
     // BlkdConfig consists entirely of integer fields.
     let mut config: BlkdConfig = unsafe { core::mem::zeroed() };
@@ -427,10 +495,15 @@ fn run_split_with(op: u32, between: &[(u64, [u64; 6])], device: impl FnOnce(&mut
         k.requests = [(add.0, add.1, false), (extent.0, extent.1, true)].into();
         k.requests.extend(between.iter().map(|&(l, a)| (l, a, false)));
         k.requests.push_back((remove.0, remove.1, false));
+        k.extra_wakes.clear();
         k.replies.clear();
-        (k.retry, k.status, k.kicks, k.room) = (false, 0, 0, 1);
+        (k.retry, k.status, k.kicks, k.signals, k.irq_acks, k.room) = (false, 0, 0, 0, 0, 1);
+        (k.now, k.clock_step) = (1_000_000_000, 0);
+        k.clock_jumps.clear();
+        (k.pace, k.last, k.stuck, k.publish, k.shrink) = (0, 0, false, 0, None);
         k.started.clear();
         k.provisioned.clear();
+        k.diags.clear();
         (k.zeroes, k.zeroes_fail, k.provision_ticks) = (0, false, 0);
         device(k);
     });
@@ -557,9 +630,13 @@ fn a_failed_write_zeroes_is_written_over_and_never_used_again() {
 
 #[test]
 fn control_zero_answers_what_one_slice_zeroed() {
-    // Each MiB takes 40 ms of the 100 ms slice (ticks at 1 GHz): the answer
-    // is the prefix done when the slice ran out, at least one MiB.
-    let (answers, io) = run_zero(&[zero(65536, 16 * MIB_SECTORS)], |k| k.provision_ticks = 40_000_000);
+    // Each MiB takes 40 ms of the 100 ms slice on the deterministic virtual
+    // clock (1 GHz, 10 ms per clock read): the answer is the prefix done when
+    // the slice ran out, at least one MiB.
+    let (answers, io) = run_zero(&[zero(65536, 16 * MIB_SECTORS)], |k| {
+        k.clock_step = 10_000_000;
+        k.provision_ticks = 40_000_000;
+    });
     let Ok((status, done)) = answers[0] else { panic!("{answers:?}") };
     assert_eq!(status, OK);
     assert!(done >= MIB_SECTORS && done < 16 * MIB_SECTORS && done % MIB_SECTORS == 0, "{done}");
@@ -603,9 +680,14 @@ fn completion_batch_wakes_the_client_once_and_returns_every_request() {
         k.ipc.0.fill(0);
         let remove = post(Request::Remove { client: 0 });
         k.requests = [(add().0, add().1, false), (remove.0, remove.1, false)].into();
+        k.extra_wakes.clear();
         k.replies.clear();
-        (k.retry, k.status, k.kicks, k.signals, k.room) = (false, 0, 0, 0, usize::MAX);
+        (k.retry, k.status, k.kicks, k.signals, k.irq_acks, k.room) = (false, 0, 0, 0, 0, usize::MAX);
+        (k.now, k.clock_step) = (1_000_000_000, 0);
+        k.clock_jumps.clear();
+        (k.pace, k.last, k.stuck, k.publish, k.shrink) = (0, 0, false, 0, None);
         k.started.clear();
+        k.diags.clear();
     });
     let config: BlkdConfig = unsafe { core::mem::zeroed() };
     let info = Box::leak(Box::new(Info { header: Header { id: 1, tsc_hz: 1_000_000_000 }, config }));
@@ -619,23 +701,15 @@ fn completion_batch_wakes_the_client_once_and_returns_every_request() {
     KERNEL.with_borrow(|k| { assert_eq!(k.started.len(), 4); assert_eq!(k.signals, 1); });
 }
 
-/// host::ticks per second here, measured against the clock.
-fn ticks_per_sec() -> u64 {
-    let (t, c) = (std::time::Instant::now(), host::ticks::now());
-    std::thread::sleep(std::time::Duration::from_millis(20));
-    let ticks = host::ticks::now().wrapping_sub(c) as u128;
-    (ticks * 1_000_000_000 / t.elapsed().as_nanos()) as u64
-}
-
-/// How long blkd lets a device complete nothing, here: its five seconds,
-/// with a counter rate 50 times lower than the real one.
-const BOUND_MS: u64 = 100;
+/// Deterministic virtual clock rate (1 GHz) for paced tests.
+const VIRTUAL_HZ: u64 = 1_000_000_000;
+/// Default virtual clock step (100 ms per clock read) for paced tests.
+const VIRTUAL_STEP: u64 = VIRTUAL_HZ / 10;
 
 /// Run blkd with client 0 attached and `reads` one-block reads in its
 /// ring, then root's `requests`; the mock device is `set` up first.  The
 /// replies to `requests`.
 fn run_paced(reads: u32, requests: &[((u64, [u64; 6]), bool)], set: impl FnOnce(&mut Kernel, u64)) -> Vec<[u64; 5]> {
-    let hz = ticks_per_sec();
     unsafe {
         (*channel()).capacity_sectors = 8;
         (*channel()).pool = blk::Pool { gpa: 0x8000000, paddr: 0x10000000, size: 4096 };
@@ -648,15 +722,21 @@ fn run_paced(reads: u32, requests: &[((u64, [u64; 6]), bool)], set: impl FnOnce(
     KERNEL.with_borrow_mut(|k| {
         k.ipc.0.fill(0);
         k.requests = [(add().0, add().1, false)].into_iter().chain(requests.iter().map(|&((l, a), io)| (l, a, io))).collect();
+        k.extra_wakes.clear();
         k.replies.clear();
-        (k.retry, k.status, k.kicks, k.signals, k.room) = (false, 0, 0, 0, usize::MAX);
+        (k.retry, k.status, k.kicks, k.signals, k.irq_acks, k.room) = (false, 0, 0, 0, 0, usize::MAX);
+        (k.now, k.clock_step) = (VIRTUAL_HZ, VIRTUAL_STEP);
+        k.clock_jumps.clear();
         (k.pace, k.last, k.stuck, k.publish, k.shrink, k.seg_max) = (0, 0, false, 0, None, production::MAX_PIECES);
         k.started.clear();
+        k.provisioned.clear();
+        k.provision_ticks = 0;
         k.log.clear();
-        set(k, hz);
+        k.diags.clear();
+        set(k, VIRTUAL_HZ);
     });
     let config: BlkdConfig = unsafe { core::mem::zeroed() };
-    let info = Box::leak(Box::new(Info { header: Header { id: 1, tsc_hz: hz / (5000 / BOUND_MS) }, config }));
+    let info = Box::leak(Box::new(Info { header: Header { id: 1, tsc_hz: VIRTUAL_HZ }, config }));
     let stopped = std::panic::catch_unwind(|| production::run(info)).unwrap_err();
     assert!(stopped.is::<Finished>(), "service failed before sending every reply");
     KERNEL.with_borrow(|k| {
@@ -669,17 +749,17 @@ fn run_paced(reads: u32, requests: &[((u64, [u64; 6]), bool)], set: impl FnOnce(
 fn a_slow_device_drains_and_one_that_stopped_does_not() {
     let _lock = lock();
     // Root asks again while blkd says the client still drains (EAGAIN,
-    // after a slice: a fifth of the bound): as often as two bounds take.
+    // after a 1 s slice: a fifth of the 5 s bound).
     let remove = [(post(Request::Remove { client: 0 }), false); 12];
     let outcome = |r: &[[u64; 5]]| {
         let all: Vec<_> = r.iter().map(|w| wire::reply::<reply::Remove>(w)).collect();
         let again = all.iter().take_while(|&&a| a == Err(errno::EAGAIN)).count();
         (again, all.get(again).copied())
     };
-    // A completion every eighth of the bound: the twelve requests take
-    // longer than the bound, and none of them does.
+    // A completion every 600 ms: twelve requests take > 7 s (> 5 s bound),
+    // but each completes well within 5 s of the previous one.
     map_client();
-    let r = run_paced(12, &remove, |k, hz| k.pace = hz * BOUND_MS / 8 / 1000);
+    let r = run_paced(12, &remove, |k, hz| k.pace = hz * 600 / 1000);
     let done = unsafe { (*channel()).cq.head.load(Ordering::Relaxed) };
     unmap_client();
     let (again, end) = outcome(&r);
@@ -688,8 +768,8 @@ fn a_slow_device_drains_and_one_that_stopped_does_not() {
     // their turn in between.
     assert!(again >= 2, "one call drained for {again} slices only");
     assert_eq!(done, 12);
-    // A device that completes nothing for the bound has failed, and not
-    // before the bound: blkd says so after the slices of one.
+    // A device that completes nothing for the 5 s bound has failed, and not
+    // before the bound: blkd says so after the 1 s slices of one.
     map_client();
     let r = run_paced(2, &remove, |k, _| k.stuck = true);
     unmap_client();
@@ -716,7 +796,7 @@ fn other_clients_are_served_while_one_drains() {
     let requests = [(post(Request::Add { client: 1, unit: 0, dom0: false, n: 0 }), false),
         (post(Request::Remove { client: 0 }), true), (post(Request::Remove { client: 0 }), false),
         (post(Request::Remove { client: 1 }), false), (post(Request::Remove { client: 1 }), false)];
-    let r = run_paced(2, &requests, |k, hz| (k.pace, k.publish) = (hz * BOUND_MS / 8 / 1000, 1));
+    let r = run_paced(2, &requests, |k, hz| (k.pace, k.publish) = (hz * 600 / 1000, 1));
     let answered = unsafe { ((*chan(1)).cq.head.load(Ordering::Relaxed), (*chan(1)).resps[0].id) };
     unmap(0);
     unmap(1);
@@ -741,10 +821,10 @@ fn other_clients_are_served_while_one_drains() {
 fn provisioning_waits_for_a_slow_device() {
     let _lock = lock();
     // The device has twelve requests and no room until all are done, a
-    // completion every eighth of the bound; then the write starts.
+    // completion every 600 ms; then the write starts.
     let write = [(post(Request::Write { sector: 4096, length: 4096, unit: 0 }), true)];
     map_client();
-    let r = run_paced(12, &write, |k, hz| (k.pace, k.shrink) = (hz * BOUND_MS / 8 / 1000, Some(1)));
+    let r = run_paced(12, &write, |k, hz| (k.pace, k.shrink) = (hz * 600 / 1000, Some(1)));
     unmap_client();
     assert_eq!(wire::reply::<reply::Write>(&r[0]), Ok(blk::STATUS_OK as u64));
     // A device that completes nothing has failed.
@@ -766,4 +846,187 @@ fn a_client_is_told_the_segments_the_device_takes() {
         unmap_client();
         assert_eq!((seg_max, ready), (told, 1));
     }
+}
+
+#[test]
+fn health_watch_and_cohort_table() {
+    const CAP: u64 = 1_000;
+    const TIMEOUT: u64 = 5_000;
+
+    // Watch: (active, progressed, now, expected_trigger, expected_stalled)
+    let cases = [
+        (true, false, 10_000, false, 0),      // initial sample sets baseline
+        (true, false, 11_000, false, 1_000),  // +1s
+        (true, false, 9_500, false, 1_000),   // backward clock step counts as 0
+        (true, false, 19_500, false, 2_000),  // single 10s preemption jump capped to 1s
+        (true, true, 20_000, false, 0),       // progress clears stalled counter
+        (true, false, 21_000, false, 1_000),  // +1s
+        (true, false, 22_000, false, 2_000),  // +1s
+        (true, false, 23_000, false, 3_000),  // +1s
+        (true, false, 24_000, false, 4_000),  // +1s
+        (true, false, 25_000, true, 5_000),   // reaches 5s -> triggers once
+        (true, false, 26_000, false, 6_000),  // rate-limited in same stall episode
+        (false, false, 27_000, false, 0),     // idle resets watch
+        (true, false, 28_000, false, 0),      // new stall episode baseline
+        (true, false, 29_000, false, 1_000),
+        (true, false, 30_000, false, 2_000),
+        (true, false, 31_000, false, 3_000),
+        (true, false, 32_000, false, 4_000),
+        (true, false, 33_000, true, 5_000),   // triggers again on new stall
+    ];
+    let mut watch = health::Watch::new();
+    for (idx, &(active, progressed, now, expect_fire, expect_stalled)) in cases.iter().enumerate() {
+        let fired = watch.observe(active, progressed, now, CAP, TIMEOUT);
+        assert_eq!(fired, expect_fire, "case {idx}: trigger mismatch");
+        assert_eq!(watch.stalled(), expect_stalled, "case {idx}: stalled mismatch");
+    }
+
+    // Cohort: catches a single permanently stuck CID even while other CIDs
+    // keep completing and being reused.
+    assert_eq!(core::mem::size_of::<health::Cohort>(), 128);
+    let mut busy = [false; health::COHORT_BITS];
+    busy[37] = true;
+    busy[42] = true;
+    busy[1023] = true;
+    let mut cohort = health::Cohort::new();
+    assert!(cohort.is_empty());
+    assert!(cohort.snapshot(&busy));
+    assert_eq!(cohort.remaining(), 3);
+    assert!(!cohort.clear(1024)); // out-of-range ignored
+    assert!(cohort.clear(42));
+    assert!(cohort.clear(1023));
+    assert_eq!(cohort.remaining(), 1);
+
+    // CIDs 42 and 1023 are reused and complete repeatedly while CID 37 stays stuck.
+    let mut cwatch = health::Watch::new();
+    assert!(!cwatch.observe(!cohort.is_empty(), true, 0, CAP, TIMEOUT));
+    let mut fired_at = None;
+    for sec in 1..=6u64 {
+        // Re-completing CIDs not in the old cohort must not count as progress.
+        let p1 = cohort.clear(42);
+        let p2 = cohort.clear(1023);
+        assert!(!p1 && !p2);
+        assert!(cohort.snapshot(&busy)); // must not overwrite non-empty cohort
+        assert_eq!(cohort.remaining(), 1);
+        if cwatch.observe(!cohort.is_empty(), p1 || p2, sec * 1_000, CAP, TIMEOUT) {
+            fired_at = Some(sec);
+        }
+    }
+    assert_eq!(fired_at, Some(5), "single stuck CID must trigger at 5s despite other completions");
+
+    // Once CID 37 finally completes, the cohort drains and accepts the next batch.
+    assert!(cohort.clear(37));
+    assert!(cohort.is_empty());
+    busy[37] = false;
+    assert!(cohort.snapshot(&busy));
+    assert_eq!(cohort.remaining(), 2);
+}
+
+#[test]
+fn mailbox_kick_without_irq_reaps_completions() {
+    let _lock = lock();
+    map_client();
+    // Client 0 publishes a read while the device is temporarily stuck; then
+    // root sends a pure mailbox kick (CALL badge, no mailbox request, no IRQ)
+    // once the completion is ready in the CQ.
+    let r = run_paced(1, &[], |k, _| {
+        k.stuck = true;
+        k.extra_wakes.push_back((host::badges::driver::CALL, true));
+    });
+    let (cq, resp) = unsafe { ((*channel()).cq.head.load(Ordering::Relaxed), (*channel()).resps[0]) };
+    unmap_client();
+    assert!(r.is_empty());
+    assert_eq!((cq, resp.id, resp.status), (1, 0, blk::STATUS_OK));
+    KERNEL.with_borrow(|k| {
+        assert_eq!(k.irq_acks, 0, "must reap via mailbox kick without any IRQ");
+        assert_eq!(k.signals, 1, "client must be notified of the reaped completion");
+    });
+}
+
+#[test]
+fn remove_survives_single_clock_jump_and_freezes_on_real_timeout() {
+    let _lock = lock();
+
+    // 1. A single 10 s clock jump during remove() is capped to 1 s and must
+    //    NOT falsely return EBUSY; once the device unstucks, remove() drains.
+    map_client();
+    let reqs = [(post(Request::Remove { client: 0 }), false)];
+    let r = run_paced(1, &reqs, |k, hz| {
+        k.stuck = true;
+        // Calls 1..=5: Add's reap + check_health, Remove's initial watch +
+        // slice_start + first reap; call 6 is the first loop `now()` (+10 s).
+        k.clock_step = hz / 10;
+        k.clock_jumps = [0, 0, 0, 0, 0, (10 * hz) as i64].into();
+    });
+    unmap_client();
+    assert_eq!(wire::reply::<reply::Remove>(&r[0]), Err(errno::EAGAIN),
+        "single 10s preemption jump must yield EAGAIN, not EBUSY");
+    KERNEL.with_borrow(|k| {
+        assert!(k.diags.is_empty(), "single jump must not trigger timeout diagnostics: {:?}", k.diags);
+    });
+
+    // 2. Sustained silence hits the 5 s bound -> logs remove-timeout, returns
+    //    EBUSY, and freezes Blkd so submit() accepts 0 new requests afterward.
+    map(0);
+    map(1);
+    unsafe {
+        (*chan(1)).capacity_sectors = 8;
+        (*chan(1)).lba_start = 64;
+        (*chan(1)).pool = blk::Pool { gpa: 0x8000000, paddr: 0x20000000, size: 4096 };
+        (*chan(1)).reqs[0] = blk::Req { id: 99, op: blk::OP_READ, nr_segs: 1, ..Default::default() };
+        (*chan(1)).reqs[0].segs[0] = blk::Seg { gpa: 0x8000000, len: 512, flags: blk::SEG_WRITE };
+    }
+    let mut requests = vec![(post(Request::Add { client: 1, unit: 0, dom0: false, n: 0 }), false)];
+    for _ in 0..8 {
+        requests.push((post(Request::Remove { client: 0 }), false));
+    }
+    // After remove times out, client 1 publishes a new request alongside a
+    // mailbox query; submit() must accept 0 new requests.
+    requests.push((post(Request::Extent { client: 1, k: 0 }), true));
+    let r = run_paced(1, &requests, |k, hz| {
+        k.stuck = true;
+        k.publish = 1;
+        k.clock_step = hz / 2; // 500 ms per clock read
+    });
+    unmap(0);
+    unmap(1);
+    let remove_replies: Vec<_> = r[1..9].iter().map(|w| wire::reply::<reply::Remove>(w)).collect();
+    assert!(remove_replies.contains(&Err(errno::EBUSY)), "expected EBUSY on real timeout: {remove_replies:?}");
+    KERNEL.with_borrow(|k| {
+        assert_eq!(k.started.len(), 1, "submit() must accept 0 new requests after remove timeout: {:?}", k.started);
+        assert!(k.diags.iter().any(|(reason, _, _, _)| reason == "remove-timeout"),
+            "expected remove-timeout diagnostic: {:?}", k.diags);
+    });
+}
+
+#[test]
+fn provision_timeout_logs_diagnostics_and_freezes_subsequent_io() {
+    let _lock = lock();
+    map_client();
+    let requests = [
+        (post(Request::Write { sector: 4096, length: 4096, unit: 0 }), false),
+        // Subsequent mailbox requests after the timeout must fail without
+        // starting any new hardware I/O.
+        (post(Request::Write { sector: 4096, length: 4096, unit: 0 }), true),
+        (post(Request::Flush { unit: 0 }), false),
+        (post(Request::Discard { sector: 4096, sectors: 8, unit: 0 }), false),
+        (post(Request::Zero { sector: 4096, sectors: 8, unit: 0 }), false),
+    ];
+    let r = run_paced(0, &requests, |k, hz| {
+        k.provision_ticks = u64::MAX;
+        k.clock_step = hz / 2;
+        k.publish = 0;
+    });
+    unmap_client();
+    assert_eq!(wire::reply::<reply::Write>(&r[0]), Ok(u64::MAX));
+    assert_eq!(wire::reply::<reply::Write>(&r[1]), Ok(u64::MAX));
+    assert_eq!(wire::reply::<reply::Flush>(&r[2]), Ok(u64::MAX));
+    assert_eq!(wire::reply::<reply::Discard>(&r[3]), Ok(u64::MAX));
+    assert_eq!(wire::reply::<reply::Zero>(&r[4]), Ok((u64::MAX, 0)));
+    KERNEL.with_borrow(|k| {
+        assert_eq!(k.provisioned.len(), 1, "no new provisioning I/O after freeze: {:?}", k.provisioned);
+        assert_eq!(k.started.len(), 0, "no new client I/O after freeze: {:?}", k.started);
+        assert_eq!(k.diags.len(), 1, "expected exactly one provision-timeout diagnostic: {:?}", k.diags);
+        assert_eq!(k.diags[0].0, "provision-timeout");
+    });
 }

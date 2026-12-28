@@ -151,7 +151,7 @@ create_end = vmmgr.index('    /// Pass host disk `disk`', create_start)
 blkd = (root / 'host/l4h-root/src/blkd.rs').read_text()
 reservations = blkd[blkd.index('pub const WINDOW_ALIGN:'):blkd.index('/// Mapping attributes for device registers.')]
 reservations += blkd[blkd.index('pub struct Attachment {'):blkd.index('struct Blkd {')]
-for f in ['pub fn cut_off(', 'fn removed(']:
+for f in ['fn kick_due(', 'pub fn cut_off(', 'fn removed(']:
     start = blkd.index(f)
     reservations += blkd[start:blkd.index('\n}', start) + 2] + '\n'
 (out / 'blk-reservations.inc').write_text(reservations)

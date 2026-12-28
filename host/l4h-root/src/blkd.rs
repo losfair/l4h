@@ -128,6 +128,8 @@ pub struct Controller {
     staging_busy: bool,
     /// Some removal waits for room in the ring.
     backlog: bool,
+    /// Timestamp of the last 1 Hz periodic mailbox kick (NVMe).
+    last_kick: Option<u64>,
 }
 
 /// What a request to blkd is for.
@@ -202,7 +204,7 @@ impl Controller {
         // Each row is handed out once, so this is its only reference.
         let clients = unsafe { &mut (*addr_of_mut!(CLIENTS))[row] };
         Controller { pci, kind, bars: [const { None }; 6], clients, failed: false, io: None, driver: None, dom: Domain::NONE,
-            ops: [const { None }; RING], staging_busy: false, backlog: false }
+            ops: [const { None }; RING], staging_busy: false, backlog: false, last_kick: None }
     }
 
     /// The attachments of disk `disk`, with their client indices.
@@ -789,7 +791,7 @@ fn checked(h: &mut Host, c: usize, token: usize, id: usize, instance: u64, disk:
         let ok = match wire::reply::<reply::Check>(&w) {
             Ok(ok) => ok,
             Err(wire::FAILED) => {
-                quarantine(ctrl, &h.pci);
+                quarantine(ctrl, &h.pci, "check failed");
                 return Err(ctl::EIO);
             }
             Err(errno) => return Err(errno),
@@ -799,7 +801,7 @@ fn checked(h: &mut Host, c: usize, token: usize, id: usize, instance: u64, disk:
         // A slot that is free, or dom0's boot range that this claims.
         let usable = i < blk::MAX_CLIENTS && ctrl.clients[i].as_ref().is_none_or(|a| a.claimed_by(claims, disk, window));
         if !usable {
-            quarantine(ctrl, &h.pci);
+            quarantine(ctrl, &h.pci, "unusable slot");
             return Err(ctl::EIO);
         }
         if h.guests[id].as_ref().is_none_or(|g| g.instance != instance) { return Err(ctl::ENOENT); }
@@ -824,7 +826,7 @@ fn checked(h: &mut Host, c: usize, token: usize, id: usize, instance: u64, disk:
             let driver = h.ctrls[c].driver.as_ref().expect("started blkd");
             if driver.comp.give_edge_live(&wiring::BLKD_VMM_DONE, i, 0, &g.vmm_ntfn).is_err() {
                 drop_keep(keep, &mut h.alloc);
-                quarantine(&mut h.ctrls[c], &h.pci);
+                quarantine(&mut h.ctrls[c], &h.pci, "client notification slot busy");
                 return Err(ctl::EIO);
             }
             let (chan, kick) = attach(&mut h.ctrls[c], i, disk, g, window, n, read_only, volatile, keep, &mut h.alloc, &mut h.iommu);
@@ -875,8 +877,7 @@ pub fn fault(h: &mut Host, id: u32) -> bool {
         return false;
     }
     if !h.ctrls[c].failed {
-        log!("l4h-root: disk controller {}: blkd failed, quarantined until reboot", c);
-        quarantine(&mut h.ctrls[c], &h.pci);
+        quarantine(&mut h.ctrls[c], &h.pci, "blkd fault");
     }
     poll(h, c);
     true
@@ -889,15 +890,61 @@ pub fn unpublished(h: &mut Host, c: usize) {
     if h.ctrls[c].ready() {
         return;
     }
-    log!("l4h-root: disk controller {}: blkd did not report its disks, quarantined until reboot", c);
-    quarantine(&mut h.ctrls[c], &h.pci);
+    quarantine(&mut h.ctrls[c], &h.pci, "did not report disks");
     poll(h, c);
+}
+
+/// Whether a periodic 1 Hz kick is due at `now`.
+///
+/// Backward clock steps reset the baseline without kicking, and subtraction
+/// against `prev` avoids `u64::MAX` saturation storms.
+fn kick_due(last: &mut Option<u64>, now: u64, period: u64) -> bool {
+    if let Some(prev) = *last {
+        if now < prev {
+            *last = Some(now);
+            return false;
+        }
+        if now - prev < period {
+            return false;
+        }
+    }
+    *last = Some(now);
+    true
+}
+
+/// Periodically wake ready NVMe blkd instances at 1 Hz over their existing
+/// mailbox notification so they can reap completions and run health checks
+/// even if an interrupt is missed.
+pub fn tick(h: &mut Host) {
+    let now = crate::rdtsc();
+    let period = h.info.tsc_hz;
+    if period == 0 {
+        return;
+    }
+    for ctrl in h.ctrls.iter_mut() {
+        if ctrl.failed || ctrl.kind != blk::BLKD_NVME || !ctrl.ready() {
+            continue;
+        }
+        if !kick_due(&mut ctrl.last_kick, now, period) {
+            continue;
+        }
+        if let Some(driver) = ctrl.driver.as_ref() {
+            driver.mailbox.kick();
+        }
+    }
 }
 
 /// Stop using controller `disk` until host reboot: its blkd is suspended
 /// and the device can no longer reach memory.  What blkd has not answered
 /// fails (`poll`).
-fn quarantine(disk: &mut Controller, pci: &Pci) {
+fn quarantine(disk: &mut Controller, pci: &Pci, reason: &str) {
+    if !disk.failed {
+        let p = &disk.pci;
+        log!(
+            "l4h-root: disk {:02x}:{:02x}.{} ({}): quarantined until reboot ({})",
+            p.bus, p.dev, p.func, disk.kind_name(), reason
+        );
+    }
     disk.failed = true;
     let _ = disk.driver.as_ref().unwrap().comp.tcb.tcb_suspend();
     pci.disable(&disk.pci);
@@ -957,7 +1004,7 @@ fn flush_backlog(h: &mut Host, c: usize) {
 fn removed(h: &mut Host, c: usize, i: usize, quiet: bool) {
     let ctrl = &mut h.ctrls[c];
     if !quiet && !ctrl.failed {
-        quarantine(ctrl, &h.pci);
+        quarantine(ctrl, &h.pci, "drain failed");
     }
     if let Some(d) = ctrl.driver.as_ref() {
         let _ = d.comp.slot(blk::BLKD_SLOT_CLIENT_DONE + i as u64).delete();
@@ -1053,7 +1100,7 @@ fn complete(h: &mut Host, c: usize, op: BlkOp, w: host::mailbox::Reply) {
             let i = wire::reply::<reply::Reserve>(&w).unwrap_or(usize::MAX);
             if !ctrl.failed && (i >= blk::MAX_CLIENTS || ctrl.clients[i].is_some()) {
                 log!("l4h-root: disk {}: blkd refused a dom0 boot range: conflicting or excessive reservations", disk);
-                quarantine(ctrl, &h.pci);
+                quarantine(ctrl, &h.pci, "reserve refused");
             }
             let slot = (!ctrl.failed).then_some(i);
             ctrl.list_reservation(disk, window, read_only, slot);
@@ -1066,7 +1113,7 @@ fn complete(h: &mut Host, c: usize, op: BlkOp, w: host::mailbox::Reply) {
             let r = if wire::reply::<reply::Add>(&w).is_ok() {
                 Ok(OpResult::Disk { chan, kick })
             } else {
-                quarantine(ctrl, &h.pci);
+                quarantine(ctrl, &h.pci, "add failed");
                 Err(ctl::EIO)
             };
             crate::vmmgr::op_done(h, token, r);
@@ -1112,7 +1159,7 @@ fn complete(h: &mut Host, c: usize, op: BlkOp, w: host::mailbox::Reply) {
                 Ok(s) if kind == Provision::Discard && s == blk::STATUS_UNSUPP as u64 => Ok(OpResult::Vals(Default::default())),
                 // The device failed, or blkd did.
                 Ok(u64::MAX) | Err(wire::FAILED) => {
-                    quarantine(ctrl, &h.pci);
+                    quarantine(ctrl, &h.pci, "provision failed");
                     Err(ctl::EIO)
                 }
                 Ok(_) => Err(ctl::EIO),
