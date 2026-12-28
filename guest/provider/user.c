@@ -282,6 +282,16 @@ static int user_run(struct l4h_uctx *u, unsigned long *gp, int read_regs_on_inte
 		l4h_BUG_ON(err);
 	}
 	l4h_bind_sc(v, u);
+	/* Events already taken off the notification do not end the Recv that
+	 * runs u: an event that came with a fault (below), or one that a
+	 * spinlock wait took with interrupts off.  Linux delivers them when it
+	 * turns interrupts on, before it comes here.  A caller that keeps them
+	 * off between runs (FKI's foreign kernel) has no such point, and a
+	 * context that does not stop by itself then holds the vCPU for good:
+	 * its timer and IPIs are among the events not delivered.  Signal the
+	 * notification again, so that this run ends for them. */
+	if (__atomic_load_n(&v->ntfn_pending, __ATOMIC_ACQUIRE))
+		seL4_Signal(L4H_CPTR(L4H_SLOT_VCPU(v->id) + L4H_VCPU_IPI));
 
 	switch (u->state) {
 	case L4H_UCTX_FRESH:
