@@ -96,7 +96,7 @@ pub trait Driver {
     fn can_start(&self) -> bool;
     fn start(&mut self, tag: u64, unit: usize, op: u32, sector: u64, data: &[Seg]) -> Result<(), u32>;
     fn kick(&mut self);
-    fn reap(&mut self, done: &mut dyn FnMut(u64, u32));
+    fn reap(&mut self, done: &mut dyn FnMut(u64, u32)) -> bool;
 }
 #[path = "../host/l4h-blkd/src/ahci.rs"]
 mod ahci;

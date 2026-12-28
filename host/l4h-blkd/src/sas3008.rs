@@ -663,10 +663,11 @@ impl Driver for Sas3008 {
 
     fn kick(&mut self) {}
 
-    fn reap(&mut self, done: &mut dyn FnMut(u64, u32)) {
+    fn reap(&mut self, done: &mut dyn FnMut(u64, u32)) -> bool {
         let Some(ioc) = self.ioc.as_mut() else {
-            return;
+            return false;
         };
+        let mut any = false;
         let was_valid = !ioc.invalidated;
         while let Some(reply) = ioc.next() {
             if let Some(slot) = reply
@@ -680,6 +681,7 @@ impl Driver for Sas3008 {
                 } else {
                     blk::STATUS_IOERR
                 };
+                any = true;
                 done(tag, status);
             }
         }
@@ -689,6 +691,7 @@ impl Driver for Sas3008 {
                 self.id
             );
         }
+        any
     }
 }
 

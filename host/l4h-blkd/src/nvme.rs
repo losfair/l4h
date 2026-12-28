@@ -14,6 +14,9 @@ use l4h_virtio::{dma_fence, Dma, Mmio};
 use crate::{DevInfo, Driver, MAX_PIECES, MAX_REQUEST, Seg};
 
 mod namespaces;
+mod reset;
+
+use reset::{Request, ResetOps, ResetParams, ResetState};
 
 const PAGE: u64 = 4096;
 
@@ -144,13 +147,6 @@ impl Cq {
     }
 }
 
-#[derive(Clone, Copy, Default)]
-struct Request {
-    tag: u64,
-    pending: u32,
-    status: u32,
-}
-
 #[derive(Clone, Copy)]
 struct Namespace {
     id: u32,
@@ -167,12 +163,21 @@ struct Namespace {
 pub struct Nvme {
     id: u32,
     regs: Mmio,
+    cap: u64,
     io_errors: l4h_rt::ErrorLimit,
     bad_cid_errors: l4h_rt::ErrorLimit,
     asq: Sq,
     acq: Cq,
     sq: Sq,
     cq: Cq,
+    asq_pa: u64,
+    acq_pa: u64,
+    sq_pa: u64,
+    cq_pa: u64,
+    msix_table_va: usize,
+    msi_address: u64,
+    msi_data: u32,
+    cids: u16,
     last_sqhd: u16,
     last_sqid: u16,
     bad_cids: u64,
@@ -240,11 +245,14 @@ impl Nvme {
             panic!("nvme {:#x}: controller fatal status", id);
         }
         // MSI-X table entry 0 -> our interrupt, unmasked.
-        let msix = Mmio(cfg.msix_table.va as usize);
-        msix.w32(0, cfg.msi_address as u32);
-        msix.w32(4, (cfg.msi_address >> 32) as u32);
-        msix.w32(8, cfg.msi_data);
-        msix.w32(12, 0);
+        let msix_table_va = if cfg.msix_table.len == 0 { 0 } else { cfg.msix_table.va as usize };
+        if msix_table_va != 0 {
+            let msix = Mmio(msix_table_va);
+            msix.w32(0, cfg.msi_address as u32);
+            msix.w32(4, (cfg.msi_address >> 32) as u32);
+            msix.w32(8, cfg.msi_data);
+            msix.w32(12, 0);
+        }
 
         // CAP.MQES is zero-based: 0xffff means 65536 entries.
         let depth = (IO_DEPTH as u64).min((cap & 0xffff) + 1) as u16;
@@ -259,12 +267,21 @@ impl Nvme {
         let mut n = Nvme {
             id,
             regs,
+            cap,
             io_errors: l4h_rt::ErrorLimit::new(),
             bad_cid_errors: l4h_rt::ErrorLimit::new(),
             asq: Sq { va: asq_va, depth: ADMIN_DEPTH, tail: 0, doorbell: db(0) },
             acq: Cq { va: acq_va, depth: ADMIN_DEPTH, head: 0, phase: 1, doorbell: db(1) },
             sq: Sq { va: sq_va, depth, tail: 0, doorbell: db(2) },
             cq: Cq { va: cq_va, depth, head: 0, phase: 1, doorbell: db(3) },
+            asq_pa,
+            acq_pa,
+            sq_pa,
+            cq_pa,
+            msix_table_va,
+            msi_address: cfg.msi_address,
+            msi_data: cfg.msi_data,
+            cids: 0,
             last_sqhd: 0,
             last_sqid: 0,
             bad_cids: 0,
@@ -325,7 +342,8 @@ impl Nvme {
         n.cmd_pages = entries as u64 + 1;
         // One cid stays free: a full SQ has tail == head - 1.
         let cids = (depth as usize - 1).min(PRP_BYTES / n.prp_len);
-        for i in (0..cids as u16).rev() {
+        n.cids = cids as u16;
+        for i in (0..n.cids).rev() {
             let _ = n.free_cids.push(i);
         }
         // Every piece may start a command and end one cut short (it starts
@@ -653,8 +671,9 @@ impl Driver for Nvme {
         );
     }
 
-    fn reap(&mut self, done: &mut dyn FnMut(u64, u32)) {
+    fn reap(&mut self, done: &mut dyn FnMut(u64, u32)) -> bool {
         let mut any = false;
+        let mut any_valid = false;
         while let Some(cqe) = self.cq.pop() {
             any = true;
             let (cid, status) = (cqe.cid, cqe.status);
@@ -671,6 +690,7 @@ impl Driver for Nvme {
                 }
                 continue;
             }
+            any_valid = true;
             self.last_sqhd = cqe.sqhd;
             self.last_sqid = cqe.sqid;
             self.cid_busy[cid as usize] = false;
@@ -695,6 +715,119 @@ impl Driver for Nvme {
         if any {
             self.cq.ring();
         }
+        any_valid
+    }
+
+    fn reset(&mut self, ticks_per_sec: u64, done: &mut dyn FnMut(u64, u32)) -> Result<(), &'static str> {
+        let params = ResetParams {
+            cap: self.cap,
+            ticks_per_sec,
+            admin_depth: self.asq.depth,
+            io_depth: self.sq.depth,
+            asq_pa: self.asq_pa,
+            acq_pa: self.acq_pa,
+            sq_pa: self.sq_pa,
+            cq_pa: self.cq_pa,
+            cids: self.cids,
+            has_msix: self.msix_table_va != 0,
+            msi_address: self.msi_address,
+            msi_data: self.msi_data,
+        };
+        let mut hw = NvmeResetHw {
+            regs: self.regs,
+            asq: &mut self.asq,
+            acq: &mut self.acq,
+            sq: &mut self.sq,
+            cq: &mut self.cq,
+            msix_table_va: self.msix_table_va,
+        };
+        let mut state = ResetState {
+            cid_busy: &mut self.cid_busy,
+            free_cids: &mut self.free_cids,
+            cohort: &mut self.cohort,
+            cohort_progressed: &mut self.cohort_progressed,
+            last_sqhd: &mut self.last_sqhd,
+            last_sqid: &mut self.last_sqid,
+            reqs: &mut self.reqs,
+            free_reqs: &mut self.free_reqs,
+        };
+        let res = reset::run_reset(&mut hw, &params, &mut state, done);
+        match res {
+            Ok(()) => l4h_rt::info!("nvme {:#x}: in-place reset completed", self.id),
+            Err(e) => l4h_rt::log!("nvme {:#x}: in-place reset failed: {}", self.id, e),
+        }
+        res
+    }
+}
+
+struct NvmeResetHw<'a> {
+    regs: Mmio,
+    asq: &'a mut Sq,
+    acq: &'a mut Cq,
+    sq: &'a mut Sq,
+    cq: &'a mut Cq,
+    msix_table_va: usize,
+}
+
+impl ResetOps for NvmeResetHw<'_> {
+    fn r32(&self, reg: usize) -> u32 {
+        self.regs.r32(reg)
+    }
+
+    fn w32(&mut self, reg: usize, val: u32) {
+        self.regs.w32(reg, val);
+    }
+
+    fn w64(&mut self, reg: usize, val: u64) {
+        self.regs.w64(reg, val);
+    }
+
+    fn now(&mut self) -> u64 {
+        l4h_rt::host::ticks::now()
+    }
+
+    fn reset_queues(&mut self) {
+        unsafe {
+            core::ptr::write_bytes(self.asq.va as *mut u8, 0, 64 * self.asq.depth as usize);
+            core::ptr::write_bytes(self.acq.va as *mut u8, 0, 16 * self.acq.depth as usize);
+            core::ptr::write_bytes(self.sq.va as *mut u8, 0, 64 * self.sq.depth as usize);
+            core::ptr::write_bytes(self.cq.va as *mut u8, 0, 16 * self.cq.depth as usize);
+        }
+        dma_fence(Ordering::Release);
+        self.asq.tail = 0;
+        self.acq.head = 0;
+        self.acq.phase = 1;
+        self.sq.tail = 0;
+        self.cq.head = 0;
+        self.cq.phase = 1;
+    }
+
+    fn write_msix(&mut self, address: u64, data: u32) {
+        if self.msix_table_va != 0 {
+            let msix = Mmio(self.msix_table_va);
+            msix.w32(0, address as u32);
+            msix.w32(4, (address >> 32) as u32);
+            msix.w32(8, data);
+            msix.w32(12, 0);
+        }
+    }
+
+    fn admin_submit(&mut self, opcode: u8, prp1: u64, cdw10: u32, cdw11: u32) {
+        self.asq.push(&Cmd {
+            opcode,
+            cid: 0xffff,
+            prp1,
+            cdw10,
+            cdw11,
+            ..Default::default()
+        });
+        self.asq.ring();
+    }
+
+    fn admin_poll(&mut self) -> Option<u16> {
+        let cqe = self.acq.pop()?;
+        self.acq.ring();
+        Some(cqe.status)
     }
 }
 

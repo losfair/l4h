@@ -54,6 +54,17 @@ const _: () = assert!(blk::MAX_REQUEST_BYTES <= MAX_REQUEST && blk::STAGING_SIZE
 /// most (NVMe) does.
 const MAX_INFLIGHT: usize = 256;
 
+/// Maximum consecutive in-place resets without any real hardware completion
+/// before the controller is frozen.
+const MAX_CONSECUTIVE_RESETS: u32 = 3;
+
+/// Bounded poll budget for `remove()` and `provision_io()` when
+/// `ticks_per_sec == 0` or the monotonic clock is stalled (`now <= prev`).
+const STALL_POLL_LIMIT: u64 = 1_000_000;
+/// Single-slice poll budget for `remove()` under `ticks_per_sec == 0` or a
+/// stalled clock (1/5 of `STALL_POLL_LIMIT`, matching the 1 s / 5 s ratio).
+const SLICE_POLL_LIMIT: u64 = 200_000;
+
 #[derive(Clone, Copy)]
 pub struct DevInfo {
     /// In 512-byte sectors.
@@ -95,8 +106,10 @@ pub trait Driver {
     }
     /// Tell the device about started requests.
     fn kick(&mut self);
-    /// Report completed requests.
-    fn reap(&mut self, done: &mut dyn FnMut(u64, u32));
+    /// Report completed requests. Returns `true` if at least one valid hardware
+    /// completion was consumed (including partial completions of multi-command
+    /// requests).
+    fn reap(&mut self, done: &mut dyn FnMut(u64, u32)) -> bool;
     /// Record an interrupt delivery for diagnostics.
     fn note_irq(&mut self) {}
     /// Sample `(active, progressed)` for health monitoring, if the driver
@@ -104,6 +117,11 @@ pub trait Driver {
     fn health_sample(&mut self) -> Option<(bool, bool)> { None }
     /// Log controller diagnostic state on stall or timeout.
     fn dump_diagnostics(&self, _reason: &str, _pending_count: usize, _draining: usize, _reaped: u64) {}
+    /// Reset the controller in place and abort all in-flight requests once
+    /// DMA is confirmed stopped.
+    fn reset(&mut self, _ticks_per_sec: u64, _done: &mut dyn FnMut(u64, u32)) -> Result<(), &'static str> {
+        Err("unsupported")
+    }
 }
 
 /// The controller's driver.
@@ -254,6 +272,8 @@ struct Blkd {
     health: health::Watch,
     /// `reaped` at the last fallback health check (for non-cohort drivers).
     health_reaped: u64,
+    /// Consecutive in-place resets attempted without any real CQE progress.
+    consecutive_resets: u32,
 }
 
 /// A client's drain (`Blkd::remove`), which root asks for again until it
@@ -265,8 +285,8 @@ struct Drain {
     first: u64,
     /// Of those, how many were pending at the last look.
     left: usize,
-    /// Bounded-step stall watch for those requests.
-    watch: health::Watch,
+    /// Bounded-step stall watch for those requests (persists across slices).
+    watch: health::PollWatch,
 }
 
 /// What `Blkd::remove` says of a drain.
@@ -317,6 +337,26 @@ impl Client {
     }
 }
 
+/// Result of a single provisioning I/O operation.
+enum ProvisionResult {
+    /// Device completed or synchronously rejected the command with `blk::STATUS_*`.
+    Status(u32),
+    /// In-flight provisioning command was aborted by a successful in-place reset.
+    ResetAborted,
+    /// Controller failed and was frozen.
+    Failed,
+}
+
+impl ProvisionResult {
+    fn into_status_u64(self) -> u64 {
+        match self {
+            ProvisionResult::Status(s) => s as u64,
+            ProvisionResult::ResetAborted => blk::STATUS_IOERR as u64,
+            ProvisionResult::Failed => u64::MAX,
+        }
+    }
+}
+
 impl Blkd {
     fn notify_completions(&mut self) {
         for &i in &self.active {
@@ -329,7 +369,7 @@ impl Blkd {
     fn reap(&mut self) -> Option<u32> {
         let Blkd { drv, pending, clients, reaped, .. } = self;
         let mut provision = None;
-        drv.reap(&mut |tag, status| {
+        let progressed = drv.reap(&mut |tag, status| {
             *reaped = reaped.wrapping_add(1);
             if tag == u64::MAX {
                 // Provisioning is serialized by l4h-root. Keep its result
@@ -340,8 +380,54 @@ impl Blkd {
             }
             finish(&mut pending[..], &mut clients[..], (tag >> 1) as usize, status);
         });
+        if progressed {
+            self.consecutive_resets = 0;
+        }
         self.notify_completions();
         provision
+    }
+
+    fn try_reset(&mut self, reason: &str) -> Result<bool, &'static str> {
+        if self.failed {
+            return Err("already-failed");
+        }
+        if self.consecutive_resets >= MAX_CONSECUTIVE_RESETS {
+            self.failed = true;
+            self.drv.dump_diagnostics("reset-budget-exhausted", self.pending_count(), self.draining_count(), self.reaped);
+            l4h_rt::info!("blkd: reset budget exhausted ({}) after {}", MAX_CONSECUTIVE_RESETS, reason);
+            return Err("reset-budget-exhausted");
+        }
+        let ticks_per_sec = self.ticks_per_sec;
+        let mut aborted_provision = false;
+        let res = {
+            let Blkd { drv, pending, clients, .. } = self;
+            drv.reset(ticks_per_sec, &mut |tag, status| {
+                if tag == u64::MAX {
+                    aborted_provision = true;
+                    return;
+                }
+                finish(&mut pending[..], &mut clients[..], (tag >> 1) as usize, status);
+            })
+        };
+        match res {
+            Ok(()) => {
+                self.consecutive_resets += 1;
+                if let Some(c) = self.carry.take() {
+                    finish(&mut self.pending[..], &mut self.clients[..], c.t, blk::STATUS_IOERR);
+                }
+                self.notify_completions();
+                self.health.reset();
+                Ok(aborted_provision)
+            }
+            Err("unsupported") => Err("unsupported"),
+            Err(e) => {
+                self.consecutive_resets += 1;
+                self.failed = true;
+                self.drv.dump_diagnostics("reset-failed", self.pending_count(), self.draining_count(), self.reaped);
+                l4h_rt::info!("blkd: controller reset failed ({}): {}", reason, e);
+                Err(e)
+            }
+        }
     }
 
     /// Start the carried piece if the device has room: whether it did.
@@ -432,7 +518,9 @@ impl Blkd {
     }
 
     /// How long the device may complete nothing before it is given up.
-    fn stall_timeout(&self) -> u64 { 5u64.saturating_mul(self.ticks_per_sec) }
+    /// Always non-zero (`>= 5 * stall_cap`) so a zero `ticks_per_sec` never
+    /// triggers an immediate false timeout on the first observation.
+    fn stall_timeout(&self) -> u64 { 5u64.saturating_mul(self.ticks_per_sec).max(5) }
 
     /// Maximum elapsed ticks credited to one observation (bounds preemption
     /// and forward clock jumps).
@@ -443,7 +531,7 @@ impl Blkd {
     fn draining_count(&self) -> usize { self.drains.iter().flatten().count() }
 
     fn check_health(&mut self) {
-        if self.failed { return; }
+        if self.failed || self.ticks_per_sec == 0 { return; }
         let pending = self.pending_count();
         let (active, progressed) = match self.drv.health_sample() {
             Some(sample) => sample,
@@ -456,6 +544,7 @@ impl Blkd {
         let now = host::ticks::now();
         if self.health.observe(active, progressed, now, self.stall_cap(), self.stall_timeout()) {
             self.drv.dump_diagnostics("stall", pending, self.draining_count(), self.reaped);
+            let _ = self.try_reset("stall");
         }
     }
 
@@ -464,28 +553,32 @@ impl Blkd {
     /// stopped completing what it had.
     ///
     /// The client's channel is no longer read from the first call on; the
-    /// other clients are served meanwhile, and between the calls.  Polling
-    /// the hardware drains only submitted work; no controller reset
-    /// disrupts other clients.  The device is given up only when, for the
-    /// bound, it finishes none of the requests it had when the drain
-    /// began: a slow device gets the time those need, each of bounded
-    /// size.  What the other clients submit meanwhile is no progress, so
-    /// the drain ends.  One call lasts a slice at most: a drain that takes
-    /// long does not keep root's other requests waiting for all of it.
+    /// other clients are served meanwhile, and between the calls.  While the
+    /// device keeps making progress, polling drains only submitted work without
+    /// disrupting other clients.  If the device stalls past the bound on a
+    /// controller that supports in-place reset (NVMe), `remove` attempts a
+    /// synchronous controller reset that may span the controller's `CAP.TO`
+    /// wait window and aborts in-flight requests of all clients on the same
+    /// controller with `STATUS_IOERR`; if that clears the draining client,
+    /// `remove` returns `DRAINED` and the controller stays live, otherwise it
+    /// freezes fail-closed and returns `u64::MAX`.  One polling call lasts a
+    /// slice at most when no reset is needed, so a slow drain does not keep
+    /// root's other requests waiting for all of it.
     fn remove(&mut self, i: usize) -> u64 {
         if i >= self.clients.len() || self.failed { return u64::MAX; }
         let old = |b: &Blkd, first: u64| b.pending.iter().flatten().filter(|p| p.seq < first).count();
-        let (cap, timeout) = (self.stall_cap(), self.stall_timeout());
         let mut d = match self.drains[i] {
             Some(d) => d,
             None => {
-                let mut watch = health::Watch::new();
-                watch.observe(true, false, host::ticks::now(), cap, timeout);
+                let mut watch = health::PollWatch::new();
+                watch.start(host::ticks::now(), self.ticks_per_sec);
                 Drain { first: self.seq, left: old(self, self.seq), watch }
             }
         };
         self.drains[i] = Some(d);
-        let slice_start = host::ticks::now();
+        let mut slice_prev = host::ticks::now();
+        let mut slice_elapsed = 0u64;
+        let mut slice_stalled_polls = 0u64;
         while self.clients[i].as_ref().is_some_and(|c| c.outstanding != 0) {
             self.reap();
             self.submit();
@@ -498,16 +591,36 @@ impl Blkd {
                 d.left = still;
             }
             let now = host::ticks::now();
-            if d.watch.observe(true, progressed, now, cap, timeout) {
+            if d.watch.observe(progressed, now, self.ticks_per_sec, STALL_POLL_LIMIT) {
+                self.drv.dump_diagnostics("remove-timeout", self.pending_count(), self.draining_count(), self.reaped);
+                if self.try_reset("remove-timeout").is_ok()
+                    && !self.clients[i].as_ref().is_some_and(|c| c.outstanding != 0)
+                {
+                    break;
+                }
                 // Freeze the controller and keep drains[i] armed so submit()
                 // never accepts new work while root quarantines it.
                 self.failed = true;
                 self.drains[i] = Some(d);
-                self.drv.dump_diagnostics("remove-timeout", self.pending_count(), self.draining_count(), self.reaped);
                 return u64::MAX;
             }
             self.drains[i] = Some(d);
-            if now.saturating_sub(slice_start) > self.ticks_per_sec { return DRAINING; }
+            let slice_expired = if self.ticks_per_sec == 0 {
+                slice_stalled_polls = slice_stalled_polls.saturating_add(1);
+                slice_stalled_polls >= SLICE_POLL_LIMIT
+            } else {
+                let prev = slice_prev;
+                slice_prev = now;
+                if now > prev {
+                    slice_stalled_polls = 0;
+                    slice_elapsed = slice_elapsed.saturating_add(now.saturating_sub(prev).min(self.ticks_per_sec));
+                    slice_elapsed > self.ticks_per_sec
+                } else {
+                    slice_stalled_polls = slice_stalled_polls.saturating_add(1);
+                    slice_stalled_polls >= SLICE_POLL_LIMIT
+                }
+            };
+            if slice_expired { return DRAINING; }
             core::hint::spin_loop();
         }
         self.drains[i] = None;
@@ -524,7 +637,7 @@ impl Blkd {
         if dev.read_only { return Err(errno::EPERM); }
         if flush {
             return Ok(if dev.flush {
-                self.provision_io(|drv| drv.start(u64::MAX, unit, blk::OP_FLUSH, 0, &[]))
+                self.provision_io(|drv| drv.start(u64::MAX, unit, blk::OP_FLUSH, 0, &[])).into_status_u64()
             } else {
                 blk::STATUS_OK as u64
             });
@@ -532,7 +645,7 @@ impl Blkd {
         if len > blk::STAGING_SIZE || len % 512 != 0 { return Err(errno::EINVAL); }
         self.provision_window(unit, sector, (len / 512) as u64, dev.capacity)?;
         let data = [Seg { pa: cfg.dma_paddr + cfg.dma_size, len: len as u32 }];
-        Ok(self.provision_io(|drv| drv.start(u64::MAX, unit, blk::OP_WRITE, sector, &data)))
+        Ok(self.provision_io(|drv| drv.start(u64::MAX, unit, blk::OP_WRITE, sector, &data)).into_status_u64())
     }
 
     fn provision_window(&self, unit: usize, sector: u64, sectors: u64, capacity: u64) -> Result<(), Errno> {
@@ -550,7 +663,7 @@ impl Blkd {
         let mut offset = 0;
         while offset < sectors {
             let count = (sectors - offset).min(max) as u32;
-            let status = self.provision_io(|drv| drv.start_discard(u64::MAX, unit, sector + offset, count));
+            let status = self.provision_io(|drv| drv.start_discard(u64::MAX, unit, sector + offset, count)).into_status_u64();
             if status != blk::STATUS_OK as u64 { return Ok(status); }
             offset += u64::from(count);
             self.submit();
@@ -580,22 +693,25 @@ impl Blkd {
             let max = if self.no_write_zeroes[unit] { 0 } else {
                 u64::from(self.drv.write_zeroes_max(unit)).min(blk::ZERO_REQUEST_SECTORS) & !7
             };
-            let (count, status) = if max != 0 {
+            let (count, res) = if max != 0 {
                 let count = left.min(max);
-                let status = self.provision_io(|drv| drv.start_write_zeroes(u64::MAX, unit, at, count as u32));
-                if status != blk::STATUS_OK as u64 && status != u64::MAX {
-                    // The device would not (it may say it can and refuse the
-                    // command): zeros are written instead, from now on.
-                    l4h_rt::info!("blkd: unit {}: write zeroes failed (status {}): writing zeros instead", unit, status);
-                    self.no_write_zeroes[unit] = true;
-                    continue;
+                let res = self.provision_io(|drv| drv.start_write_zeroes(u64::MAX, unit, at, count as u32));
+                match res {
+                    ProvisionResult::Status(status) if status != blk::STATUS_OK => {
+                        // The device would not (it may say it can and refuse the
+                        // command): zeros are written instead, from now on.
+                        l4h_rt::info!("blkd: unit {}: write zeroes failed (status {}): writing zeros instead", unit, status);
+                        self.no_write_zeroes[unit] = true;
+                        continue;
+                    }
+                    other => (count, other),
                 }
-                (count, status)
             } else {
                 let count = left.min((blk::STAGING_SIZE / 512) as u64);
                 let data = [Seg { pa: staging, len: (count * 512) as u32 }];
                 (count, self.provision_io(|drv| drv.start(u64::MAX, unit, blk::OP_WRITE, at, &data)))
             };
+            let status = res.into_status_u64();
             if status != blk::STATUS_OK as u64 { return Ok((status, done)); }
             done += count;
             self.submit();
@@ -604,36 +720,43 @@ impl Blkd {
         Ok((blk::STATUS_OK as u64, done))
     }
 
-    fn provision_io(&mut self, start: impl FnOnce(&mut dyn Driver) -> Result<(), u32>) -> u64 {
-        if self.failed { return u64::MAX; }
+    fn provision_io(&mut self, start: impl FnOnce(&mut dyn Driver) -> Result<(), u32>) -> ProvisionResult {
+        if self.failed { return ProvisionResult::Failed; }
         // The device is given up only when it completes nothing for the
         // bound. No new client requests are started while this waits.
-        let (cap, timeout) = (self.stall_cap(), self.stall_timeout());
         let mut seen = self.reaped;
-        let mut watch = health::Watch::new();
-        watch.observe(true, false, host::ticks::now(), cap, timeout);
+        let mut watch = health::PollWatch::new();
+        watch.start(host::ticks::now(), self.ticks_per_sec);
         while !self.drv.can_start() {
             self.reap();
             if self.drv.can_start() { break; }
             let progressed = self.reaped != seen;
             if progressed { seen = self.reaped; }
-            if watch.observe(true, progressed, host::ticks::now(), cap, timeout) {
-                self.failed = true;
+            if watch.observe(progressed, host::ticks::now(), self.ticks_per_sec, STALL_POLL_LIMIT) {
                 self.drv.dump_diagnostics("provision-timeout", self.pending_count(), self.draining_count(), self.reaped);
-                return u64::MAX;
+                if self.try_reset("provision-timeout").is_ok() && self.drv.can_start() {
+                    seen = self.reaped;
+                    watch.start(host::ticks::now(), self.ticks_per_sec);
+                    break;
+                }
+                self.failed = true;
+                return ProvisionResult::Failed;
             }
             core::hint::spin_loop();
         }
-        if let Err(status) = start(&mut *self.drv) { return status as u64; }
+        if let Err(status) = start(&mut *self.drv) { return ProvisionResult::Status(status); }
         self.drv.kick();
         loop {
-            if let Some(status) = self.reap() { return status as u64; }
+            if let Some(status) = self.reap() { return ProvisionResult::Status(status); }
             let progressed = self.reaped != seen;
             if progressed { seen = self.reaped; }
-            if watch.observe(true, progressed, host::ticks::now(), cap, timeout) {
-                self.failed = true;
+            if watch.observe(progressed, host::ticks::now(), self.ticks_per_sec, STALL_POLL_LIMIT) {
                 self.drv.dump_diagnostics("provision-timeout", self.pending_count(), self.draining_count(), self.reaped);
-                return u64::MAX;
+                if self.try_reset("provision-timeout") == Ok(true) {
+                    return ProvisionResult::ResetAborted;
+                }
+                self.failed = true;
+                return ProvisionResult::Failed;
             }
             core::hint::spin_loop();
         }
@@ -683,6 +806,9 @@ struct Requests<'a> {
 impl blk::call::Server for Requests<'_> {
     fn add(&mut self, _: blk::Sender, i: usize, unit: usize, dom0: bool, n: usize) -> Result<(), Errno> {
         let b = &mut *self.b;
+        if b.failed {
+            return Err(host::wire::FAILED);
+        }
         if i >= blk::MAX_CLIENTS || b.clients[i].is_some() || unit >= b.dev.len() || n > blk::MAX_EXTENTS {
             return Err(errno::EINVAL);
         }
@@ -755,6 +881,9 @@ impl blk::call::Server for Requests<'_> {
     }
 
     fn reserve(&mut self, _: blk::Sender, unit: usize, start: u64, sectors: u64, read_only: bool) -> Result<usize, Errno> {
+        if self.b.failed {
+            return Err(host::wire::FAILED);
+        }
         // Boot ranges may lie beyond an unknown or unaligned capacity:
         // they keep sectors from others, never address them.
         match blk::DiskWindow::new(start, sectors, u64::MAX & !7) {
@@ -769,6 +898,9 @@ impl blk::call::Server for Requests<'_> {
 
     fn check(&mut self, _: blk::Sender, unit: usize, start: u64, sectors: u64, read_only: bool, dom0: bool, n: usize)
         -> Result<blk::Checked, Errno> {
+        if self.b.failed {
+            return Err(host::wire::FAILED);
+        }
         let (slot, vol, read_only) = self.b.check(self.cfg, unit, start, sectors, n, read_only, dom0, None, self.order, self.extents)?;
         Ok(blk::Checked { slot, sectors: vol.sectors(), read_only })
     }
@@ -817,7 +949,7 @@ fn main(info: &'static Info) -> ! {
         carry: None,
         drv, dev, next: 0, ticks_per_sec: info.header().tsc_hz,
         seq: 0, reaped: 0, drains: [None; blk::MAX_CLIENTS], no_write_zeroes: [false; blk::MAX_UNITS],
-        failed: false, health: health::Watch::new(), health_reaped: 0,
+        failed: false, health: health::Watch::new(), health_reaped: 0, consecutive_resets: 0,
     };
     // The only references to the scratch table.
     let scratch_order = unsafe { &mut *addr_of_mut!(SCRATCH_ORDER) };

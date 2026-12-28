@@ -63,6 +63,75 @@ impl Watch {
     }
 }
 
+/// Bounded poll-loop stall detector combining virtual-clock `Watch` with a
+/// poll-count fallback for `ticks_per_sec == 0` or a stalled/frozen clock
+/// (`now <= prev`).
+#[derive(Clone, Copy, Default)]
+pub struct PollWatch {
+    watch: Watch,
+    last_clock: Option<u64>,
+    stalled_polls: u64,
+}
+
+impl PollWatch {
+    pub const fn new() -> Self {
+        Self { watch: Watch::new(), last_clock: None, stalled_polls: 0 }
+    }
+
+    /// Initialize the baseline clock reading without counting a poll.
+    pub fn start(&mut self, now: u64, ticks_per_sec: u64) {
+        self.watch.reset();
+        self.stalled_polls = 0;
+        if ticks_per_sec != 0 {
+            self.last_clock = Some(now);
+            let cap = ticks_per_sec;
+            let timeout = 5u64.saturating_mul(ticks_per_sec);
+            self.watch.observe(true, false, now, cap, timeout);
+        } else {
+            self.last_clock = None;
+        }
+    }
+
+    /// Observe one poll iteration. Returns `true` when the stall bound is
+    /// reached (by virtual clock or by no-progress/stalled-clock poll limit).
+    pub fn observe(
+        &mut self,
+        progressed: bool,
+        now: u64,
+        ticks_per_sec: u64,
+        poll_limit: u64,
+    ) -> bool {
+        let poll_limit = poll_limit.max(1);
+        if ticks_per_sec == 0 {
+            if progressed {
+                self.stalled_polls = 0;
+                return false;
+            }
+            self.stalled_polls = self.stalled_polls.saturating_add(1);
+            return self.stalled_polls >= poll_limit;
+        }
+        if progressed {
+            self.stalled_polls = 0;
+            self.last_clock = Some(now);
+        } else if let Some(prev) = self.last_clock {
+            self.last_clock = Some(now);
+            if now > prev {
+                self.stalled_polls = 0;
+            } else {
+                self.stalled_polls = self.stalled_polls.saturating_add(1);
+                if self.stalled_polls >= poll_limit {
+                    return true;
+                }
+            }
+        } else {
+            self.last_clock = Some(now);
+        }
+        let cap = ticks_per_sec;
+        let timeout = 5u64.saturating_mul(ticks_per_sec);
+        self.watch.observe(true, progressed, now, cap, timeout)
+    }
+}
+
 /// Fixed 128-byte bitmap of a snapshotted cohort of in-flight command IDs.
 ///
 /// When empty, `snapshot` records all currently busy CIDs. Valid completions

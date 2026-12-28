@@ -667,7 +667,8 @@ impl Driver for VirtioScsi {
         }
     }
 
-    fn reap(&mut self, done: &mut dyn FnMut(u64, u32)) {
+    fn reap(&mut self, done: &mut dyn FnMut(u64, u32)) -> bool {
+        let mut any = false;
         let mut resubmitted = false;
         for q in 0..self.vqs.len() {
             while let Some((head, _len)) = self.vqs[q].pop_used() {
@@ -693,6 +694,7 @@ impl Driver for VirtioScsi {
                     continue;
                 }
                 slot.busy = false;
+                any = true;
                 let r = slot.req as usize;
                 let status = match (o.response, o.status) {
                     (S_OK, GOOD) if o.residual == 0 => blk::STATUS_OK,
@@ -721,5 +723,6 @@ impl Driver for VirtioScsi {
             }
         }
         if resubmitted { self.kick(); }
+        any
     }
 }

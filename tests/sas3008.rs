@@ -39,7 +39,7 @@ pub trait Driver {
         data: &[Seg],
     ) -> Result<(), u32>;
     fn kick(&mut self);
-    fn reap(&mut self, done: &mut dyn FnMut(u64, u32));
+    fn reap(&mut self, done: &mut dyn FnMut(u64, u32)) -> bool;
 }
 
 #[path = "../host/l4h-blkd/src/sas3008.rs"]

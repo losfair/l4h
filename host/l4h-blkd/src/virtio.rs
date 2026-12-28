@@ -250,13 +250,15 @@ impl Driver for VirtioBlk {
         }
     }
 
-    fn reap(&mut self, done: &mut dyn FnMut(u64, u32)) {
+    fn reap(&mut self, done: &mut dyn FnMut(u64, u32)) -> bool {
+        let mut any = false;
         while let Some((id, _len)) = self.vq.pop_used() {
             let Some(slot) = self.slots.get_mut(id as usize) else { continue };
             if !slot.busy {
                 continue;
             }
             slot.busy = false;
+            any = true;
             let status = match Mmio(slot.hdr_va).r8(16) {
                 0 => blk::STATUS_OK,
                 2 => blk::STATUS_UNSUPP,
@@ -266,5 +268,6 @@ impl Driver for VirtioBlk {
             // Only busy slots come back, so there is room.
             let _ = self.free.push(id as u16);
         }
+        any
     }
 }

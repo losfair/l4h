@@ -635,7 +635,8 @@ impl Driver for Ahci {
         }
     }
 
-    fn reap(&mut self, done: &mut dyn FnMut(u64, u32)) {
+    fn reap(&mut self, done: &mut dyn FnMut(u64, u32)) -> bool {
+        let mut any = false;
         for u in 0..self.ports.len() {
             if self.ports[u].failed {
                 continue;
@@ -663,11 +664,13 @@ impl Driver for Ahci {
                 p.exclusive = false;
             }
             for &index in &finished {
+                any = true;
                 self.complete(index as usize, blk::STATUS_OK, done);
             }
         }
         // A port may have gained command slots without a new client kick.
         self.kick();
+        any
     }
 }
 
