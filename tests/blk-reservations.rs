@@ -22,7 +22,7 @@ struct Driver { comp: Component }
 pub struct Controller {
     clients: Vec<Option<Attachment>>, driver: Option<Driver>, failed: bool, dom: Domain,
 }
-fn quarantine(c: &mut Controller, _: &Pci) { c.failed = true; }
+fn quarantine(c: &mut Controller, _: &Pci, _: &str) { c.failed = true; }
 pub struct Host { ctrls: Vec<Controller>, pci: Pci, iommu: Iommu, released: Vec<(Option<usize>, bool)> }
 mod vmmgr {
     /// What a deleted guest's memory waits for: a disk's removal, and
@@ -196,4 +196,29 @@ fn only_dom0_claims_a_boot_range_and_only_as_it_was_reserved() {
     let mut plain = reservation();
     plain.reserved = false;
     assert!(!plain.claimed_by(true, disk, window));
+}
+
+#[test]
+fn nvme_tick_throttle_handles_regressions_and_u64_max() {
+    const PERIOD: u64 = 1_000;
+    let cases = [
+        // (now, expected_kick, expected_last)
+        (10_000, true, 10_000),            // first call kicks
+        (10_500, false, 10_000),           // below period: skip
+        (10_999, false, 10_000),           // just below period: skip
+        (11_000, true, 11_000),            // exact period: kick
+        (8_000, false, 8_000),             // backward step > period: reset baseline, no kick
+        (7_000, false, 7_000),             // consecutive backward step: still no kick
+        (7_999, false, 7_000),             // below period from new baseline: skip
+        (8_000, true, 8_000),              // full period from new baseline: kick
+        (u64::MAX - 10, true, u64::MAX - 10),  // near u64::MAX: kick once
+        (u64::MAX - 5, false, u64::MAX - 10),  // no saturation storm
+        (u64::MAX, false, u64::MAX - 10),      // still within period at u64::MAX
+    ];
+    let mut last = None;
+    for (idx, &(now, expect_kick, expect_last)) in cases.iter().enumerate() {
+        let kicked = kick_due(&mut last, now, PERIOD);
+        assert_eq!(kicked, expect_kick, "case {idx}: kick mismatch at now={now}");
+        assert_eq!(last, Some(expect_last), "case {idx}: baseline mismatch at now={now}");
+    }
 }

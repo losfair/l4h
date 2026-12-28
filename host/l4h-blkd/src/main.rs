@@ -13,6 +13,7 @@
 #![no_main]
 
 mod ahci;
+mod health;
 mod nvme;
 mod sas3008;
 mod scsi;
@@ -96,6 +97,13 @@ pub trait Driver {
     fn kick(&mut self);
     /// Report completed requests.
     fn reap(&mut self, done: &mut dyn FnMut(u64, u32));
+    /// Record an interrupt delivery for diagnostics.
+    fn note_irq(&mut self) {}
+    /// Sample `(active, progressed)` for health monitoring, if the driver
+    /// tracks per-command progress (such as NVMe CID cohorts).
+    fn health_sample(&mut self) -> Option<(bool, bool)> { None }
+    /// Log controller diagnostic state on stall or timeout.
+    fn dump_diagnostics(&self, _reason: &str, _pending_count: usize, _draining: usize, _reaped: u64) {}
 }
 
 /// The controller's driver.
@@ -239,6 +247,13 @@ struct Blkd {
     drains: [Option<Drain>; blk::MAX_CLIENTS],
     /// Units whose write-zeroes failed once: zeroed by writing zeros since.
     no_write_zeroes: [bool; blk::MAX_UNITS],
+    /// Controller failed a drain or provisioning timeout: frozen so no new
+    /// client or provisioning requests are submitted until root quarantines it.
+    failed: bool,
+    /// Periodic stall detector for in-flight I/O.
+    health: health::Watch,
+    /// `reaped` at the last fallback health check (for non-cohort drivers).
+    health_reaped: u64,
 }
 
 /// A client's drain (`Blkd::remove`), which root asks for again until it
@@ -248,10 +263,10 @@ struct Drain {
     /// Blkd::seq when it began: requests below it are the ones the device
     /// had then.
     first: u64,
-    /// Of those, how many were pending at the last look, and when the
-    /// device is given up if no more of them complete.
+    /// Of those, how many were pending at the last look.
     left: usize,
-    end: u64,
+    /// Bounded-step stall watch for those requests.
+    watch: health::Watch,
 }
 
 /// What `Blkd::remove` says of a drain.
@@ -348,6 +363,7 @@ impl Blkd {
     }
 
     fn submit(&mut self) {
+        if self.failed { return; }
         let mut groups = [Piece::default(), Piece::default()];
         let mut started = self.start_carry();
         // Bounded work per client and round-robin starting point. A busy
@@ -416,22 +432,32 @@ impl Blkd {
     }
 
     /// How long the device may complete nothing before it is given up.
-    fn deadline(&self) -> u64 { host::ticks::now().saturating_add(5u64.saturating_mul(self.ticks_per_sec)) }
+    fn stall_timeout(&self) -> u64 { 5u64.saturating_mul(self.ticks_per_sec) }
 
-    /// Whether the device has stopped: it has completed nothing since
-    /// `seen` completions (brought up to date), and `end` has passed.  A
-    /// completion moves `end` on.
-    fn stopped(&self, seen: &mut u64, end: &mut u64) -> bool {
-        if self.reaped != *seen {
-            (*seen, *end) = (self.reaped, self.deadline());
-            return false;
+    /// Maximum elapsed ticks credited to one observation (bounds preemption
+    /// and forward clock jumps).
+    fn stall_cap(&self) -> u64 { self.ticks_per_sec.max(1) }
+
+    fn pending_count(&self) -> usize { self.pending.iter().flatten().count() }
+
+    fn draining_count(&self) -> usize { self.drains.iter().flatten().count() }
+
+    fn check_health(&mut self) {
+        if self.failed { return; }
+        let pending = self.pending_count();
+        let (active, progressed) = match self.drv.health_sample() {
+            Some(sample) => sample,
+            None => {
+                let progressed = self.reaped != self.health_reaped;
+                self.health_reaped = self.reaped;
+                (pending > 0, progressed)
+            }
+        };
+        let now = host::ticks::now();
+        if self.health.observe(active, progressed, now, self.stall_cap(), self.stall_timeout()) {
+            self.drv.dump_diagnostics("stall", pending, self.draining_count(), self.reaped);
         }
-        host::ticks::now() > *end
     }
-
-    /// How long one `remove` drains before it answers root, which has
-    /// other requests for this blkd in the ring behind it.
-    fn slice(&self) -> u64 { host::ticks::now().saturating_add(self.ticks_per_sec) }
 
     /// Drain client `i` and forget it: DRAINED; DRAINING if a slice was
     /// not enough, and root is to ask again; or u64::MAX if the device
@@ -447,27 +473,41 @@ impl Blkd {
     /// the drain ends.  One call lasts a slice at most: a drain that takes
     /// long does not keep root's other requests waiting for all of it.
     fn remove(&mut self, i: usize) -> u64 {
-        if i >= self.clients.len() { return u64::MAX; }
+        if i >= self.clients.len() || self.failed { return u64::MAX; }
         let old = |b: &Blkd, first: u64| b.pending.iter().flatten().filter(|p| p.seq < first).count();
+        let (cap, timeout) = (self.stall_cap(), self.stall_timeout());
         let mut d = match self.drains[i] {
             Some(d) => d,
-            None => Drain { first: self.seq, left: old(self, self.seq), end: self.deadline() },
+            None => {
+                let mut watch = health::Watch::new();
+                watch.observe(true, false, host::ticks::now(), cap, timeout);
+                Drain { first: self.seq, left: old(self, self.seq), watch }
+            }
         };
         self.drains[i] = Some(d);
-        let slice = self.slice();
+        let slice_start = host::ticks::now();
         while self.clients[i].as_ref().is_some_and(|c| c.outstanding != 0) {
             self.reap();
             self.submit();
-            let (still, now) = (old(self, d.first), host::ticks::now());
-            if still < d.left {
-                (d.left, d.end) = (still, self.deadline());
-            } else if now > d.end {
-                // Root quarantines the controller: nothing is left to drain.
-                self.drains[i] = None;
+            if !self.clients[i].as_ref().is_some_and(|c| c.outstanding != 0) {
+                break;
+            }
+            let still = old(self, d.first);
+            let progressed = still < d.left;
+            if progressed {
+                d.left = still;
+            }
+            let now = host::ticks::now();
+            if d.watch.observe(true, progressed, now, cap, timeout) {
+                // Freeze the controller and keep drains[i] armed so submit()
+                // never accepts new work while root quarantines it.
+                self.failed = true;
+                self.drains[i] = Some(d);
+                self.drv.dump_diagnostics("remove-timeout", self.pending_count(), self.draining_count(), self.reaped);
                 return u64::MAX;
             }
             self.drains[i] = Some(d);
-            if now > slice { return DRAINING; }
+            if now.saturating_sub(slice_start) > self.ticks_per_sec { return DRAINING; }
             core::hint::spin_loop();
         }
         self.drains[i] = None;
@@ -479,6 +519,7 @@ impl Blkd {
     /// A blk::STATUS_* (u64::MAX: the device failed), or the errno the
     /// range is refused with.
     fn provision(&mut self, cfg: &BlkdConfig, unit: usize, sector: u64, len: usize, flush: bool) -> Result<u64, Errno> {
+        if self.failed { return Ok(u64::MAX); }
         let Some(&dev) = self.dev.get(unit) else { return Ok(u64::MAX) };
         if dev.read_only { return Err(errno::EPERM); }
         if flush {
@@ -499,6 +540,7 @@ impl Blkd {
     }
 
     fn discard(&mut self, unit: usize, sector: u64, sectors: u64) -> Result<u64, Errno> {
+        if self.failed { return Ok(u64::MAX); }
         let Some(&dev) = self.dev.get(unit) else { return Ok(u64::MAX) };
         // Check the whole range before the device can discard any of it.
         self.provision_window(unit, sector, sectors, dev.capacity)?;
@@ -521,6 +563,7 @@ impl Blkd {
     /// or the errno the range is refused with.  Staging holds zeros (root
     /// filled it for this request).
     fn zero(&mut self, cfg: &BlkdConfig, unit: usize, sector: u64, sectors: u64) -> Result<(u64, u64), Errno> {
+        if self.failed { return Ok((u64::MAX, 0)); }
         let Some(&dev) = self.dev.get(unit) else { return Ok((u64::MAX, 0)) };
         if sectors == 0 || sectors > blk::ZERO_MAX_SECTORS || sector % 8 != 0 || sectors % 8 != 0 {
             return Err(errno::EINVAL);
@@ -562,18 +605,36 @@ impl Blkd {
     }
 
     fn provision_io(&mut self, start: impl FnOnce(&mut dyn Driver) -> Result<(), u32>) -> u64 {
+        if self.failed { return u64::MAX; }
         // The device is given up only when it completes nothing for the
         // bound. No new client requests are started while this waits.
-        let (mut seen, mut end) = (self.reaped, self.deadline());
+        let (cap, timeout) = (self.stall_cap(), self.stall_timeout());
+        let mut seen = self.reaped;
+        let mut watch = health::Watch::new();
+        watch.observe(true, false, host::ticks::now(), cap, timeout);
         while !self.drv.can_start() {
             self.reap();
-            if self.stopped(&mut seen, &mut end) { return u64::MAX; }
+            if self.drv.can_start() { break; }
+            let progressed = self.reaped != seen;
+            if progressed { seen = self.reaped; }
+            if watch.observe(true, progressed, host::ticks::now(), cap, timeout) {
+                self.failed = true;
+                self.drv.dump_diagnostics("provision-timeout", self.pending_count(), self.draining_count(), self.reaped);
+                return u64::MAX;
+            }
+            core::hint::spin_loop();
         }
         if let Err(status) = start(&mut *self.drv) { return status as u64; }
         self.drv.kick();
         loop {
             if let Some(status) = self.reap() { return status as u64; }
-            if self.stopped(&mut seen, &mut end) { return u64::MAX; }
+            let progressed = self.reaped != seen;
+            if progressed { seen = self.reaped; }
+            if watch.observe(true, progressed, host::ticks::now(), cap, timeout) {
+                self.failed = true;
+                self.drv.dump_diagnostics("provision-timeout", self.pending_count(), self.draining_count(), self.reaped);
+                return u64::MAX;
+            }
             core::hint::spin_loop();
         }
     }
@@ -756,6 +817,7 @@ fn main(info: &'static Info) -> ! {
         carry: None,
         drv, dev, next: 0, ticks_per_sec: info.header().tsc_hz,
         seq: 0, reaped: 0, drains: [None; blk::MAX_CLIENTS], no_write_zeroes: [false; blk::MAX_UNITS],
+        failed: false, health: health::Watch::new(), health_reaped: 0,
     };
     // The only references to the scratch table.
     let scratch_order = unsafe { &mut *addr_of_mut!(SCRATCH_ORDER) };
@@ -778,13 +840,21 @@ fn main(info: &'static Info) -> ! {
     l4h_rt::mailbox::signal();
     let mut badge = ntfn.wait().1;
     loop {
-        if badge & host::badges::blkd::IRQ != 0 && cfg.msix_table.len == 0 && cfg.isr.len > 0 {
-            // Read Virtio PCI ISR byte to deassert level-triggered INTx before reaping and acking.
-            let _ = l4h_virtio::Mmio(cfg.isr.va as usize).r8(0);
+        if badge & host::badges::blkd::IRQ != 0 {
+            b.drv.note_irq();
+            if cfg.msix_table.len == 0 && cfg.isr.len > 0 {
+                // Read Virtio PCI ISR byte to deassert level-triggered INTx before reaping and acking.
+                let _ = l4h_virtio::Mmio(cfg.isr.va as usize).r8(0);
+            }
         }
         b.reap();
         b.submit();
-        if badge & host::badges::blkd::IRQ != 0 { irq.irq_handler_ack().expect("blkd IRQ ack"); }
+        if badge & host::badges::blkd::IRQ != 0 {
+            irq.irq_handler_ack().expect("blkd IRQ ack");
+            b.reap();
+            b.submit();
+        }
+        b.check_health();
         // Root's requests (host::mailbox), even if their signal was
         // coalesced.
         let answered = l4h_rt::mailbox::serve(|label, args, out| {

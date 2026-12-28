@@ -1168,6 +1168,7 @@ impl l4h_ipc::Server for Root<'_> {
             channel::tick(h);
             trustd::tick(h);
             nicd::tick(h);
+            blkd::tick(h);
             h.iommu.poll();
             if h.cfg.watchdog_secs != 0 && rdtsc() >= self.next_watchdog {
                 watchdog_dump(h);

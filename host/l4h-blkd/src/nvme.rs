@@ -110,25 +110,36 @@ impl Sq {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Cqe {
+    cid: u16,
+    status: u16,
+    sqhd: u16,
+    sqid: u16,
+}
+
 impl Cq {
-    /// Next completion: (command id, status code; 0 = success).
-    fn pop(&mut self) -> Option<(u16, u16)> {
+    /// Next completion.
+    fn pop(&mut self) -> Option<Cqe> {
         let e = Mmio(self.va + 16 * self.head as usize);
         let st = e.r16(14);
         if st & 1 != self.phase {
             return None;
         }
         dma_fence(Ordering::Acquire);
+        let sqhd = e.r16(8);
+        let sqid = e.r16(10);
         let cid = e.r16(12);
         self.head += 1;
         if self.head == self.depth {
             self.head = 0;
             self.phase ^= 1;
         }
-        Some((cid, st >> 1))
+        Some(Cqe { cid, status: st >> 1, sqhd, sqid })
     }
 
     fn ring(&self) {
+        dma_fence(Ordering::SeqCst);
         self.doorbell.w32(0, self.head as u32);
     }
 }
@@ -155,11 +166,20 @@ struct Namespace {
 
 pub struct Nvme {
     id: u32,
+    regs: Mmio,
     io_errors: l4h_rt::ErrorLimit,
+    bad_cid_errors: l4h_rt::ErrorLimit,
     asq: Sq,
     acq: Cq,
     sq: Sq,
     cq: Cq,
+    last_sqhd: u16,
+    last_sqid: u16,
+    bad_cids: u64,
+    irq_count: u64,
+    kick_count: u64,
+    cohort: crate::health::Cohort,
+    cohort_progressed: bool,
     ident: (usize, u64),
     /// Per command id (below the queue depth): the request it belongs to,
     /// whether the device has it.  Its PRP list is at `prp` + id * prp_len.
@@ -238,11 +258,20 @@ impl Nvme {
         }
         let mut n = Nvme {
             id,
+            regs,
             io_errors: l4h_rt::ErrorLimit::new(),
+            bad_cid_errors: l4h_rt::ErrorLimit::new(),
             asq: Sq { va: asq_va, depth: ADMIN_DEPTH, tail: 0, doorbell: db(0) },
             acq: Cq { va: acq_va, depth: ADMIN_DEPTH, head: 0, phase: 1, doorbell: db(1) },
             sq: Sq { va: sq_va, depth, tail: 0, doorbell: db(2) },
             cq: Cq { va: cq_va, depth, head: 0, phase: 1, doorbell: db(3) },
+            last_sqhd: 0,
+            last_sqid: 0,
+            bad_cids: 0,
+            irq_count: 0,
+            kick_count: 0,
+            cohort: crate::health::Cohort::new(),
+            cohort_progressed: false,
             ident,
             cmd_req: [0; IO_DEPTH as usize],
             cid_busy: [false; IO_DEPTH as usize],
@@ -380,7 +409,7 @@ impl Nvme {
             res.is_some()
         });
         self.acq.ring();
-        res.unwrap().1
+        res.unwrap().status
     }
 
     /// Issue one I/O command for `pieces` (PRP-compatible) at `lba`.
@@ -577,20 +606,77 @@ impl Driver for Nvme {
     }
 
     fn kick(&mut self) {
+        self.kick_count = self.kick_count.wrapping_add(1);
         self.sq.ring();
+    }
+
+    fn note_irq(&mut self) {
+        self.irq_count = self.irq_count.wrapping_add(1);
+    }
+
+    fn health_sample(&mut self) -> Option<(bool, bool)> {
+        let progressed = core::mem::take(&mut self.cohort_progressed);
+        if self.cohort.is_empty() {
+            self.cohort.snapshot(&self.cid_busy);
+        }
+        Some((!self.cohort.is_empty(), progressed))
+    }
+
+    fn dump_diagnostics(&self, reason: &str, pending_count: usize, draining: usize, reaped: u64) {
+        let csts = self.regs.r32(REG_CSTS);
+        let cc = self.regs.r32(REG_CC);
+        let cap = self.regs.r64(REG_CAP);
+        let busy_cids = self.cid_busy.iter().filter(|&&b| b).count();
+        l4h_rt::log!(
+            "nvme {:#x}: diag({}) CSTS={:#x} CC={:#x} CAP={:#x} depth={} sq.tail={} sqhd={}/{} cq.head={} cq.phase={} busy_cids={} free_cids={} free_reqs={} cohort_left={} bad_cids={} irqs={} kicks={} pending={} draining={} reaped={}",
+            self.id,
+            reason,
+            csts,
+            cc,
+            cap,
+            self.sq.depth,
+            self.sq.tail,
+            self.last_sqhd,
+            self.last_sqid,
+            self.cq.head,
+            self.cq.phase,
+            busy_cids,
+            self.free_cids.len(),
+            self.free_reqs.len(),
+            self.cohort.remaining(),
+            self.bad_cids,
+            self.irq_count,
+            self.kick_count,
+            pending_count,
+            draining,
+            reaped,
+        );
     }
 
     fn reap(&mut self, done: &mut dyn FnMut(u64, u32)) {
         let mut any = false;
-        while let Some((cid, status)) = self.cq.pop() {
+        while let Some(cqe) = self.cq.pop() {
             any = true;
+            let (cid, status) = (cqe.cid, cqe.status);
             // Only a command the device has can complete: a cid it
             // completes twice, or never had, would go on the free list
             // twice and be issued for two commands at once.
             if !self.cid_busy.get(cid as usize).is_some_and(|&b| b) {
+                self.bad_cids = self.bad_cids.saturating_add(1);
+                if self.bad_cid_errors.allow() {
+                    l4h_rt::log!(
+                        "nvme {:#x}: unexpected completion cid={} status={:#x} cq.head={} cq.phase={}",
+                        self.id, cid, status, self.cq.head, self.cq.phase
+                    );
+                }
                 continue;
             }
+            self.last_sqhd = cqe.sqhd;
+            self.last_sqid = cqe.sqid;
             self.cid_busy[cid as usize] = false;
+            if self.cohort.clear(cid) {
+                self.cohort_progressed = true;
+            }
             let _ = self.free_cids.push(cid);
             let r = self.cmd_req[cid as usize] as usize;
             let req = &mut self.reqs[r];
