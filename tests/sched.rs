@@ -325,6 +325,27 @@ fn a_vcpu_starved_below_half_its_share_is_busy_by_what_it_waited() {
     assert_eq!(choose(&t, &split(0), PERIOD, &NO_VMM, &ALL), None);
 }
 
+/// A vCPU kept off its CPU altogether (user work beside another guest's
+/// busy kernel, which runs above it) is busy by its wait alone, and one of
+/// the two leaves for the idle core.  One that used as little because it
+/// was idle stays, and so does one on a CPU with time to spare.
+#[test]
+fn a_vcpu_that_got_nothing_is_busy_by_what_it_waited() {
+    let t = Topology::from_ids(&[0, 0, 1, 1]);
+    for used in [0, PERIOD / 100] {
+        let beside = |hog, wanted| {
+            let mut s = [vcpu(0, 0, 1, hog), vcpu(1, 0, 1, used)];
+            s[1].wanted = wanted;
+            vcores(&t, s.into())
+        };
+        let hog = PERIOD - used;
+        assert!(matches!(choose(&t, &beside(hog, PERIOD), PERIOD, &NO_VMM, &ALL),
+            Some(Action::VcoreSwap { ps: 0, pd: 2, .. })), "used {used}");
+        assert_eq!(choose(&t, &beside(hog, used), PERIOD, &NO_VMM, &ALL), None);
+        assert_eq!(choose(&t, &beside(PERIOD / 2, PERIOD), PERIOD, &NO_VMM, &ALL), None);
+    }
+}
+
 /// A wait on a CPU with time to spare is not demand: a vCPU that used 10%
 /// beside one that used 40%, whatever its steal estimate says, stays.
 #[test]
