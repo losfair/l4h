@@ -21,6 +21,7 @@
 #include <linux/sizes.h>
 #include <linux/smp.h>
 #include <linux/spinlock.h>
+#include <l4h_sys.h>
 
 #define HIGH_VA		0xffffffe000000000ul	/* the foreign kernel's memory */
 #define FAKE_PA		0x800000000ull		/* and its own address for it */
@@ -63,7 +64,7 @@ static int holder_fn(void *unused)
 	while (!kthread_should_stop()) {
 		u64 t0;
 
-		if (READ_ONCE(want_hold)) {
+		if (smp_load_acquire(&want_hold)) {
 			spin_lock(&gate);
 			WRITE_ONCE(want_hold, 0);
 			WRITE_ONCE(held, 1);
@@ -100,7 +101,7 @@ static int runner_fn(void *unused)
 	struct fki_utcb_regs regs = { .pc = USER_VA };
 	struct fki_utcb_stop stop = { 0 };
 	u64 worst = 0;
-	int round = 0, faults = 0, err = 0;
+	int round = 0, blocked = 0, faults = 0, err = 0;
 
 	utcb = fki_utcb_create(as);
 	if (!utcb) {
@@ -109,17 +110,25 @@ static int runner_fn(void *unused)
 	}
 	while (!err && round < ROUNDS) {
 		unsigned long cookie = fki_enter(&no_keys, &saved);
+		unsigned long waits;
+		bool waited;
 		u64 t0, dt;
 
 		/* Wait for the lock, blocked, until ticks have come. Only this
-		 * CPU clears held: it then sees the lock taken even if it gets
+		 * CPU clears held, and CPU 0 sees that before it sees the
+		 * request: this CPU then sees the lock taken even if it gets
 		 * no CPU time while the lock is held. */
 		WRITE_ONCE(held, 0);
-		WRITE_ONCE(want_hold, 1);
+		smp_store_release(&want_hold, 1);
 		while (!READ_ONCE(held))
 			cpu_relax();
+		/* A wait that blocked has collected the event that ended it.
+		 * Without one (this CPU came late) the run tests nothing. */
+		waits = READ_ONCE(l4h_vcpus[raw_smp_processor_id()].pv_waits);
 		spin_lock(&gate);
 		spin_unlock(&gate);
+		waited = READ_ONCE(l4h_vcpus[raw_smp_processor_id()].pv_waits) != waits;
+		blocked += waited;
 		for (;;) {
 			int m;
 
@@ -153,7 +162,8 @@ static int runner_fn(void *unused)
 			err = -EIO;
 			break;
 		}
-		pr_info("FKISPIN: run %d ended after %llu us\n", round, dt / NSEC_PER_USEC);
+		pr_info("FKISPIN: run %d ended after %llu us%s\n", round, dt / NSEC_PER_USEC,
+			waited ? "" : " (no blocked wait before it)");
 		worst = max(worst, dt);
 		round++;
 		cond_resched();
@@ -162,8 +172,11 @@ static int runner_fn(void *unused)
 		if (worst > LATE_NS || rescues)
 			pr_err("FKISPIN: FAIL a collected event did not end the run: longest %llu ms, %u ended only by a new event\n",
 			       worst / NSEC_PER_MSEC, rescues);
+		else if (!blocked)
+			pr_err("FKISPIN: FAIL no run began with a collected event: CPU 1 did not block for the lock\n");
 		else
-			pr_info("FKISPIN: PASS %d runs, longest %llu us\n", round, worst / NSEC_PER_USEC);
+			pr_info("FKISPIN: PASS %d runs, %d after a blocked wait, longest %llu us\n",
+				round, blocked, worst / NSEC_PER_USEC);
 	}
 	complete(&done);
 	while (!kthread_should_stop()) {
