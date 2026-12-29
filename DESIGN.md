@@ -652,7 +652,9 @@ binds SC_U to it, never after.
     for it at once. A caller that keeps interrupts off between runs (the
     foreign kernel of FKI) has no other polling point: without the signal,
     a context that does not stop by itself keeps the vCPU, and the vCPU's
-    timer and IPIs are among the events not delivered.
+    timer and IPIs are among the events not delivered. Tests:
+    `tests/provider-user.c` (the provider against a model of the endpoint)
+    and `tests/run-fkispintest-arm64.sh` (an FKI user context on FL4, QEMU).
   - The guest uses `CONFIG_PREEMPT_VOLUNTARY`. `CONFIG_PREEMPT` compiles
     `cond_resched` out, so `arch/l4h` refuses to build with it.
 - **Interrupted context.** A kernel poll saves no registers. Its handlers
