@@ -13,3 +13,9 @@ fi
 gcc -O2 -Wall -Wextra -Werror -I"$root/include" "$root/tests/provider-events.c" \
     -o "$root/build/provider-check/provider-events"
 "$root/build/provider-check/provider-events"
+# The user-run loop, with its x86_64 register layout.
+if [ "$(uname -m)" = x86_64 ]; then
+    gcc -O2 -Wall -Wextra -Werror -I"$root/include" "$root/tests/provider-user.c" \
+        -o "$root/build/provider-check/provider-user"
+    "$root/build/provider-check/provider-user"
+fi

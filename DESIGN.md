@@ -643,8 +643,18 @@ binds SC_U to it, never after.
     against the vCPU's armed deadline.
   - Events delivered on the way back to user mode can set work flags after
     they were checked, so the flags are checked again just before the user
-    context runs; events taken off `N_v` while waiting for `SC_U` budget
-    signal it again, so the user run returns for them at once.
+    context runs.
+  - An event already taken off `N_v` does not end a `Recv`. This applies
+    to an event that arrives together with a fault of the context, to one
+    that a spinlock wait takes with interrupts off (§6), and to one taken
+    while waiting for `SC_U` budget. Before each user run the provider
+    signals `N_v` again if such an event is pending, so the run returns
+    for it at once. A caller that keeps interrupts off between runs (the
+    foreign kernel of FKI) has no other polling point: without the signal,
+    a context that does not stop by itself keeps the vCPU, and the vCPU's
+    timer and IPIs are among the events not delivered. Tests:
+    `tests/provider-user.c` (the provider against a model of the endpoint)
+    and `tests/run-fkispintest-arm64.sh` (an FKI user context on FL4, QEMU).
   - The guest uses `CONFIG_PREEMPT_VOLUNTARY`. `CONFIG_PREEMPT` compiles
     `cond_resched` out, so `arch/l4h` refuses to build with it.
 - **Interrupted context.** A kernel poll saves no registers. Its handlers
