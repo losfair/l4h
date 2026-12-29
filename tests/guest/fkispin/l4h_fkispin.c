@@ -68,7 +68,6 @@ static int holder_fn(void *unused)
 			WRITE_ONCE(want_hold, 0);
 			WRITE_ONCE(held, 1);
 			mdelay(HOLD_MS);
-			WRITE_ONCE(held, 0);
 			spin_unlock(&gate);
 		}
 		t0 = READ_ONCE(run_start);
@@ -112,7 +111,10 @@ static int runner_fn(void *unused)
 		unsigned long cookie = fki_enter(&no_keys, &saved);
 		u64 t0, dt;
 
-		/* Wait for the lock, blocked, until ticks have come. */
+		/* Wait for the lock, blocked, until ticks have come. Only this
+		 * CPU clears held: it then sees the lock taken even if it gets
+		 * no CPU time while the lock is held. */
+		WRITE_ONCE(held, 0);
 		WRITE_ONCE(want_hold, 1);
 		while (!READ_ONCE(held))
 			cpu_relax();
