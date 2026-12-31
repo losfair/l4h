@@ -1180,9 +1180,15 @@ class InstallerTests(UpdateChecks, Harness):
         self.assertEqual(self.machine.path("/boot/efi/l4h/l4h.conf").read_text(), config)
 
     def test_bond_migration_keeps_member_identities_and_existing_netplan(self):
+        self.check_mlx5_bond(0x1017)
+
+    def test_connectx6_lx_bond(self):
+        self.check_mlx5_bond(0x101F)
+
+    def check_mlx5_bond(self, device):
         self.machine.nic("ens2", "00:03.0", "52:54:00:12:34:57")
         for bdf in ("00:03.0", "00:05.0"):
-            self.machine.pci(bdf, 0x15B3, 0x1017, 0x020000)
+            self.machine.pci(bdf, 0x15B3, device, 0x020000)
         self.machine.links.append(dict(ifname="bond0", link_type="ether", address="52:54:00:12:34:56", linkinfo=dict(info_kind="bond")))
         self.machine.write("/sys/class/net/bond0/bonding/mode", "802.3ad 4")
         self.machine.write("/etc/netplan/50-cloud-init.yaml", "existing bond configuration\n")
@@ -1207,7 +1213,7 @@ class InstallerTests(UpdateChecks, Harness):
         self.machine.links[-1]["address"] = "52:54:00:12:34:56"
         self.machine.pci("00:03.0", 0x1AF4, 0x1041, 0x020000)
         self.rejected("two ConnectX-5")
-        self.machine.pci("00:03.0", 0x15B3, 0x1017, 0x020000)
+        self.machine.pci("00:03.0", 0x15B3, device, 0x020000)
         self.commit(plan)
         self.assertEqual(self.machine.path("/etc/netplan/50-cloud-init.yaml").read_text(), "existing bond configuration\n")
 
