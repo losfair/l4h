@@ -1336,6 +1336,32 @@ fn whole_core_policies_need_a_verified_topology() {
 #[path = "../host/l4h-root/src/service.rs"]
 mod service;
 
+#[path = "../host/l4h-root/src/config.rs"]
+mod config;
+
+#[test]
+fn shared_spread_is_a_host_default_and_keeps_the_shared_abi() {
+    let mut h = manager();
+    h.info.cores = 12;
+    h.info.topology = topology::Topology::from_ids(&[0, 1, 2, 3, 4, 5, 0, 1, 2, 3, 4, 5]);
+    h.info.service_cpus = 1 << 5;
+    h.info.dom0_cpu0_core = Some(0);
+    let cfg = config::Config::new(Some(b"smt_policy=shared-spread\n"));
+    h.info = sched::host_policy(h.info, cfg.smt_policy, 0);
+    assert_eq!(sched::smt_of(cfg.smt_policy), None);
+    assert_eq!(sched::smt_abi(h.info.smt), l4h_abi::SMT_SHARED);
+    // Four worker cores remain. The node default spreads over all four.
+    // Explicit shared (including dom0) and paired leases still pack.
+    for (own, expected) in [(None, 4), (Some(sched::Smt::Shared), 2),
+        (Some(sched::Smt::Exclusive { paired: true }), 2)] {
+        let smt = sched::smt_for(&h.info, own, false).unwrap();
+        let out = sched::place(&h, 4, 0, smt, false).unwrap();
+        let cores = out.iter().map(|&(cpu, _)| h.info.topology.core(cpu)).collect::<std::collections::BTreeSet<_>>();
+        assert!(cores.iter().all(|p| (1..=4).contains(p)));
+        assert_eq!(cores.len(), expected, "{own:?}");
+    }
+}
+
 #[test]
 fn service_cpus_take_their_whole_core_from_guests() {
     // 32 cores of 2 threads, CPU c and c + 32 siblings: root's automatic

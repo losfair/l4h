@@ -2355,3 +2355,22 @@ fn shared_pool_pairs_keep_guests_off_each_others_siblings() {
         assert_eq!(sim.cross_tenant_us, 0, "seed {seed}: guests shared a core for {} us", sim.cross_tenant_us);
     }
 }
+
+/// A busy pair cannot split once the guest sees it as one vCore.
+/// Compare the same four runnable tasks on a lightly loaded host.
+#[test]
+fn shared_spread_avoids_busy_siblings_while_cores_are_idle() {
+    let run = |smt| {
+        let topo = Topology::from_ids(&[0, 1, 2, 3, 0, 1, 2, 3]);
+        let mut sim = Sim::new(SMT_STRATEGY, topo, 0, 500_000);
+        sim.node_smt = smt;
+        sim.spawn_guest(0, 4, 0, VmmPattern::None, hogs(4), 1);
+        sim.run_until(3_000_000);
+        (sim.wasted_smt_us, sim.total_effective_work)
+    };
+    let packed = run(policy::Smt::Shared);
+    let spread = run(policy::Smt::SharedSpread);
+    assert!(packed.0 > 0);
+    assert_eq!(spread.0, 0);
+    assert!(spread.1 > packed.1);
+}

@@ -67,6 +67,9 @@ pub enum Smt {
     /// where one has an odd vCPU or the host is overcommitted.
     #[default]
     Shared,
+    /// Host default only: spread a guest's vCPUs over physical cores
+    /// before taking siblings. Different guests may share a core.
+    SharedSpread,
     /// Only the first thread of each physical core runs vCPUs and VMMs;
     /// its siblings stay idle (a node-wide setting).
     NoSharing,
@@ -82,10 +85,14 @@ impl Smt {
     /// policy: a strict node keeps every sibling idle, a leased core's too.
     pub fn effective(node: Smt, own: Option<Smt>) -> Smt {
         match (node, own.unwrap_or(node)) {
-            (Smt::NoSharing, Smt::Shared) => Smt::NoSharing,
+            (Smt::NoSharing, s) if s.shared() => Smt::NoSharing,
             (Smt::NoSharing, Smt::Exclusive { .. }) => Smt::Exclusive { paired: false },
             (_, s) => s,
         }
+    }
+
+    pub fn shared(self) -> bool {
+        matches!(self, Smt::Shared | Smt::SharedSpread)
     }
 
     pub fn exclusive(self) -> bool {
@@ -131,6 +138,8 @@ pub fn candidates(topology: &Topology, load: &[usize; MAX_CPUS], usable: u128, l
 /// the least loaded cores first, so that its vCores are whole cores and
 /// other guests share them as little as possible (an odd guest's last
 /// vCPU too takes the least loaded core, a free one while there is one).
+/// SharedSpread instead picks again after each vCPU: the depth tier
+/// uses one thread per core before a second, then a third, and so on.
 /// Only when the guest has more vCPUs than the allowed threads do they
 /// stack, evenly.  Exclusive: whole free cores, one vCPU each or both
 /// siblings (`paired`); false if there are not enough of them, and `out`
@@ -151,8 +160,7 @@ pub fn place(topology: &Topology, load: &[usize; MAX_CPUS], stagger: usize, allo
     if cores == 0 {
         return out.is_empty();
     }
-    // The vCPUs of the guest a core takes before the next one.
-    let width = |p: usize| if smt == (Smt::Exclusive { paired: false }) { 1 } else { threads[p] };
+    let pack = matches!(smt, Smt::Shared | Smt::Exclusive { paired: true });
     let mut depth = [0usize; MAX_CPUS];
     let mut own = [0usize; MAX_CPUS];
     let mut vcore = [usize::MAX; MAX_CPUS];
@@ -161,7 +169,7 @@ pub fn place(topology: &Topology, load: &[usize; MAX_CPUS], stagger: usize, allo
     // Each vCPU's thread among the guest's on its core, to number them.
     let mut rank = [0usize; MAX_VCPUS];
     for (i, slot) in out.iter_mut().enumerate() {
-        let p = match last.filter(|&p| depth[p] % width(p) != 0) {
+        let p = match last.filter(|&p| pack && depth[p] % threads[p] != 0) {
             // Pair: the siblings of the core it began.
             Some(p) => p,
             None => {

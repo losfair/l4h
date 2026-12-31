@@ -169,8 +169,8 @@ pub struct Config {
     pub nic_bind: [Option<(u32, &'static str)>; l4h_host::net::MAX_UPLINKS],
     /// Restarts of a NIC's driver within an hour, then it stays stopped.
     pub nic_max_restarts: usize,
-    /// How guests share SMT siblings (DESIGN.md §7.3), abi::SMT_*:
-    /// `smt_policy = shared` (the default), `no-smt-sharing`,
+    /// How guests share SMT siblings (DESIGN.md §7.3):
+    /// `smt_policy = shared` (the default), `shared-spread`, `no-smt-sharing`,
     /// `exclusive-core` or `exclusive-core-paired`.
     pub smt_policy: u64,
     /// CPUs for blkd, netd and the nicds and their devices' MSIs
@@ -178,10 +178,11 @@ pub struct Config {
     pub service_cpus: Option<usize>,
 }
 
-/// The abi::SMT_* of a `smt_policy` value.
+/// The VmmgrConfig encoding of a `smt_policy` value.
 pub fn smt_policy(value: &str) -> Option<u64> {
     match value {
         "shared" => Some(l4h_abi::SMT_SHARED),
+        "shared-spread" => Some(l4h_host::vmmgr::SMT_SHARED_SPREAD),
         "no-smt-sharing" => Some(l4h_abi::SMT_NO_SHARING),
         "exclusive-core" => Some(l4h_abi::SMT_EXCLUSIVE),
         "exclusive-core-paired" => Some(l4h_abi::SMT_EXCLUSIVE_PAIRED),

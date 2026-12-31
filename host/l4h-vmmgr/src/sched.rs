@@ -19,7 +19,7 @@ mod policy;
 pub use policy::Smt;
 use crate::topology;
 
-/// Each policy's abi::SMT_* value, the one table both directions read.
+/// The public SMT policies, the one table both directions read.
 const SMT_ABI: [(u64, Smt); 4] = [
     (l4h_abi::SMT_SHARED, Smt::Shared),
     (l4h_abi::SMT_NO_SHARING, Smt::NoSharing),
@@ -34,10 +34,12 @@ pub fn smt_of(v: u64) -> Option<Smt> {
 
 /// The abi::SMT_* value of a policy.
 pub fn smt_abi(s: Smt) -> u64 {
+    // The host's spread preference grants no different sharing rights.
+    let s = if s == Smt::SharedSpread { Smt::Shared } else { s };
     SMT_ABI.iter().find(|&&(_, p)| p == s).map(|&(a, _)| a).expect("every policy has an ABI value")
 }
 
-/// `info` with the node's SMT policy (VmmgrConfig::smt_policy, abi::SMT_*;
+/// `info` with the node's SMT policy (VmmgrConfig::smt_policy;
 /// root checked it) and what follows from it: the CPUs guests may use,
 /// none of the service CPUs' cores (where root runs blkd, netd and the
 /// nicds and routes their MSIs, DESIGN.md §7.8), and the CPUs whose cores
@@ -49,11 +51,16 @@ pub fn smt_abi(s: Smt) -> u64 {
 /// promised (Topology::verified): smt_for then refuses the guests that
 /// would get one, rather than sharing cores the operator asked to keep.
 pub fn host_policy(mut info: HostInfo, raw: u64, host_cpus: u128) -> HostInfo {
-    info.smt = smt_of(raw).unwrap_or_else(|| {
-        l4h_rt::log!("l4h-vmmgr: unknown SMT policy {}; sharing cores", raw);
-        Smt::Shared
-    });
-    if info.smt != Smt::Shared && !info.topology.verified() {
+    info.smt = if raw == l4h_host::vmmgr::SMT_SHARED_SPREAD {
+        l4h_rt::log!("l4h-vmmgr: smt_policy=shared-spread");
+        Smt::SharedSpread
+    } else {
+        smt_of(raw).unwrap_or_else(|| {
+            l4h_rt::log!("l4h-vmmgr: unknown SMT policy {}; sharing cores", raw);
+            Smt::Shared
+        })
+    };
+    if !info.smt.shared() && !info.topology.verified() {
         l4h_rt::log!("l4h-vmmgr: SMT policy {:?}, but the CPU topology is unverified (no CPUID topology, or cores \
             shared with another partition): guests under it will be refused", info.smt);
     }
@@ -64,7 +71,7 @@ pub fn host_policy(mut info: HostInfo, raw: u64, host_cpus: u128) -> HostInfo {
     info
 }
 
-/// A new guest's policy: its own (`own`), or the node's.  Any but Shared
+/// A new guest's policy: its own (`own`), or the node's. A non-shared policy
 /// promises whole cores or idle siblings, which only a verified topology
 /// can keep (Topology::verified): ENODEV without, whether the guest asked
 /// for it or inherits the node's, fail-closed.  dom0 is the host's own
@@ -72,7 +79,7 @@ pub fn host_policy(mut info: HostInfo, raw: u64, host_cpus: u128) -> HostInfo {
 /// strict.
 pub fn smt_for(info: &HostInfo, own: Option<Smt>, dom0: bool) -> Result<Smt, Errno> {
     let smt = Smt::effective(info.smt, own);
-    if smt != Smt::Shared && !info.topology.verified() {
+    if !smt.shared() && !info.topology.verified() {
         if dom0 {
             return Ok(Smt::Shared);
         }
