@@ -649,8 +649,8 @@ pub const HVM_BOOT_FLAGS: u64 = 0;
 /// SMT policies (DESIGN.md §7.3): how vCPUs share physical cores with
 /// other VMs'.  The node's is l4h.conf's `smt_policy` (CTL_HOST_INFO
 /// data[16..24]); a VM may ask for its own at CTL_VM_CREATE.
-/// SMT_SHARED: every thread runs vCPUs, a VM's taking both siblings of a
-/// core together first.
+/// SMT_SHARED: every thread can run vCPUs. An explicit request packs
+/// siblings. The host can also spread inherited shared placements.
 pub const SMT_SHARED: u64 = 0;
 /// Only each core's first thread runs vCPUs and VMMs (node only).
 pub const SMT_NO_SHARING: u64 = 1;

@@ -1892,6 +1892,16 @@ seL4 does no load balancing, so `l4h-vmmgr` runs a balancer every 100 ms.
     another core (*sibling packing*), so its vCores are whole cores and
     two guests share a core only where one has an odd vCPU or the host is
     overcommitted. The topology the guest sees is the true one (vCores).
+  - `shared-spread` (node only) uses the shared pool. Set
+    `smt_policy=shared-spread` in `l4h.conf` to spread each new guest over
+    physical cores before it uses their SMT siblings. For example, four
+    vCPUs use four cores when four are available. Two guests with four
+    vCPUs each can share the same four physical cores. This can leave
+    fewer free cores for later leases.
+
+    The vmmgr boot log shows `smt_policy=shared-spread`. Both CTL host
+    and VM reports show `shared`. An explicit `--smt shared` still packs
+    siblings, as does dom0.
   - `no-smt-sharing` (node only): only the first thread of each physical
     core runs vCPUs, HVM monitors and VMMs; the siblings stay idle. A
     VM's lease on such a node is a latency lease.
@@ -1910,12 +1920,14 @@ seL4 does no load balancing, so `l4h-vmmgr` runs a balancer every 100 ms.
     of the host's own), as on any core. Shared guests are not compacted
     to free whole cores for later leases.
 - **Initial placement** (`policy::place`, among `policy::candidates`)
-  fills the allowed threads of one physical core with the new guest's
-  vCPUs before the next, choosing the core least loaded relative to its
-  threads (each vCPU of a guest not stopped weighs one, a VMM two), ties
-  rotated per guest; within the core, a CPU without this guest's vCPUs,
-  then the least loaded. Only with more vCPUs than allowed threads do
-  they stack, evenly. The vCPUs are then numbered as x86 firmware numbers
+  fills the allowed threads of one core first for `shared` and
+  `exclusive-core-paired`. Other policies use one thread per core first.
+  Within each round, placement prefers the least loaded core relative
+  to its thread count. Each vCPU of a guest that has not stopped weighs
+  one and each VMM weighs two. Ties rotate per guest. Within a core,
+  placement prefers a CPU without this guest's vCPUs, then the least
+  loaded CPU. If a guest has more vCPUs than allowed threads, placement
+  stacks them evenly. The vCPUs are then numbered as x86 firmware numbers
   CPUs, the first thread of every vCore before the second threads, so a
   guest that does not know its topology, and fills its low vCPUs first,
   spreads over cores before it pairs siblings.

@@ -922,7 +922,7 @@ enum l4h_vm_state {
 /* SMT policies (DESIGN.md §7.3): how vCPUs share physical cores with
  * other VMs'.  The node's is l4h.conf's smt_policy (L4H_CTL_HOST_INFO
  * data[16..24]); a VM may ask for its own at L4H_CTL_VM_CREATE. */
-#define L4H_SMT_SHARED			0u	/* both siblings, a VM's pairs first */
+#define L4H_SMT_SHARED			0u	/* shared pool, explicit requests pack siblings */
 #define L4H_SMT_NO_SHARING		1u	/* first threads only (node only) */
 #define L4H_SMT_EXCLUSIVE		2u	/* leased whole cores, one vCPU each */
 #define L4H_SMT_EXCLUSIVE_PAIRED	3u	/* leased whole cores, two vCPUs each */

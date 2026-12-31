@@ -278,6 +278,9 @@ pub struct Dom0Nic {
 pub const DOM0_MAX_DISKS: usize = crate::MAX_GUEST_DEVICES;
 pub const DOM0_MAX_NICS: usize = crate::MAX_GUEST_DEVICES;
 
+/// Host-only placement variant of SMT_SHARED, outside the CTL policy field.
+pub const SMT_SHARED_SPREAD: u64 = 1 << 63;
+
 /// vmmgr's configuration (its info page).
 #[repr(C)]
 pub struct VmmgrConfig {
@@ -329,7 +332,7 @@ pub struct VmmgrConfig {
     pub dom0_vspaces: u64,
     /// The reserved CPU for dom0 vCPU 0, plus one. Zero leaves placement unchanged.
     pub dom0_cpu0_core: u64,
-    /// The node's SMT policy, l4h_abi::SMT_* (l4h.conf `smt_policy`).
+    /// l4h.conf `smt_policy`: l4h_abi::SMT_* or SMT_SHARED_SPREAD.
     pub smt_policy: u64,
     /// CPUs root runs its device drivers on and routes their MSIs to
     /// (bit n: CPU n; DESIGN.md §7.8), for guest placement to avoid.

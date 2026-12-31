@@ -764,6 +764,40 @@ fn tenants(t: &Topology, s: &[Sample]) -> std::collections::BTreeMap<usize, std:
 }
 
 #[test]
+fn shared_spread_uses_distinct_cores_then_siblings_then_stacks() {
+    for n in [24, 32] {
+        // Siblings can be half a machine apart, or adjacent.
+        let split: Vec<u32> = (0..2 * n).map(|c| c % n).collect();
+        let adjacent: Vec<u32> = (0..2 * n).map(|c| c / 2).collect();
+        for ids in [split, adjacent] {
+            let t = Topology::from_ids(&ids);
+            let cores = n as usize;
+            for size in [2, 4, cores, cores + 1, 2 * cores, 2 * cores + 1] {
+                let (s, _) = place_all(&t, Smt::SharedSpread, &[(size, None)], 0);
+                assert_eq!(s.len(), size);
+                assert_vcores_whole(&t, &s);
+                assert_eq!(tenants(&t, &s[..size.min(cores)]).len(), size.min(cores));
+                let threads: std::collections::BTreeSet<_> = s.iter().map(|v| v.cpu).collect();
+                assert_eq!(threads.len(), size.min(2 * cores));
+            }
+        }
+    }
+}
+
+#[test]
+fn shared_spread_fills_idle_cores_before_sharing_with_another_guest() {
+    let t = Topology::from_ids(&[0, 1, 2, 3, 4, 0, 1, 2, 3, 4]);
+    let sizes = [(1, Some(Smt::Exclusive { paired: false })), (2, None), (2, None), (4, None)];
+    let (s, _) = place_all(&t, Smt::SharedSpread, &sizes, 0);
+    assert_eq!(s.len(), 9);
+    assert_eq!(tenants(&t, &s[..5]).len(), 5);
+    // Only the four workers' siblings remain. The lease's sibling stays idle.
+    let cpus: std::collections::BTreeSet<_> = s.iter().map(|v| v.cpu).collect();
+    assert_eq!(cpus.len(), 9);
+    assert!(s[1..].iter().all(|v| !t.same_core(s[0].cpu, v.cpu)));
+}
+
+#[test]
 fn shared_pool_pairs_a_guests_vcpus_on_siblings() {
     // 8 cores of 2 threads: guests of 2, 4, 2, 1, 1 and 2 vCPUs fit on
     // whole cores of their own (the 1-vCPU guests take a free core each
