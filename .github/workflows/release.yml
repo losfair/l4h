@@ -80,6 +80,18 @@ jobs:
           restore-keys: |
             ccache-release-
             ccache-x86_64-
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830  # v4
+        with:
+          path: |
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-release-${{ hashFiles('**/Cargo.lock', 'kernel/fl4/REVISION') }}
+          restore-keys: |
+            cargo-release-
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830  # v4
+        with:
+          path: ~/.cargo/bin/bindgen
+          key: bindgen-release-${{ hashFiles('tools/ci-setup.sh', 'rust-toolchain.toml') }}
       - name: Set up
         run: tools/ci-setup.sh x86_64 aarch64
       - name: Install manual build tools
@@ -94,6 +106,7 @@ jobs:
         run: |
           tools/build-release.sh
       - name: Verify an independent rebuild
+        if: github.event_name != 'pull_request'
         env:
           L4H_VERSION: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
         run: tools/check-reproducible.sh
