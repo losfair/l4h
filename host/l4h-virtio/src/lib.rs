@@ -6,7 +6,7 @@
 
 #![no_std]
 
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::Ordering;
 #[cfg(not(target_arch = "aarch64"))]
@@ -81,8 +81,13 @@ pub struct Mmio(pub usize);
 
 // FL4's SEV-SNP #VC handler emulates scalar MOV. Explicit loads and stores
 // keep LLVM from folding volatile MMIO into memory-operand TEST, AND or MOVBE.
+// On AArch64 a hypervisor emulating the device (a cloud vTPM, virtio) decodes
+// the access from ESR_EL2, whose syndrome is valid (ISV) only for a plain
+// single-register load or store without writeback: explicit LDR/STR on a
+// base register keep LLVM from using post- or pre-indexed addressing (or a
+// pair) in loops over a buffer, which the hypervisor cannot emulate.
 macro_rules! mmio_access {
-    ($read:ident, $write:ident, $ty:ty, $reg:ident, $value:literal) => {
+    ($read:ident, $write:ident, $ty:ty, $reg:ident, $value:literal, $ldr:literal, $str:literal) => {
         pub fn $read(&self, off: usize) -> $ty {
             let addr = self.0 + off;
             #[cfg(target_arch = "x86_64")]
@@ -95,7 +100,17 @@ macro_rules! mmio_access {
                 );
                 value
             }
-            #[cfg(not(target_arch = "x86_64"))]
+            #[cfg(target_arch = "aarch64")]
+            unsafe {
+                let value: u32;
+                core::arch::asm!(
+                    concat!($ldr, " {value:w}, [{addr}]"),
+                    value = out(reg) value, addr = in(reg) addr,
+                    options(nostack, preserves_flags),
+                );
+                value as $ty
+            }
+            #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
             unsafe { read_volatile(addr as *const $ty) }
         }
 
@@ -109,16 +124,24 @@ macro_rules! mmio_access {
                     options(nostack, preserves_flags),
                 );
             }
-            #[cfg(not(target_arch = "x86_64"))]
+            #[cfg(target_arch = "aarch64")]
+            unsafe {
+                core::arch::asm!(
+                    concat!($str, " {value:w}, [{addr}]"),
+                    value = in(reg) value as u32, addr = in(reg) addr,
+                    options(nostack, preserves_flags),
+                );
+            }
+            #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
             unsafe { write_volatile(addr as *mut $ty, value) }
         }
     };
 }
 
 impl Mmio {
-    mmio_access!(r8, w8, u8, reg_byte, "{value}");
-    mmio_access!(r16, w16, u16, reg, "{value:x}");
-    mmio_access!(r32, w32, u32, reg, "{value:e}");
+    mmio_access!(r8, w8, u8, reg_byte, "{value}", "ldrb", "strb");
+    mmio_access!(r16, w16, u16, reg, "{value:x}", "ldrh", "strh");
+    mmio_access!(r32, w32, u32, reg, "{value:e}", "ldr", "str");
 
     pub fn r64(&self, off: usize) -> u64 {
         self.r32(off) as u64 | ((self.r32(off + 4) as u64) << 32)

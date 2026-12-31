@@ -5,8 +5,10 @@
 //! for: raising a device's event when it has answered (vmmgr raises it),
 //! and the hardware accesses of its AML interpreter.
 //!
-//! Only x86 finds a TPM (in ACPI) so far; other hosts run flags only.  In
-//! a multikernel secondary, which has no TPM, trustd has the primary's
+//! The TPM is found in ACPI (the TPM2 table), on x86_64 and on AArch64
+//! machines booted with ACPI (FIFO and plain CRB there: the ACPI start
+//! method's AML and Pluton stay x86's); without one trustd runs flags
+//! only.  In a multikernel secondary, which has no TPM, trustd has the primary's
 //! trustd quote its key and run its ActivateCredential, through the relay
 //! pages and the control channel (trust::RELAY_*).
 //!
@@ -403,12 +405,10 @@ impl Layout {
 /// Dedicated page table for TPM MMIO frames, isolated from `acpi::Frames`
 /// so TPM MMIO can never alias ACPI tables, IOMMU, reset or other
 /// already-carved device pages.
-#[cfg(target_arch = "x86_64")]
 struct TpmFrames {
     pages: ArrayVec<(usize, cap::Granule), 64>,
 }
 
-#[cfg(target_arch = "x86_64")]
 impl TpmFrames {
     const fn new() -> Self {
         TpmFrames { pages: ArrayVec::new() }
@@ -448,10 +448,21 @@ impl TpmFrames {
             let n = (PAGE - at % PAGE).min(buf.len() - done);
             let f = self.frame(alloc, devmem, at)?;
             let dst = &mut buf[done..done + n];
-            win.with_frame_attrs(&abs_of(f), attrs, |p| unsafe {
-                let src = p.add(at % PAGE);
-                for (i, b) in dst.iter_mut().enumerate() {
-                    *b = src.add(i).read_volatile();
+            // Through l4h_virtio::Mmio, which has no writeback addressing a
+            // hypervisor emulating the TPM (a cloud vTPM on AArch64:
+            // ESR_EL2.ISV) could not decode: 32 bits at a time where
+            // aligned, as the CRB registers are, else a byte at a time.
+            win.with_frame_attrs(&abs_of(f), attrs, |p| {
+                let src = l4h_virtio::Mmio(p as usize + at % PAGE);
+                let mut i = 0;
+                while i < dst.len() {
+                    if (at + i) % 4 == 0 && dst.len() - i >= 4 {
+                        dst[i..i + 4].copy_from_slice(&src.r32(i).to_le_bytes());
+                        i += 4;
+                    } else {
+                        dst[i] = src.r8(i);
+                        i += 1;
+                    }
                 }
             });
             done += n;
@@ -460,15 +471,71 @@ impl TpmFrames {
     }
 }
 
+/// Memory of root's own devices a TPM must not be at, besides PCI BARs and
+/// MSI-X blocks (`tpm_range_ok`) and the architecture's fixed ranges
+/// (trust::TPM_FORBIDDEN): on AArch64 the GIC's frames (from the MADT),
+/// every ECAM window of the MCFG, and the UART, RTC, ECAM and GICv2m root
+/// found (fdt::hw); trust::arm_tpm_forbidden.  None if they cannot all be
+/// known, and then no TPM is used.
+type Forbidden = ArrayVec<(u64, u64), { trust::MAX_ARM_FORBIDDEN }>;
+
 #[cfg(target_arch = "x86_64")]
-fn tpm_range_ok(base: usize, size: usize, ctrls: &[crate::blkd::Controller], balloon: Option<&crate::pci::Device>) -> bool {
-    if !trust::tpm_range_allowed(base, size, &[]) {
+fn root_devices(_bootinfo: &sel4::BootInfoPtr, _phys: &mut crate::acpi::Phys) -> Option<Forbidden> {
+    Some(ArrayVec::new())
+}
+
+#[cfg(target_arch = "aarch64")]
+fn root_devices(bootinfo: &sel4::BootInfoPtr, phys: &mut crate::acpi::Phys) -> Option<Forbidden> {
+    let mut buf = [0; 32 << 10];
+    let (gic, complete) = match crate::acpi::find_len(bootinfo, phys, b"APIC", &mut buf) {
+        Ok(Some((t, len))) => trust::madt_gic_ranges(t, len),
+        _ => (ArrayVec::new(), false),
+    };
+    if !complete {
+        log!("l4h-root: the MADT cannot be read, has no GIC distributor, or lists more than {} GIC frames", trust::MAX_GIC_RANGES);
+        return None;
+    }
+    let mut buf = [0; trust::MCFG_MAX];
+    let ecam = match crate::acpi::find_len(bootinfo, phys, b"MCFG", &mut buf) {
+        Ok(None) => ArrayVec::new(),
+        Ok(Some((t, len))) => match trust::mcfg_windows(t, len) {
+            (w, true) => w,
+            (_, false) => {
+                log!("l4h-root: the MCFG cannot be read whole, or lists more than {} ECAM windows", trust::MAX_ECAM);
+                return None;
+            }
+        },
+        Err(crate::acpi::Unreadable) => {
+            log!("l4h-root: the MCFG cannot be read");
+            return None;
+        }
+    };
+    let hw = crate::fdt::hw();
+    let page = |b: Option<usize>| b.map_or((0, 0), |b| (b as u64, PAGE as u64));
+    let devices = [
+        page(hw.pl011_base),
+        page(hw.pl031_base),
+        (hw.pci_ecam.0 as u64, hw.pci_ecam.1 as u64),
+        hw.gicv2m.map_or((0, 0), |(b, _)| (b, trust::GIC_MSI_SIZE)),
+    ];
+    trust::arm_tpm_forbidden(&gic, &ecam, &devices)
+}
+
+fn tpm_range_ok(
+    base: usize,
+    size: usize,
+    forbidden: &[(u64, u64)],
+    msix_blocks: &[(u64, u64)],
+    ctrls: &[crate::blkd::Controller],
+    balloon: Option<&crate::pci::Device>,
+) -> bool {
+    if !trust::tpm_range_allowed(base, size, forbidden) || !trust::tpm_range_allowed(base, size, msix_blocks) {
         return false;
     }
     !ctrls.iter().map(|c| &c.pci)
         .chain(crate::nicd::nics().iter().map(|n| &n.pci))
         .chain(crate::usb::ctrls().iter().map(|c| &c.pci))
-        .chain(balloon.into_iter())
+        .chain(balloon)
         .flat_map(|d| d.bars.iter())
         .any(|b| b.size != 0 && !b.is_io && trust::hw_meets(base, size, b.addr, b.size))
 }
@@ -477,7 +544,6 @@ fn tpm_range_ok(base: usize, size: usize, ctrls: &[crate::blkd::Controller], bal
 /// The ACPI `TPM2` table itself is read through `acpi_frames`; all TPM MMIO
 /// pages (including the CRB control area) are carved into the dedicated
 /// `tpm_frames` table so they can never alias `acpi_frames`.
-#[cfg(target_arch = "x86_64")]
 #[allow(clippy::too_many_arguments)]
 fn find_tpm(
     bootinfo: &sel4::BootInfoPtr,
@@ -486,24 +552,31 @@ fn find_tpm(
     win: &mut Window,
     acpi_frames: &mut crate::acpi::Frames,
     tpm_frames: &mut TpmFrames,
+    msix_blocks: &[(u64, u64)],
     ctrls: &[crate::blkd::Controller],
     balloon: Option<&crate::pci::Device>,
     in_td: bool,
 ) -> Option<Layout> {
     use crate::blkd::DEVICE_ATTRS;
-    /// TPM 2.0 at its standard address (PC Client PTP), where the ACPI
-    /// table gives none (FIFO interface).
-    const TPM_DEFAULT_BASE: usize = 0xfed4_0000;
+    /// Where a FIFO TPM is when the ACPI table gives no address: the PC's
+    /// standard one, and none on other architectures (never guessed).
+    const TPM_TIS_DEFAULT: Option<usize> = if cfg!(target_arch = "x86_64") { Some(trust::TPM_TIS_PC_BASE) } else { None };
     // The TPM2 table, up to the Pluton doorbells (revision 4 is 76 bytes).
     let mut buf = [0; 76];
-    let t_len = {
+    let (t_len, forbidden) = {
         let mut phys = crate::acpi::Phys::new(alloc, devmem, win, acpi_frames);
         let Some(t) = crate::acpi::find(bootinfo, &mut phys, b"TPM2", &mut buf).filter(|t| t.len() >= 52) else {
             info!("l4h-root: no TPM, no attestation");
             return None;
         };
-        t.len()
+        let t_len = t.len();
+        let Some(forbidden) = root_devices(bootinfo, &mut phys) else {
+            log!("l4h-root: TPM unusable, no attestation: root's own devices are not all known");
+            return None;
+        };
+        (t_len, forbidden)
     };
+    let tpm_range_ok = |base, size| tpm_range_ok(base, size, &forbidden, msix_blocks, ctrls, balloon);
     let t = &buf[..t_len];
     let u64_at = |i: usize| u64::from_le_bytes(t[i..i + 8].try_into().unwrap()) as usize;
     let control = u64_at(40);
@@ -520,18 +593,19 @@ fn find_tpm(
         }
         // FIFO ("TIS"): locality 0's registers.
         l.iface = trust::TPM_TIS;
-        l.loc = l.range(if control != 0 { control & !(PAGE - 1) } else { TPM_DEFAULT_BASE }, PAGE);
-        if l.loc.is_none() || l.ranges.iter().any(|&(base, size)| !tpm_range_ok(base, size, ctrls, balloon)) {
+        let Some(base) = trust::tpm_tis_base(control, TPM_TIS_DEFAULT) else {
+            return unusable("FIFO TPM without an address");
+        };
+        l.loc = l.range(base, PAGE);
+        if l.loc.is_none() || l.ranges.iter().any(|&(base, size)| !tpm_range_ok(base, size)) {
             return unusable("MMIO range overlaps system or PCI device memory");
         }
         return Some(l);
     }
     l.iface = trust::TPM_CRB;
-    l.start = match method {
-        7 => trust::START_CRB,
-        2 | 8 => trust::START_ACPI,
-        13 => trust::START_PLUTON,
-        _ => return unusable("unsupported start method"),
+    l.start = match trust::tpm_crb_start(method, cfg!(target_arch = "x86_64")) {
+        Ok(start) => start,
+        Err(why) => return unusable(why),
     };
     if !trust::tpm_start_allowed(in_td, l.start) {
         log!("l4h-root: TDX guest: ignoring TPM (start method {})", method);
@@ -540,12 +614,17 @@ fn find_tpm(
     if control == 0 {
         return unusable("no control area");
     }
+    // The registers are read and written 32 bits at a time: on AArch64 a
+    // misaligned one would fault.
+    if cfg!(target_arch = "aarch64") && !trust::tpm_regs_aligned(&[control]) {
+        return unusable("control area not 4-byte aligned");
+    }
     // Validate the CRB control area range before reading it.
     let ctrl_base = control & !(PAGE - 1);
     let Some(ctrl_size) = control.checked_add(0x30).and_then(|e| e.checked_next_multiple_of(PAGE)).map(|e| e - ctrl_base) else {
         return unusable("control area wraps");
     };
-    if !tpm_range_ok(ctrl_base, ctrl_size, ctrls, balloon) {
+    if !tpm_range_ok(ctrl_base, ctrl_size) {
         return unusable("control area overlaps system or PCI device memory");
     }
     // Only plain CRB has locality registers, the page the control area is
@@ -558,7 +637,9 @@ fn find_tpm(
     }
     // The control area and the buffers it names, read through dedicated TPM frames.
     let mut regs = [0; 0x30];
-    tpm_frames.read_into_attrs(alloc, devmem, win, control, &mut regs, DEVICE_ATTRS)?;
+    if tpm_frames.read_into_attrs(alloc, devmem, win, control, &mut regs, DEVICE_ATTRS).is_none() {
+        return unusable("cannot read the CRB control area");
+    }
     let w32 = |i: usize| u32::from_le_bytes(regs[i..i + 4].try_into().unwrap()) as usize;
     let (cmd, cmd_size) = (w32(0x1c) | w32(0x20) << 32, w32(0x18));
     let (rsp, rsp_size) = (w32(0x28) | w32(0x2c) << 32, w32(0x24));
@@ -584,7 +665,7 @@ fn find_tpm(
     if l.ctrl.is_none() || l.cmd.is_none() || l.rsp.is_none() || (method == 13 && l.reply_bell.is_none()) {
         return unusable("registers or buffers too large");
     }
-    if l.ranges.iter().any(|&(base, size)| !tpm_range_ok(base, size, ctrls, balloon)) {
+    if l.ranges.iter().any(|&(base, size)| !tpm_range_ok(base, size)) {
         return unusable("MMIO range overlaps system or PCI device memory");
     }
     Some(l)
@@ -599,139 +680,129 @@ pub fn spawn(
     win: &mut Window,
     asids: &mut AsidPools,
     info: &HostInfo,
-    #[cfg(target_arch = "x86_64")]
-    frames: crate::acpi::Frames,
-    #[cfg(target_arch = "x86_64")]
+    frames: &mut crate::acpi::Frames,
+    msix_blocks: &[(u64, u64)],
     ctrls: &[crate::blkd::Controller],
-    #[cfg(target_arch = "x86_64")]
     balloon: Option<&crate::pci::Device>,
 ) -> Option<Trustd> {
     if TRUSTD_ELF.is_empty() {
         return None;
     }
-    #[cfg(target_arch = "x86_64")]
-    {
-        // Identify a TD from trusted BootInfo TDX_INFO once, independently
-        // of TDX resource availability and before the secondary early return.
-        let tdx_info = l4h_task::bootinfo::extra_chunk(bootinfo, TDX_INFO);
-        let in_td = tdx_info.is_some();
-        // A secondary's TPM is the primary's, over the control channel.
-        let to_primary = crate::partition::get()
-            .is_some_and(|d| d.channels().iter().any(|c| c.peer == 0 && c.kind & l4h_partition::CHANNEL_CONTROL != 0));
-        if crate::partition::secondary() {
-            if in_td {
-                log!("l4h-root: a TD split into partitions: flags only");
-                return flags_only(alloc, win, asids, info, &Extra { in_td: true, ..Extra::NONE });
-            }
-            let iface = if to_primary { trust::TPM_REMOTE } else { trust::TPM_NONE };
-            return without_tpm(alloc, win, asids, info, iface, &Extra::NONE);
+    // Identify a TD from trusted BootInfo TDX_INFO once, independently
+    // of TDX resource availability and before the secondary early return.
+    let tdx_info = l4h_task::bootinfo::extra_chunk(bootinfo, TDX_INFO);
+    let in_td = tdx_info.is_some();
+    // A secondary's TPM is the primary's, over the control channel.
+    let to_primary = crate::partition::get()
+        .is_some_and(|d| d.channels().iter().any(|c| c.peer == 0 && c.kind & l4h_partition::CHANNEL_CONTROL != 0));
+    if crate::partition::secondary() {
+        if in_td {
+            log!("l4h-root: a TD split into partitions: flags only");
+            return flags_only(alloc, win, asids, info, &Extra { in_td: true, ..Extra::NONE });
         }
-        // Whether or not the TPM below is usable.
-        let ev = Extra::find(bootinfo, alloc, devmem, tdx_info);
-        // In a TDX guest, completely ignore any TPM (do not parse ACPI TPM2 or
-        // map any TPM MMIO pages).
-        if ev.in_td {
-            info!("l4h-root: TDX guest: ignoring TPM");
-            return without_tpm(alloc, win, asids, info, trust::TPM_NONE, &ev);
-        }
-        let mut frames = frames;
-        let mut tpm_frames = TpmFrames::new();
-        let Some(l) = find_tpm(bootinfo, alloc, devmem, win, &mut frames, &mut tpm_frames, ctrls, balloon, ev.in_td) else {
+        // A secondary's key comes from the CPU (RDRAND): elsewhere it has
+        // none, and flags only.
+        let iface = if to_primary && cfg!(target_arch = "x86_64") { trust::TPM_REMOTE } else { trust::TPM_NONE };
+        return without_tpm(alloc, win, asids, info, iface, &Extra::NONE);
+    }
+    // Whether or not the TPM below is usable.
+    let ev = Extra::find(bootinfo, alloc, devmem, tdx_info);
+    // In a TDX guest, completely ignore any TPM (do not parse ACPI TPM2 or
+    // map any TPM MMIO pages).
+    if ev.in_td {
+        info!("l4h-root: TDX guest: ignoring TPM");
+        return without_tpm(alloc, win, asids, info, trust::TPM_NONE, &ev);
+    }
+    let mut tpm_frames = TpmFrames::new();
+    let Some(l) = find_tpm(bootinfo, alloc, devmem, win, frames, &mut tpm_frames, msix_blocks, ctrls, balloon, ev.in_td) else {
+        return flags_only(alloc, win, asids, info, &ev);
+    };
+    // Carve every page of each TPM range into `tpm_frames` (isolated from `frames`).
+    for &(base, size) in &l.ranges {
+        if (0..size / PAGE).any(|p| tpm_frames.frame(alloc, devmem, base + p * PAGE).is_none()) {
+            log!("l4h-root: TPM at {:#x} is not free device memory, no attestation", base);
             return flags_only(alloc, win, asids, info, &ev);
-        };
-        // Carve every page of each TPM range into `tpm_frames` (isolated from `frames`).
-        for &(base, size) in &l.ranges {
-            if (0..size / PAGE).any(|p| tpm_frames.frame(alloc, devmem, base + p * PAGE).is_none()) {
-                log!("l4h-root: TPM at {:#x} is not free device memory, no attestation", base);
-                return flags_only(alloc, win, asids, info, &ev);
-            }
         }
-        let mut phys = crate::acpi::Phys::new(alloc, devmem, win, &mut frames);
-        // The AML's size.  Its pages are carved now, so that copying it
-        // once trustd exists cannot fail for want of them.
-        let aml_size = match l.start {
-            trust::START_ACPI => {
-                let touch = |phys: &mut crate::acpi::Phys, pa: usize, len: usize| {
-                    (pa & !(PAGE - 1)..pa.checked_add(len)?).step_by(PAGE).try_for_each(|p| phys.frame(p).map(drop))
-                };
-                match crate::acpi::aml_tables(bootinfo, &mut phys, touch) {
-                    Some(n) => n,
-                    None => {
-                        log!("l4h-root: cannot read the ACPI tables for the TPM, no attestation");
-                        return flags_only(alloc, win, asids, info, &ev);
-                    }
-                }
-            }
-            _ => 0,
-        };
-        // Only the ACPI start method runs AML, which needs root's hardware.
-        let hw = (l.start == trust::START_ACPI).then(|| Hw::find(bootinfo, &mut phys));
-        info!(
-            "l4h-root: TPM 2.0 ({}) at {:#x}",
-            match (l.iface, l.start) {
-                (trust::TPM_TIS, _) => "FIFO",
-                (_, trust::START_ACPI) => "CRB, ACPI start",
-                (_, trust::START_PLUTON) => "CRB, Pluton",
-                _ => "CRB",
-            },
-            l.ranges[0].0
-        );
-        let cfg = l.config(aml_size, &ev);
-        let (comp, flags_server, arena, keep) = create(&cfg, alloc, win, asids, info, aml_size)?;
-        let mut keep_next = 0;
-        let mut keep_slot = || {
-            keep_next += 1;
-            keep.absolute_cptr_from_bits_with_depth(keep_next - 1, KEEP_BITS)
-        };
-        let mut arena = arena;
-        for (r, &(base, size)) in l.ranges.iter().enumerate() {
-            for p in 0..size / PAGE {
-                let f = tpm_frames.get(base + p * PAGE).expect("TPM page carved above");
-                let va = trust::TPM_VA + r * trust::RANGE_STRIDE + p * PAGE;
-                comp.map_copy(alloc, &mut arena, &abs_of(f), va, CapRights::read_write(), crate::blkd::DEVICE_ATTRS, keep_slot());
-            }
-        }
-        // The ACPI tables, copied into fresh frames a piece at a time, as
-        // trustd sees them: back to back from AML_VA.
-        if aml_size != 0 {
-            let mut at = 0;
-            let mut frame = None;
-            let copy = |phys: &mut crate::acpi::Phys, pa: usize, len: usize| {
-                let mut buf = [0; 512];
-                let mut done = 0;
-                while done < len {
-                    if at % PAGE == 0 {
-                        let f = arena.object_cap::<cap_type::Granule>(phys.alloc, FRAME_BP);
-                        comp.map_copy(phys.alloc, &mut arena, &abs_of(f), trust::AML_VA + at, CapRights::read_only(), VmAttributes::DEFAULT, keep_slot());
-                        frame = Some(f);
-                    }
-                    let n = (len - done).min(PAGE - at % PAGE).min(buf.len());
-                    phys.read_into(pa.checked_add(done)?, &mut buf[..n])?;
-                    let off = at % PAGE;
-                    phys.win.with_frame(&abs_of(frame?), |dst| unsafe { core::ptr::copy_nonoverlapping(buf.as_ptr(), dst.add(off), n) });
-                    (done, at) = (done + n, at + n);
-                }
-                Some(())
+    }
+    #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut, unused_variables))]
+    let mut phys = crate::acpi::Phys::new(alloc, devmem, win, frames);
+    // The AML's size.  Its pages are carved now, so that copying it
+    // once trustd exists cannot fail for want of them.
+    let aml_size = match l.start {
+        #[cfg(target_arch = "x86_64")]
+        trust::START_ACPI => {
+            let touch = |phys: &mut crate::acpi::Phys, pa: usize, len: usize| {
+                (pa & !(PAGE - 1)..pa.checked_add(len)?).step_by(PAGE).try_for_each(|p| phys.frame(p).map(drop))
             };
-            let mut phys = crate::acpi::Phys::new(alloc, devmem, win, &mut frames);
-            if crate::acpi::aml_tables(bootinfo, &mut phys, copy) != Some(aml_size) {
-                log!("l4h-root: cannot copy the ACPI tables for the TPM, no attestation");
-                alloc.reclaim(arena);
-                return flags_only(alloc, win, asids, info, &ev);
+            match crate::acpi::aml_tables(bootinfo, &mut phys, touch) {
+                Some(n) => n,
+                None => {
+                    log!("l4h-root: cannot read the ACPI tables for the TPM, no attestation");
+                    return flags_only(alloc, win, asids, info, &ev);
+                }
             }
         }
-        finish(comp, flags_server, arena, alloc, &mut keep_slot, false, &ev, hw)
+        _ => 0,
+    };
+    // Only the ACPI start method runs AML, which needs root's hardware
+    // (x86 only: find_tpm refuses it elsewhere).
+    #[cfg(target_arch = "x86_64")]
+    let hw = (l.start == trust::START_ACPI).then(|| Hw::find(bootinfo, &mut phys));
+    info!(
+        "l4h-root: TPM 2.0 ({}) at {:#x}",
+        match (l.iface, l.start) {
+            (trust::TPM_TIS, _) => "FIFO",
+            (_, trust::START_ACPI) => "CRB, ACPI start",
+            (_, trust::START_PLUTON) => "CRB, Pluton",
+            _ => "CRB",
+        },
+        l.ranges[0].0
+    );
+    let cfg = l.config(aml_size, &ev);
+    let (comp, flags_server, arena, keep) = create(&cfg, alloc, win, asids, info, aml_size)?;
+    let mut keep_next = 0;
+    let mut keep_slot = || {
+        keep_next += 1;
+        keep.absolute_cptr_from_bits_with_depth(keep_next - 1, KEEP_BITS)
+    };
+    let mut arena = arena;
+    for (r, &(base, size)) in l.ranges.iter().enumerate() {
+        for p in 0..size / PAGE {
+            let f = tpm_frames.get(base + p * PAGE).expect("TPM page carved above");
+            let va = trust::TPM_VA + r * trust::RANGE_STRIDE + p * PAGE;
+            comp.map_copy(alloc, &mut arena, &abs_of(f), va, CapRights::read_write(), crate::blkd::DEVICE_ATTRS, keep_slot());
+        }
     }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        // No TPM yet (flags only), but the event log the loader passed on.
-        let ev = if crate::partition::secondary() {
-            Extra::NONE
-        } else {
-            Extra { ev: EventLog::find(bootinfo, alloc, devmem, TPM_EVENT_LOG), ..Extra::NONE }
+    // The ACPI tables, copied into fresh frames a piece at a time, as
+    // trustd sees them: back to back from AML_VA.
+    if aml_size != 0 {
+        let mut at = 0;
+        let mut frame = None;
+        let copy = |phys: &mut crate::acpi::Phys, pa: usize, len: usize| {
+            let mut buf = [0; 512];
+            let mut done = 0;
+            while done < len {
+                if at % PAGE == 0 {
+                    let f = arena.object_cap::<cap_type::Granule>(phys.alloc, FRAME_BP);
+                    comp.map_copy(phys.alloc, &mut arena, &abs_of(f), trust::AML_VA + at, CapRights::read_only(), VmAttributes::DEFAULT, keep_slot());
+                    frame = Some(f);
+                }
+                let n = (len - done).min(PAGE - at % PAGE).min(buf.len());
+                phys.read_into(pa.checked_add(done)?, &mut buf[..n])?;
+                let off = at % PAGE;
+                phys.win.with_frame(&abs_of(frame?), |dst| unsafe { core::ptr::copy_nonoverlapping(buf.as_ptr(), dst.add(off), n) });
+                (done, at) = (done + n, at + n);
+            }
+            Some(())
         };
-        flags_only(alloc, win, asids, info, &ev)
+        let mut phys = crate::acpi::Phys::new(alloc, devmem, win, frames);
+        if crate::acpi::aml_tables(bootinfo, &mut phys, copy) != Some(aml_size) {
+            log!("l4h-root: cannot copy the ACPI tables for the TPM, no attestation");
+            alloc.reclaim(arena);
+            return flags_only(alloc, win, asids, info, &ev);
+        }
     }
+    finish(comp, flags_server, arena, alloc, &mut keep_slot, false, &ev, #[cfg(target_arch = "x86_64")] hw)
 }
 
 /// The same flags service on machines with no usable TPM.
