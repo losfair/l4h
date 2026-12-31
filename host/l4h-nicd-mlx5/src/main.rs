@@ -1,4 +1,4 @@
-//! nicd for the NVIDIA ConnectX-5 (15b3:1017): the initialization segment,
+//! nicd for the NVIDIA ConnectX-5 and ConnectX-6 Lx: the initialization segment,
 //! the MSI-X table and the lower UAR aperture in BAR 0, of which root maps
 //! 16 MiB.  The driver refuses a UAR beyond it before any access.
 

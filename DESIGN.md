@@ -3006,7 +3006,7 @@ firewalling belong in a VM.
   `l4h-netd` → destination port, or an uplink channel → the NIC's driver
   (a nicd, §9.8). netd runs all switches and has no device code; each NIC
   is driven by its own nicd: modern and legacy virtio-net, gVNIC, Amazon
-  ENA, Intel X550, ConnectX-5 and Realtek RTL8125.
+  ENA, Intel X550, ConnectX-5, ConnectX-6 Lx and Realtek RTL8125.
 - **vNICs.** Each vNIC is on one switch and appears as a separate `ethN`.
   There are 256 guest ports in all. Guest vNICs have one RX/TX queue pair.
   A VMM processes at most 32 chains per RX or TX batch, counting malformed
@@ -3134,7 +3134,7 @@ firewalling belong in a VM.
   with one separate switch per physical member. Slow Protocol frames
   (`01:80:c2:00:00:02`, EtherType `8809`) pass only between that member
   and its designated dom0 port, before FDB learning or steering. Ordinary
-  guest ports cannot send or receive them. ConnectX-5 port events update
+  guest ports cannot send or receive them. mlx5 port events update
   dom0's carrier, speed and duplex through virtio configuration interrupts,
   including when no data arrives. Other guest ports keep virtual carrier.
 - **Router VMs.** dom0's first vNIC takes the uplink NIC's MAC by default,
@@ -3475,14 +3475,14 @@ uplink, internal switches, multiple vNICs, isolation and MAC lock
 uses a Debian router with nftables masquerade to connect an internal guest
 to the outside.
 
-**ConnectX-5.** `l4h-nicd-mlx5/src/mlx5.rs` supports PCI device 15b3:1017.
+**mlx5.** `l4h-nicd-mlx5/src/mlx5.rs` supports ConnectX-5 (15b3:1017) and ConnectX-6 Lx (15b3:101f).
 Each PF uses one RX queue, one TX queue and one MSI-X event queue.
 The command transport follows the NVIDIA Ethernet PRM and Linux mlx5.
 The official libmlx5 VFIO provider requires Linux VFIO and libibverbs.
 A nicd has neither Linux syscalls nor a heap, so this driver uses firmware
 commands directly. The adapter stays in `mlx5.rs`. `tests/mlx5-vfio` runs
 that same command and queue code against a VFIO-bound PF on Linux.
-The PF has a 32 MiB DMA budget. A fixed 24 MiB pool supplies firmware
+The PF has a 32 MiB DMA budget. A fixed 30 MiB pool supplies firmware
 pages and reuses returned pages without a heap. Firmware can return fewer
 pages than requested, including zero. The driver checks returned addresses
 against its outstanding pool pages before reuse. The lower 16 MiB of BAR 0
@@ -3494,7 +3494,7 @@ The installer accepts `--uplink IFNAME` once or twice to select physical
 interfaces on machines with more ports. Other interfaces stay outside the
 migration plan. Selected ports retain the existing PCI order and MAC rules.
 `--uplink-bond IFNAME` accepts an existing 802.3ad bond with exactly two
-ConnectX-5 members. It reads each member's saved permanent MAC and preserves
+ConnectX-5 or ConnectX-6 Lx members. It reads each member's saved permanent MAC and preserves
 the distribution's bond configuration. The bond MAC must be one of those
 permanent MACs. Other master devices remain unsupported.
 
@@ -6088,7 +6088,7 @@ curl -fsSL https://raw.githubusercontent.com/losfair/l4h/main/tools/install.sh |
   ext4/XFS root on NVMe namespace 1, a supported virtio disk, or supported
   AHCI SATA. dom0 sees its partition windows (§10.1).
   There can be one or two physical virtio-net, gVNIC, ENA, 82599/X550,
-  ConnectX-5 or Realtek RTL8125 NICs. Each NIC becomes the uplink of its own switch
+  ConnectX-5, ConnectX-6 Lx or Realtek RTL8125 NICs. Each NIC becomes the uplink of its own switch
   (switch 0, then 1, in PCI address order), and dom0 gets one interface on
   each with the original name and MAC, so existing address, route and DNS
   settings apply. Software interfaces (WireGuard, PPP, GRE, TUN/TAP and the

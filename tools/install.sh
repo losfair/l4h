@@ -17,7 +17,7 @@ Usage: curl -fsSL https://raw.githubusercontent.com/losfair/l4h/main/tools/insta
   --esp PATH              Mounted EFI system partition (UEFI; otherwise auto-detect)
   --uplink IFNAME         Select a physical uplink for the initial installation;
                           repeat to select a second independent uplink
-  --uplink-bond IFNAME    Preserve an existing 802.3ad bond with two ConnectX-5 members
+  --uplink-bond IFNAME    Preserve an existing 802.3ad bond with two ConnectX-5 or ConnectX-6 Lx ports
   --memory MiB            dom0 RAM (default: half of usable RAM, clamped to 512..8192 MiB)
   --vcpus N               dom0 CPUs (default: up to 4)
   --variant NAME          fl4 (default), or the seL4 generic, xapic-nopcid or

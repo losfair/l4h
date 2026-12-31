@@ -42,7 +42,7 @@ const VFIO_PCI_MSIX_IRQ_INDEX: u32 = 2;
 const VFIO_IRQ_SET_DATA_EVENTFD: u32 = 1 << 2;
 const VFIO_IRQ_SET_ACTION_TRIGGER: u32 = 1 << 5;
 const DMA_IOVA: u64 = 0x0020_0000;
-const DMA_SIZE: usize = 32 << 20;
+const DMA_SIZE: usize = 1 << mlx5::MANIFEST.dma_bits;
 
 #[repr(C)]
 #[derive(Default)]
@@ -214,25 +214,23 @@ fn events(fd: RawFd) -> u64 {
 fn main() {
     let bdf = std::env::args().nth(1).expect("PCI address");
     let device = format!("/sys/bus/pci/devices/{bdf}");
-    assert_eq!(
-        std::fs::read_to_string(format!("{device}/vendor"))
-            .unwrap()
-            .trim(),
-        "0x15b3"
-    );
-    assert_eq!(
-        std::fs::read_to_string(format!("{device}/device"))
-            .unwrap()
-            .trim(),
-        "0x1017"
-    );
+    let read_id = |field: &str| {
+        let text = std::fs::read_to_string(format!("{device}/{field}")).unwrap();
+        u16::from_str_radix(text.trim().trim_start_matches("0x"), 16).unwrap()
+    };
+    let ids = l4h_host::nicd::Ids {
+        vendor: read_id("vendor"),
+        device: read_id("device"),
+        ..Default::default()
+    };
+    assert!(mlx5::MANIFEST.matching(&ids).is_some(), "unsupported PF {ids:?}");
     eprintln!("Destructive hardware test of already VFIO-bound PF {bdf}");
     let hz = tsc_hz();
     let vf = vfio_open(&bdf);
     let result = std::panic::catch_unwind(|| {
         let dma = l4h_virtio::Dma::new(l4h_host::DMA_VA, DMA_IOVA, DMA_SIZE);
         let mut nic =
-            mlx5::Mlx5::open(vf.regs, 32 << 20, dma, hz).expect("initialize Ethernet queues");
+            mlx5::Mlx5::open(vf.regs, 1 << mlx5::MANIFEST.bar_window_bits, dma, hz).expect("initialize Ethernet queues");
         println!("MAC {:02x?}, Ethernet queues initialized", nic.mac);
         nic.set_local_loopback(true)
             .expect("enable PF-local loopback");

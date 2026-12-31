@@ -1,4 +1,4 @@
-//! ConnectX-5 firmware command transport (NVIDIA Ethernet PRM, command interface).
+//! mlx5 firmware command transport (NVIDIA Ethernet PRM, command interface).
 //! All firmware-visible storage belongs to the caller's IOMMU-mapped DMA arena.
 
 use crate::sdk::{Frame, Hw, Offer};
@@ -13,7 +13,10 @@ pub const MANIFEST: crate::sdk::Manifest = crate::sdk::Manifest {
     bar_window_bits: 24,
     msix_min: 1,
     dma_bits: 25,
-    ..crate::sdk::Manifest::empty().with_name("mlx5").with_matches(&[crate::sdk::PciMatch::id(0x15b3, 0x1017)])
+    ..crate::sdk::Manifest::empty().with_name("mlx5").with_matches(&[
+        crate::sdk::PciMatch::id(0x15b3, 0x1017),
+        crate::sdk::PciMatch::id(0x15b3, 0x101f),
+    ])
 };
 
 const HDR: usize = l4h_rt::host::net::HDR_SIZE;
@@ -89,7 +92,9 @@ fn request<const N: usize>(opcode: u16) -> [u8; N] {
     b
 }
 
-const FW_PAGES: usize = (24 << 20) / 4096;
+// A ConnectX-6 Lx can request 6,587 pages after the boot allocation.
+// Reserve 2 MiB for command buffers, queues and packet buffers.
+const FW_PAGES: usize = ((1usize << MANIFEST.dma_bits) - (2 << 20)) / 4096;
 const QUEUE: usize = 64;
 const BUFFER: usize = 2048;
 
