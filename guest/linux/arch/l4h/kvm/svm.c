@@ -59,6 +59,7 @@ struct vcpu_svm_l4h {
 	u64 vmcb[VMCB_CHUNKS * VMCB_CHUNK];
 	u32 chunk_gen[VMCB_CHUNKS];
 	u32 gen;
+	bool tlb_flushed;
 
 	/* Intercepts, as we last wrote them; misc1 goes in with each entry. */
 	u32 intercept_cr, intercept_exc, intercept_misc1, intercept_misc2;
@@ -781,8 +782,14 @@ static void l4h_flush_tlb_noop(struct kvm_vcpu *vcpu)
 
 static void l4h_flush_tlb_guest(struct kvm_vcpu *vcpu)
 {
+	struct vcpu_svm_l4h *s = to_svm(vcpu);
+
+	if (s->tlb_flushed)
+		return;
 	if (WARN_ON_ONCE(l4h_vcpu_flush_tlb(cap(vcpu))))
 		kvm_make_request(KVM_REQ_TRIPLE_FAULT, vcpu);
+	else
+		s->tlb_flushed = true;
 }
 
 static void l4h_flush_tlb_gva(struct kvm_vcpu *vcpu, gva_t addr)
@@ -930,6 +937,7 @@ static void sync_from_exit(struct kvm_vcpu *vcpu)
 
 	/* The VM ran: what we had of the VMCB is gone. */
 	s->gen++;
+	s->tlb_flushed = false;
 	/* Read when needed: RSP, and the PDPTEs of a PAE guest. */
 	vcpu->arch.regs_avail = ~0u & ~(BIT(VCPU_REGS_RSP) | BIT(VCPU_EXREG_PDPTR));
 	vcpu->arch.regs_dirty = 0;
