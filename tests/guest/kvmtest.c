@@ -31,6 +31,7 @@ extern const char nmiss_start[], nmiss_ud[], nmiss_nmi[], nmiss_end[];
 extern const char tpr_start[], tpr_end[], vintr_start[], vintr_ok[], vintr_v0[], vintr_end[];
 extern const char vintr_gp[];
 extern const char notify_start[], notify_spin[], notify_end[];
+extern const char hv_start[], hv_end[];
 __asm__(".pushsection .rodata\n"
 	/* Real mode: "OK" to port 0x3f8, then hlt. */
 	".code16\n"
@@ -226,6 +227,65 @@ __asm__(".pushsection .rodata\n"
 	"notify_spin:\n"
 	"  jmp notify_spin\n"
 	"notify_end:\n"
+	/* Exercise Hyper-V MSRs, hypercall page and Reference TSC page.
+	 * Results go to 0x50000: vp_index (+0), spin-wait status (+8),
+	 * flush-va status (+16), time_ref t0 (+24), time_ref t1 (+32),
+	 * rdtsc (+40).  Hypercall page at 0x51000, Reference TSC at 0x52000. */
+	"hv_start:\n"
+	"  mov $0x40000002, %ecx\n"	/* HV_X64_MSR_VP_INDEX */
+	"  rdmsr\n"
+	"  shl $32, %rdx\n"
+	"  or %rdx, %rax\n"
+	"  mov %rax, 0x50000\n"
+	"  mov $0x40000000, %ecx\n"	/* HV_X64_MSR_GUEST_OS_ID */
+	"  xor %eax, %eax\n"
+	"  mov $0x00010000, %edx\n"
+	"  wrmsr\n"
+	"  mov $0x40000001, %ecx\n"	/* HV_X64_MSR_HYPERCALL */
+	"  mov $0x51001, %eax\n"
+	"  xor %edx, %edx\n"
+	"  wrmsr\n"
+	"  mov $0x00010008, %ecx\n"	/* fast HVCALL_NOTIFY_LONG_SPIN_WAIT */
+	"  xor %edx, %edx\n"
+	"  xor %r8d, %r8d\n"
+	"  mov $0x51000, %rax\n"
+	"  call *%rax\n"
+	"  mov %rax, 0x50008\n"
+	"  movabs $0x0000000100010003, %rcx\n"	/* fast HVCALL_FLUSH_VIRTUAL_ADDRESS_LIST, rep=1 */
+	"  xor %edx, %edx\n"
+	"  xor %r8d, %r8d\n"
+	"  mov $0x20, %rax\n"		/* processor_mask = BIT(vp_index=5) */
+	"  movq %rax, %xmm0\n"
+	"  mov $0x50003, %rax\n"	/* 4 pages at 0x50000..0x53fff */
+	"  movq %rax, %xmm1\n"
+	"  punpcklqdq %xmm1, %xmm0\n"
+	"  mov $0x51000, %rax\n"
+	"  call *%rax\n"
+	"  mov %rax, 0x50010\n"
+	"  mov $0x40000021, %ecx\n"	/* HV_X64_MSR_REFERENCE_TSC */
+	"  mov $0x52001, %eax\n"
+	"  xor %edx, %edx\n"
+	"  wrmsr\n"
+	"  mov $0x40000020, %ecx\n"	/* HV_X64_MSR_TIME_REF_COUNT */
+	"  rdmsr\n"
+	"  shl $32, %rdx\n"
+	"  or %rdx, %rax\n"
+	"  mov %rax, 0x50018\n"
+	"  mov $100000, %ecx\n"
+	"1: pause\n"
+	"  dec %ecx\n"
+	"  jnz 1b\n"
+	"  mov $0x40000020, %ecx\n"
+	"  rdmsr\n"
+	"  shl $32, %rdx\n"
+	"  or %rdx, %rax\n"
+	"  mov %rax, 0x50020\n"
+	"  rdtsc\n"
+	"  shl $32, %rdx\n"
+	"  or %rdx, %rax\n"
+	"  mov %rax, 0x50028\n"
+	"  hlt\n"
+	"hv_end:\n"
 	".popsection\n");
 
 static int failures;
@@ -954,6 +1014,146 @@ static int notification_regs(int kvm)
 	return ret;
 }
 
+/*
+ * Hyper-V enlightenments (#305): capabilities, supported Hyper-V CPUID,
+ * host MSR access (VP_INDEX and REFERENCE_TSC), hypercall page patching
+ * and invocation, and the Reference TSC page matching TIME_REF_COUNT.
+ */
+static int hyperv(int kvm)
+{
+	const uint32_t hv_vp_index = 0x40000002;
+	const uint32_t hv_ref_tsc = 0x40000021;
+	static const int want_caps[] = {
+		KVM_CAP_HYPERV, KVM_CAP_HYPERV_VAPIC, KVM_CAP_HYPERV_SPIN,
+		KVM_CAP_HYPERV_TIME, KVM_CAP_HYPERV_SYNIC, KVM_CAP_HYPERV_SYNIC2,
+		KVM_CAP_HYPERV_VP_INDEX, KVM_CAP_HYPERV_CPUID, KVM_CAP_SYS_HYPERV_CPUID,
+		KVM_CAP_HYPERV_TLBFLUSH, KVM_CAP_HYPERV_SEND_IPI,
+		KVM_CAP_HYPERV_ENFORCE_CPUID, KVM_CAP_HYPERV_EVENTFD,
+	};
+	struct {
+		struct kvm_cpuid2 c;
+		struct kvm_cpuid_entry2 e[32];
+	} hv_cpuid = { .c.nent = 32 };
+	struct {
+		struct kvm_cpuid2 c;
+		struct kvm_cpuid_entry2 e[128];
+	} base_cpuid = { .c.nent = 128 }, merged_cpuid = { .c.nent = 0 };
+	struct {
+		struct kvm_msrs m;
+		struct kvm_msr_entry e[2];
+	} msrs = {
+		.m.nmsrs = 2,
+		.e = {
+			{ .index = hv_vp_index, .data = 5 },
+			{ .index = hv_ref_tsc, .data = 0 },
+		},
+	};
+	struct hv_tsc_page {
+		uint32_t tsc_sequence;
+		uint32_t reserved1;
+		uint64_t tsc_scale;
+		int64_t tsc_offset;
+	} *tsc_page;
+	struct kvm_regs regs;
+	struct vm vm;
+	uint64_t *res, t0, t1, guest_tsc, ref_from_page;
+	uint32_t hv_iface = 0, hv_feat = 0;
+	uint8_t want_hc_op = host_vendor() == 0x68747541 ? 0xd9 : 0xc1;
+	size_t i;
+
+	for (i = 0; i < sizeof(want_caps) / sizeof(want_caps[0]); i++)
+		CHECK(ioctl(kvm, KVM_CHECK_EXTENSION, want_caps[i]) > 0,
+		      "hyperv: missing KVM cap %d", want_caps[i]);
+	CHECK(ioctl(kvm, KVM_CHECK_EXTENSION, KVM_CAP_HYPERV_ENLIGHTENED_VMCS) == 0,
+	      "hyperv: unexpected ENLIGHTENED_VMCS");
+	CHECK(ioctl(kvm, KVM_CHECK_EXTENSION, KVM_CAP_HYPERV_DIRECT_TLBFLUSH) == 0,
+	      "hyperv: unexpected DIRECT_TLBFLUSH");
+
+	CHECK(ioctl(kvm, KVM_GET_SUPPORTED_HV_CPUID, &hv_cpuid) == 0,
+	      "hyperv: sys KVM_GET_SUPPORTED_HV_CPUID");
+	for (i = 0; i < hv_cpuid.c.nent; i++) {
+		if (hv_cpuid.e[i].function == 0x40000001)
+			hv_iface = hv_cpuid.e[i].eax;
+		else if (hv_cpuid.e[i].function == 0x40000003)
+			hv_feat = hv_cpuid.e[i].eax;
+	}
+	CHECK(hv_iface == 0x31237648, "hyperv: interface %#x, wanted Hv#1", hv_iface);
+	/* TIME_REF_COUNT (1), HYPERCALL (5), VP_INDEX (6), REFERENCE_TSC (9). */
+	CHECK((hv_feat & ((1u << 1) | (1u << 5) | (1u << 6) | (1u << 9))) ==
+	      ((1u << 1) | (1u << 5) | (1u << 6) | (1u << 9)),
+	      "hyperv: features %#x missing required bits", hv_feat);
+
+	if (vm_create(&vm, kvm))
+		return -1;
+	hv_cpuid.c.nent = 32;
+	CHECK(ioctl(vm.vcpu, KVM_GET_SUPPORTED_HV_CPUID, &hv_cpuid) == 0,
+	      "hyperv: vcpu KVM_GET_SUPPORTED_HV_CPUID");
+	/* Expose Hyper-V leaves in place of KVM's 0x40000000..0x400000ff leaves
+	 * so kvm_hv_set_cpuid() sets vcpu->arch.hyperv_enabled. */
+	CHECK(ioctl(kvm, KVM_GET_SUPPORTED_CPUID, &base_cpuid) == 0,
+	      "hyperv: KVM_GET_SUPPORTED_CPUID");
+	for (i = 0; i < base_cpuid.c.nent; i++) {
+		if (base_cpuid.e[i].function >= 0x40000000u &&
+		    base_cpuid.e[i].function <= 0x400000ffu)
+			continue;
+		CHECK(merged_cpuid.c.nent < 128, "hyperv: cpuid table overflow");
+		merged_cpuid.e[merged_cpuid.c.nent++] = base_cpuid.e[i];
+	}
+	for (i = 0; i < hv_cpuid.c.nent; i++) {
+		CHECK(merged_cpuid.c.nent < 128, "hyperv: cpuid table overflow");
+		merged_cpuid.e[merged_cpuid.c.nent++] = hv_cpuid.e[i];
+	}
+	CHECK(ioctl(vm.vcpu, KVM_SET_CPUID2, &merged_cpuid) == 0,
+	      "hyperv: KVM_SET_CPUID2");
+
+	if (enter_long_mode(&vm, hv_start, hv_end, 0, 0))
+		return -1;
+
+	CHECK(ioctl(vm.vcpu, KVM_SET_MSRS, &msrs) == 2, "hyperv: KVM_SET_MSRS");
+	msrs.e[0].data = 0;
+	msrs.e[1].data = ~0ull;
+	CHECK(ioctl(vm.vcpu, KVM_GET_MSRS, &msrs) == 2, "hyperv: KVM_GET_MSRS");
+	CHECK(msrs.e[0].data == 5 && msrs.e[1].data == 0,
+	      "hyperv: host MSRs vp_index=%llu ref_tsc=%#llx",
+	      (unsigned long long)msrs.e[0].data, (unsigned long long)msrs.e[1].data);
+
+	CHECK(ioctl(vm.vcpu, KVM_GET_REGS, &regs) == 0, "hyperv: KVM_GET_REGS");
+	regs.rsp = 0x30000;
+	CHECK(ioctl(vm.vcpu, KVM_SET_REGS, &regs) == 0, "hyperv: KVM_SET_REGS");
+	CHECK(ioctl(vm.vcpu, KVM_RUN, 0) == 0, "hyperv: KVM_RUN");
+	CHECK(vm.run->exit_reason == KVM_EXIT_HLT, "hyperv: exit %u, wanted HLT",
+	      vm.run->exit_reason);
+
+	res = (uint64_t *)(vm.mem + 0x50000);
+	CHECK(res[0] == 5, "hyperv: guest VP_INDEX %lu, wanted 5", res[0]);
+	CHECK(res[1] == 0, "hyperv: spin-wait hypercall status %#lx", res[1]);
+	/* HVCALL_FLUSH_VIRTUAL_ADDRESS_LIST returns status 0 and reps_completed=1 in [43:32]. */
+	CHECK(res[2] == (1ull << 32), "hyperv: flush-va-list hypercall result %#lx", res[2]);
+	/* Patched hypercall page: vmcall (0f 01 c1) on Intel, vmmcall (0f 01 d9) on AMD, then ret. */
+	CHECK(vm.mem[0x51000] == 0x0f && vm.mem[0x51001] == 0x01 &&
+	      vm.mem[0x51002] == want_hc_op && vm.mem[0x51003] == 0xc3,
+	      "hyperv: unexpected hypercall page bytes %02x %02x %02x %02x (wanted op %02x)",
+	      vm.mem[0x51000], vm.mem[0x51001], vm.mem[0x51002], vm.mem[0x51003], want_hc_op);
+	t0 = res[3];
+	t1 = res[4];
+	guest_tsc = res[5];
+	CHECK(t1 > t0, "hyperv: TIME_REF_COUNT did not advance (%lu -> %lu)", t0, t1);
+
+	tsc_page = (struct hv_tsc_page *)(vm.mem + 0x52000);
+	CHECK(tsc_page->tsc_sequence != 0 && tsc_page->tsc_sequence != 0xffffffffu,
+	      "hyperv: invalid Reference TSC sequence %#x", tsc_page->tsc_sequence);
+	CHECK(tsc_page->tsc_scale != 0, "hyperv: zero Reference TSC scale");
+	ref_from_page = (uint64_t)(((__uint128_t)guest_tsc * tsc_page->tsc_scale) >> 64) +
+			tsc_page->tsc_offset;
+	CHECK(ref_from_page >= t1 && ref_from_page - t1 < 10000000ull,
+	      "hyperv: Reference TSC %lu disagrees with TIME_REF_COUNT %lu",
+	      ref_from_page, t1);
+
+	vm_destroy(&vm);
+	printf("KVMTEST: hyperv ok\n");
+	return 0;
+}
+
 struct job {
 	int kvm, ret;
 };
@@ -994,6 +1194,7 @@ int main(void)
 	tpr_lowered(kvm);
 	irq_window_reset(kvm);
 	notification_regs(kvm);
+	hyperv(kvm);
 	for (i = 0; i < 2; i++) {
 		jobs[i].kvm = kvm;
 		pthread_create(&t[i], NULL, parallel_vm, &jobs[i]);

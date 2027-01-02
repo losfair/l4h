@@ -50,6 +50,7 @@ struct vcpu_l4h {
 
 	struct vmcs_cached cache[VMCS_CACHE_SIZE];
 	u32 gen;
+	bool tlb_flushed;
 
 	/* Controls, as we last wrote them. */
 	u32 exec_control, entry_control;
@@ -630,8 +631,14 @@ static void l4h_flush_tlb_noop(struct kvm_vcpu *vcpu)
 
 static void l4h_flush_tlb_guest(struct kvm_vcpu *vcpu)
 {
+	struct vcpu_l4h *l = to_l4h(vcpu);
+
+	if (l->tlb_flushed)
+		return;
 	if (WARN_ON_ONCE(l4h_vcpu_flush_tlb(cap(vcpu))))
 		kvm_make_request(KVM_REQ_TRIPLE_FAULT, vcpu);
+	else
+		l->tlb_flushed = true;
 }
 
 static void l4h_flush_tlb_gva(struct kvm_vcpu *vcpu, gva_t addr)
@@ -794,6 +801,7 @@ static void sync_from_exit(struct kvm_vcpu *vcpu)
 
 	/* The VM ran: what we cached of the guest's state is gone. */
 	l->gen++;
+	l->tlb_flushed = false;
 	c = &l->cache[(GUEST_INTERRUPTIBILITY_INFO ^ (GUEST_INTERRUPTIBILITY_INFO >> 8)) %
 		      VMCS_CACHE_SIZE];
 	c->field = GUEST_INTERRUPTIBILITY_INFO;

@@ -43,6 +43,9 @@ config KVM_X86
 config KVM_IOAPIC
 	def_bool KVM
 
+config KVM_HYPERV
+	def_bool KVM
+
 config KVM_MAX_NR_VCPUS
 	int
 	default 64
