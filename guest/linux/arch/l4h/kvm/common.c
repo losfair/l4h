@@ -322,6 +322,16 @@ static int __init cpu_setup(void)
 		c->x86_model |= (eax >> 12) & 0xf0;
 	c->x86_stepping = eax & 15;
 	c->extended_cpuid_level = cpuid_eax(0x80000000);
+	if (c->extended_cpuid_level >= 0x80000007) {
+		c->x86_power = cpuid_edx(0x80000007);
+		/* Linux KVM exposes CPUID.80000007:EDX.invtsc (bit 8) only when
+		 * both x86_power and X86_FEATURE_CONSTANT_TSC are set.  l4h's
+		 * clocksource already relies on an invariant TSC on its hosts. */
+		if (c->x86_power & BIT(8)) {
+			set_cpu_cap(c, X86_FEATURE_CONSTANT_TSC);
+			set_cpu_cap(c, X86_FEATURE_NONSTOP_TSC);
+		}
+	}
 	eax = c->extended_cpuid_level >= 0x80000008 ? cpuid_eax(0x80000008) : 36;
 	c->x86_phys_bits = c->x86_cache_bits = eax & 0xff;
 	c->x86_virt_bits = (eax >> 8) & 0xff;
